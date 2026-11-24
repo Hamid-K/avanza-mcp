@@ -17,6 +17,23 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+try:
+    from scripts.governance_scope import (
+        get_governance_scope,
+        governance_expectation,
+        pin_governance_scope,
+        render_scope_text,
+    )
+except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
+    from governance_scope import (
+        get_governance_scope,
+        governance_expectation,
+        pin_governance_scope,
+        render_scope_text,
+    )
+
+pin_governance_scope()
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAN_PATH = ROOT / "output" / "PORTFOLIO_BUYBACK_LADDER_LIVE_REFRESH_20260806.json"
@@ -37,6 +54,128 @@ OFFICIAL_CLOSE_REACHABILITY_GLOB = (
     "PORTFOLIO_R*_OFFICIAL_CLOSE_REACHABILITY_[0-9]*.json"
 )
 CURRENT_RAW_BOUNDARY_GLOB = "PORTFOLIO_R*_FULL_RAW_BOUNDARY_*.json"
+
+FIVE_ROLE_PUBLICATION_ARTIFACT = "FULL_GOVERNANCE_ATOMIC_PUBLICATION"
+FIVE_ROLE_PUBLICATION_SCHEMA_VERSION = 2
+FIVE_ROLE_SPECS = {
+    "canonical": ("PORTFOLIO_FULL_HISTORY_CANONICAL", 3),
+    "remediation": ("PORTFOLIO_SOLD_MARKER_REMEDIATION_LIVE", 6),
+    "dynamic": ("PORTFOLIO_BUYBACK_LIVE_COVERAGE", 10),
+    "path": ("PORTFOLIO_R17_OPEN_SALE_PATH_EVIDENCE", 2),
+    "mirror": ("PORTFOLIO_FULL_DYNAMIC_GOVERNANCE_MIRROR", 3),
+}
+FIVE_ROLE_BINDING_FIELDS = (
+    "generation_id",
+    "normalized_graph_sha256",
+    "pinned_input_set_sha256",
+    "lifecycle_event_set_sha256",
+    "native_mcp_generation_id",
+    "native_mcp_declared_source_set_sha256",
+    "native_mcp_consumer_binding_set_sha256",
+    "native_mcp_account_bindings_sha256",
+    "role_projection_set_sha256",
+)
+INDEPENDENT_TARGET_BUILD_CLASS = "INDEPENDENT_TARGET_BUILD_ACTIVE_BUY"
+_TRANSITION_RECEIPTS = governance_expectation("source_transition_receipts")
+FIVE_ROLE_REPLACEMENT_RECEIPT_ARTIFACT = _TRANSITION_RECEIPTS["replacement_artifact"]
+FIVE_ROLE_DURABLE_FILL_RECEIPT_ARTIFACT = _TRANSITION_RECEIPTS["durable_fill_artifact"]
+BUY_SOURCE_RECOVERY_CLASSIFICATIONS = frozenset(
+    {
+        "FIFO_RECOVERY_ALLOCATED",
+        "QUALIFYING_FILLED_RECOVERY",
+        "QUALIFYING_FILLED_RECOVERY_EXACT_DRY_RENDER",
+        "QUALIFYING_FILLED_RECOVERY_EXACT_NATIVE",
+        "REVIEWED_ECONOMIC_FILLED_RECOVERY",
+    }
+)
+BUY_SOURCE_NON_RECOVERY_CLASSIFICATIONS = frozenset(
+    {
+        "CORE_OR_SURPLUS_NON_RECOVERY",
+        "PRE_SALE_CORE_OR_CORPORATE_ACTION_INVENTORY",
+        "PRE_SALE_OR_CORPORATE_ACTION_CORE_INVENTORY",
+        "SURPLUS_CORE_NON_RECOVERY",
+    }
+)
+BUY_SOURCE_UNATTRIBUTED_CLASSIFICATIONS = frozenset(
+    {
+        "DURABLE_UNATTRIBUTED_BUY",
+        "UNATTRIBUTED_BUY_FILL",
+    }
+)
+BUY_SOURCE_MIXED_CLASSIFICATIONS = frozenset(
+    {"MIXED_RECOVERY_AND_NON_RECOVERY"}
+)
+FIVE_ROLE_FAIL_CLOSED_PATH_STATES = {
+    "PATH_EVIDENCE_INCOMPLETE",
+    "REPAIR_REQUIRED_MISSED_PATH",
+}
+FIVE_ROLE_PATH_EVIDENCE_SURFACES = frozenset(
+    {
+        "RAW_TRANSACTION_CHRONOLOGY",
+        "ACTIVE_ORDER_STOP_EVIDENCE",
+        "NATIVE_CHART_EVIDENCE",
+        "EXCHANGE_CALENDAR",
+        "ADJUSTMENT_CORPORATE_ACTION_BASIS",
+        "PATH_BOUNDARY",
+        "SESSION_COVERAGE",
+        "PRICE_PATH",
+        "FIRST_8PCT_REVIEW_ALARM",
+        "RECORDED_STAGE_SERVICE",
+    }
+)
+FIVE_ROLE_FAIL_CLOSED_PATH_CREDIT_FIELDS = (
+    "planning_credit_quantity_exact",
+    "accounting_credit_quantity_exact",
+    "executed_recovery_credit_quantity_exact",
+    "economic_restoration_credit_quantity_exact",
+)
+FIVE_ROLE_FAIL_CLOSED_ATTEMPT_OUTCOMES = frozenset(
+    {"FAILED", "INCOMPLETE", "UNAVAILABLE"}
+)
+FIVE_ROLE_NATIVE_SCOPES = {
+    (render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__PRIMARY_ACCOUNT__")),
+    (render_scope_text("__SECONDARY_TENANT__"), render_scope_text("__SECONDARY_ACCOUNT__")),
+}
+FIVE_ROLE_NATIVE_MAX_AGE = timedelta(hours=1)
+FIVE_ROLE_NATIVE_SEMANTIC_ROLES = (
+    "ACCOUNT_INVENTORY",
+    "INITIAL_CAPABILITY_STATE",
+    "LIVE_PORTFOLIO_SNAPSHOT",
+    "POSITION_STRATEGY_AUDIT",
+    "STOPLOSS_STRATEGY_AUDIT",
+    "ONGOING_ORDER_STATE",
+    "RAW_OPEN_ORDER_STATE",
+    "RAW_FAILED_ORDER_VERIFICATION",
+    "RECENT_FILL_PROTECTION",
+    "TRANSACTION_CHRONOLOGY",
+    "PROTECTION_GAP_AUDIT",
+    "RECOVERY_REACHABILITY",
+    "FINAL_AUTHORIZATION_READBACK",
+)
+FIVE_ROLE_NATIVE_TOOL_SEMANTICS = {
+    "avanza_accounts": "ACCOUNT_INVENTORY",
+    "avanza_live_snapshot": "LIVE_PORTFOLIO_SNAPSHOT",
+    "avanza_position_strategy_audit": "POSITION_STRATEGY_AUDIT",
+    "avanza_stoploss_strategy_audit": "STOPLOSS_STRATEGY_AUDIT",
+    "avanza_ongoing_orders": "ONGOING_ORDER_STATE",
+    "avanza_open_orders_raw": "RAW_OPEN_ORDER_STATE",
+    "avanza_verify_no_raw_failed_orders": "RAW_FAILED_ORDER_VERIFICATION",
+    "avanza_recent_fills_needing_protection": "RECENT_FILL_PROTECTION",
+    "avanza_transactions": "TRANSACTION_CHRONOLOGY",
+    "avanza_protection_gaps": "PROTECTION_GAP_AUDIT",
+    "avanza_recovery_reachability": "RECOVERY_REACHABILITY",
+    "avanza_status": "FINAL_AUTHORIZATION_READBACK",
+}
+FIVE_ROLE_PROJECTION_COMMON_FIELDS = (
+    "effective_lineages",
+    "immutable_sale_lots",
+    "active_recovery_sources",
+    "independent_target_build_sources",
+    "active_recovery_allocations",
+    "current_terminal_closures",
+    "terminal_withdrawal_events",
+    "immutable_terminal_withdrawal_history",
+)
 
 DYNAMIC_BUYBACK_STATES = {
     "LADDER_ACTIVE",
@@ -112,8 +251,8 @@ NON_STOP_ELIGIBLE_EVIDENCE_FIELDS = {
     "evidence_source_ids",
 }
 EXPECTED_DYNAMIC_SCOPES = {
-    ("personal", "5227886"),
-    ("darkcell", "7616265"),
+    (render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__PRIMARY_ACCOUNT__")),
+    (render_scope_text("__SECONDARY_TENANT__"), render_scope_text("__SECONDARY_ACCOUNT__")),
 }
 NO_REENTRY_MAX_VALIDITY = timedelta(days=14)
 SMALL_HOLD_MAX_REGULAR_SESSIONS = 5
@@ -190,8 +329,34 @@ def latest_full_history_canonical_path() -> Path | None:
     return _latest_output_path(FULL_HISTORY_CANONICAL_GLOB)
 
 
-def latest_full_dynamic_governance_mirror_path() -> Path | None:
-    return _latest_output_path(FULL_DYNAMIC_GOVERNANCE_MIRROR_GLOB)
+def latest_full_dynamic_governance_mirror_path(
+    canonical_payload_sha256: str,
+) -> Path | None:
+    """Return the newest mirror bound to the selected canonical payload."""
+
+    expected_sha256 = str(canonical_payload_sha256 or "").strip().lower()
+    if not expected_sha256:
+        return None
+    paths = sorted(
+        (ROOT / "output").glob(FULL_DYNAMIC_GOVERNANCE_MIRROR_GLOB),
+        reverse=True,
+    )
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        canonical_contract = payload.get("canonical_contract")
+        if not isinstance(canonical_contract, dict):
+            continue
+        observed_sha256 = str(
+            canonical_contract.get("payload_sha256") or ""
+        ).strip().lower()
+        if observed_sha256 == expected_sha256:
+            return path
+    return None
 
 
 def latest_official_close_reachability_path() -> Path | None:
@@ -217,6 +382,4135 @@ def _exact_decimal(value: Any) -> Decimal | None:
         return Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
+
+
+def _is_sha256(value: Any) -> bool:
+    text = str(value or "")
+    return len(text) == 64 and all(character in "0123456789abcdef" for character in text)
+
+
+def _aware_datetime(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _exact_nonnegative(value: Any) -> Decimal | None:
+    parsed = _exact_decimal(value)
+    if parsed is None or not parsed.is_finite() or parsed < 0:
+        return None
+    return parsed
+
+
+def _canonical_trade_date(value: Any) -> str:
+    text = str(value or "")
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return ""
+    return text if len(text) == 10 and parsed.isoformat() == text else ""
+
+
+def _quantity_from_fields(row: dict[str, Any], *fields: str) -> Decimal | None:
+    for field in fields:
+        if field in row:
+            return _exact_nonnegative(row.get(field))
+    return None
+
+
+def _source_id(row: dict[str, Any]) -> str:
+    for field in (
+        "active_recovery_source_id",
+        "buy_transaction_id",
+        "buy_source_id",
+        "source_id",
+        "source_buy_id",
+    ):
+        value = str(row.get(field) or "")
+        if value:
+            return value
+    return ""
+
+
+def _buy_source_semantic_classifications_cover_quantities(
+    source: dict[str, Any],
+    *,
+    allocated: Decimal,
+    non_recovery: Decimal,
+    unattributed: Decimal,
+) -> bool:
+    raw_classifications = source.get("classifications")
+    if (
+        not isinstance(raw_classifications, list)
+        or not raw_classifications
+        or any(
+            not isinstance(value, str) or not value
+            for value in raw_classifications
+        )
+        or len(raw_classifications) != len(set(raw_classifications))
+    ):
+        return False
+    classifications = set(raw_classifications)
+    mixed = bool(classifications & BUY_SOURCE_MIXED_CLASSIFICATIONS)
+    return (
+        (
+            allocated == 0
+            or mixed
+            or bool(classifications & BUY_SOURCE_RECOVERY_CLASSIFICATIONS)
+        )
+        and (
+            non_recovery == 0
+            or mixed
+            or bool(classifications & BUY_SOURCE_NON_RECOVERY_CLASSIFICATIONS)
+        )
+        and (
+            unattributed == 0
+            or bool(classifications & BUY_SOURCE_UNATTRIBUTED_CLASSIFICATIONS)
+        )
+    )
+
+
+def _five_role_release_preimage(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    roles = receipt.get("roles")
+    sources = receipt.get("source_bindings")
+    if not isinstance(roles, dict) or not isinstance(sources, list):
+        return None
+    role_raw_sha256 = {
+        role: str(metadata.get("raw_sha256") or "")
+        for role, metadata in sorted(roles.items())
+        if isinstance(metadata, dict)
+    }
+    source_raw_sha256: dict[str, str] = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            return None
+        key = f"{source.get('role')}:{source.get('path')}"
+        if key in source_raw_sha256:
+            return None
+        source_raw_sha256[key] = str(source.get("raw_sha256") or "")
+    return {
+        "schema_version": FIVE_ROLE_PUBLICATION_SCHEMA_VERSION,
+        "role_raw_sha256": role_raw_sha256,
+        "source_raw_sha256": dict(sorted(source_raw_sha256.items())),
+        "publication_evidence_sha256": str(
+            receipt.get("publication_evidence_sha256") or ""
+        ),
+    }
+
+
+def _normalized_graph_surface(
+    pinned: dict[str, Any], canonical: dict[str, Any]
+) -> dict[str, Any] | None:
+    graph = pinned.get("normalized_graph")
+    if not isinstance(graph, dict):
+        graph = canonical.get("normalized_governance_graph")
+    if not isinstance(graph, dict):
+        return None
+    return graph
+
+
+def _graph_rows(graph: dict[str, Any], field: str) -> list[dict[str, Any]]:
+    preimage = graph.get("normalized_graph_preimage")
+    value = preimage.get(field) if isinstance(preimage, dict) else None
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def _bound_json_path(path_value: Any) -> Path:
+    path = Path(str(path_value or ""))
+    return path if path.is_absolute() else ROOT / path
+
+
+def _load_bound_json(binding: dict[str, Any]) -> tuple[dict[str, Any] | None, Path | None, str | None]:
+    """Load one pinned input and recheck both byte and canonical payload hashes."""
+
+    path = _bound_json_path(binding.get("path"))
+    try:
+        raw = path.read_bytes()
+        payload = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        return None, path, None
+    if not isinstance(payload, dict):
+        return None, path, hashlib.sha256(raw).hexdigest()
+    return payload, path, hashlib.sha256(raw).hexdigest()
+
+
+def _native_timestamp(value: Any, evaluation: datetime | None) -> datetime | None:
+    """Parse native evidence timestamps, treating legacy naive values as local capture time."""
+
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        if evaluation is None or evaluation.tzinfo is None:
+            return None
+        parsed = parsed.replace(tzinfo=evaluation.tzinfo)
+    return parsed
+
+
+def _native_semantic_role(row: dict[str, Any]) -> str:
+    tool = str(row.get("tool") or "")
+    if tool == "avanza_capabilities":
+        purpose = str(row.get("purpose") or "")
+        if purpose == "final_live_authorization_readback":
+            return "FINAL_AUTHORIZATION_READBACK"
+        return "INITIAL_CAPABILITY_STATE" if not purpose else ""
+    return FIVE_ROLE_NATIVE_TOOL_SEMANTICS.get(tool, "")
+
+
+def _native_result_surface(result: Any) -> Any:
+    if (
+        isinstance(result, dict)
+        and result.get("ok") is True
+        and "result" in result
+    ):
+        return result.get("result")
+    return result
+
+
+def _native_bundle_paper_mode_consistent(payload: dict[str, Any]) -> bool:
+    """Observe paper mode without treating it as read-only publication authority."""
+
+    safety = payload.get("safety_state")
+    root = payload.get("live_authorization_state")
+    base = safety if isinstance(safety, dict) else root
+    if not isinstance(base, dict) or type(base.get("paper_trading_enabled")) is not bool:
+        return False
+    mode = base["paper_trading_enabled"]
+    surfaces = [payload, root, safety]
+    roles = set()
+    rows = payload.get("sources", payload.get("calls", []))
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        role = _native_semantic_role(row)
+        if role not in {"INITIAL_CAPABILITY_STATE", "FINAL_AUTHORIZATION_READBACK", "LIVE_PORTFOLIO_SNAPSHOT"}:
+            continue
+        roles.add(role)
+        result = row.get("result")
+        if result is None:
+            result = row.get("structured_result")
+        surface = _native_result_surface(result)
+        if role == "LIVE_PORTFOLIO_SNAPSHOT":
+            surfaces.append(surface)
+            surface = surface.get("capabilities") if isinstance(surface, dict) else None
+        if not isinstance(surface, dict) or type(surface.get("paper_trading_enabled")) is not bool:
+            return False
+        surfaces.append(surface)
+    if roles != {"INITIAL_CAPABILITY_STATE", "FINAL_AUTHORIZATION_READBACK", "LIVE_PORTFOLIO_SNAPSHOT"}:
+        return False
+    for surface in surfaces:
+        if not isinstance(surface, dict):
+            continue
+        nested = surface.get("live_authorization")
+        for candidate in (surface, nested):
+            if isinstance(candidate, dict) and "paper_trading_enabled" in candidate:
+                value = candidate["paper_trading_enabled"]
+                if type(value) is not bool or value is not mode:
+                    return False
+    return True
+
+
+def _native_authorization_off(surface: Any, account_id: str) -> bool:
+    if not isinstance(surface, dict):
+        return False
+    authorization = surface.get("live_authorization")
+    return (
+        isinstance(authorization, dict)
+        and str(
+            surface.get("selected_account_id")
+            or authorization.get("selected_account_id")
+            or authorization.get("active_account_id")
+            or account_id
+        )
+        == account_id
+        and authorization.get("authorization_state") == "NONE"
+        and type(authorization.get("authorized_account_count")) is int
+        and authorization.get("authorized_account_count") == 0
+        and authorization.get("authorized_accounts") == []
+        and authorization.get("live_trading") is False
+        and type(surface.get("paper_trading_enabled")) is bool
+        and surface.get("live_trading_allowed_for_this_session") is False
+        and surface.get("live_trading_allowed_for_account") is False
+        and all(surface.get(field) is False for field in ("can_place_live_orders", "can_cancel_live_orders") if field in surface)
+    )
+
+
+def _native_semantic_result_valid(
+    semantic_role: str, result: Any, account_id: str
+) -> bool:
+    """Require each semantic role to bind evidence that proves its stated surface."""
+
+    surface = _native_result_surface(result)
+    if semantic_role == "ACCOUNT_INVENTORY":
+        return isinstance(surface, list) and any(
+            isinstance(row, dict)
+            and str(row.get("ID") or row.get("account_id") or "") == account_id
+            for row in surface
+        )
+    if not isinstance(surface, dict):
+        return False
+    observed_account = str(
+        surface.get("account_id")
+        or surface.get("selected_account_id")
+        or account_id
+    )
+    if observed_account != account_id:
+        return False
+    if semantic_role in {"INITIAL_CAPABILITY_STATE", "FINAL_AUTHORIZATION_READBACK"}:
+        return _native_authorization_off(surface, account_id)
+    if semantic_role == "LIVE_PORTFOLIO_SNAPSHOT":
+        portfolio = surface.get("portfolio")
+        return (
+            isinstance(portfolio, dict)
+            and isinstance(portfolio.get("positions"), list)
+            and isinstance(surface.get("realtime_quotes"), list)
+            and isinstance(surface.get("open_orders"), dict)
+            and isinstance(surface["open_orders"].get("orders"), list)
+            and isinstance(surface.get("stoplosses"), dict)
+            and isinstance(surface["stoplosses"].get("stoplosses"), list)
+            and _native_authorization_off(surface.get("capabilities"), account_id)
+            and surface.get("live_trading_allowed_for_this_session") is False
+            and surface.get("live_trading_allowed_for_account") is False
+        and all(surface.get(field) is False for field in ("can_place_live_orders", "can_cancel_live_orders") if field in surface)
+        )
+    if semantic_role == "POSITION_STRATEGY_AUDIT":
+        return "position_strategy" in surface and "stoploss_strategy" in surface
+    if semantic_role == "STOPLOSS_STRATEGY_AUDIT":
+        return isinstance(surface.get("stoplosses"), list) or isinstance(
+            surface.get("rows"), list
+        )
+    if semantic_role == "ONGOING_ORDER_STATE":
+        return isinstance(surface.get("open_orders"), list) and isinstance(
+            surface.get("stoplosses"), list
+        )
+    if semantic_role == "RAW_OPEN_ORDER_STATE":
+        return isinstance(surface.get("orders"), list) and isinstance(
+            surface.get("raw"), dict
+        )
+    if semantic_role == "RAW_FAILED_ORDER_VERIFICATION":
+        return (
+            isinstance(surface.get("failed_orders"), list)
+            or isinstance(surface.get("rows"), list)
+            or surface.get("failed_order_count") == 0
+        )
+    if semantic_role == "RECENT_FILL_PROTECTION":
+        return isinstance(surface.get("items"), list) and isinstance(
+            surface.get("review_items"), list
+        )
+    if semantic_role == "TRANSACTION_CHRONOLOGY":
+        return isinstance(surface.get("transactions"), list) and isinstance(
+            surface.get("raw_payload"), dict
+        )
+    if semantic_role == "PROTECTION_GAP_AUDIT":
+        return isinstance(surface.get("gaps"), list) or isinstance(
+            surface.get("rows"), list
+        )
+    if semantic_role == "RECOVERY_REACHABILITY":
+        return isinstance(surface.get("rows"), list) or isinstance(
+            surface.get("recovery_rows"), list
+        )
+    return False
+
+
+def _validate_five_role_native_generation(
+    graph: dict[str, Any], receipt: dict[str, Any]
+) -> list[str]:
+    """Validate the pinned native generation receipt and its immutable bundle."""
+
+    errors: list[str] = []
+    source_bindings = graph.get("source_bindings")
+    if not isinstance(source_bindings, list):
+        return ["five-role native source bindings are missing"]
+    candidates: list[tuple[dict[str, Any], Path]] = []
+    for binding in source_bindings:
+        if not isinstance(binding, dict):
+            continue
+        payload, path, raw_sha256 = _load_bound_json(binding)
+        if payload is None or path is None or raw_sha256 is None:
+            continue
+        if (
+            isinstance(payload.get("source_bindings"), dict)
+            and isinstance(payload.get("identity_bindings"), dict)
+            and payload.get("bundle_path")
+        ):
+            _require(
+                raw_sha256 == binding.get("raw_sha256")
+                and _canonical_json_sha256(payload) == binding.get("payload_sha256"),
+                f"five-role native generation receipt hash mismatch: {path}",
+                errors,
+            )
+            candidates.append((payload, path))
+    _require(
+        len(candidates) == 1,
+        "five-role publication must bind exactly one native MCP generation receipt",
+        errors,
+    )
+    if len(candidates) != 1:
+        return errors
+    native_receipt, receipt_path = candidates[0]
+    bundle_path_value = Path(str(native_receipt.get("bundle_path") or ""))
+    if bundle_path_value.is_absolute():
+        bundle_path = bundle_path_value
+    else:
+        root_candidate = ROOT / bundle_path_value
+        bundle_path = (
+            root_candidate
+            if root_candidate.exists()
+            else receipt_path.parent / bundle_path_value.name
+        )
+    try:
+        bundle_raw = bundle_path.read_bytes()
+        bundle = json.loads(bundle_raw)
+    except (OSError, json.JSONDecodeError):
+        return errors + ["five-role native MCP generation bundle cannot be read"]
+    _require(
+        isinstance(bundle, dict)
+        and hashlib.sha256(bundle_raw).hexdigest()
+        == native_receipt.get("bundle_file_sha256"),
+        "five-role native MCP generation bundle raw hash mismatch",
+        errors,
+    )
+    if not isinstance(bundle, dict):
+        return errors
+
+    generation_id = str(native_receipt.get("generation_id") or "")
+    _require(
+        bool(generation_id)
+        and bundle.get("generation_id") == generation_id
+        and graph.get("native_mcp_generation_id") == generation_id
+        and receipt.get("native_mcp_generation_id") == generation_id,
+        "five-role native MCP generation identity mismatch",
+        errors,
+    )
+    bindings = native_receipt.get("source_bindings")
+    results = bundle.get("source_results")
+    identities = native_receipt.get("identity_bindings")
+    _require(
+        isinstance(bindings, dict)
+        and isinstance(results, dict)
+        and isinstance(identities, dict)
+        and set(bindings) == set(results),
+        "five-role native MCP receipt/bundle source bindings are incomplete",
+        errors,
+    )
+    if not (
+        isinstance(bindings, dict)
+        and isinstance(results, dict)
+        and isinstance(identities, dict)
+    ):
+        return errors
+    declared_sources = identities.get("declared_source_set")
+    declared_sha256 = identities.get("declared_source_set_sha256")
+    consumer_sha256 = identities.get("consumer_binding_set_sha256")
+    _require(
+        isinstance(declared_sources, list)
+        and declared_sources == sorted(set(map(str, declared_sources)))
+        and set(declared_sources) == set(results)
+        and declared_sha256 == _canonical_json_sha256(declared_sources)
+        and declared_sha256 == graph.get("native_mcp_declared_source_set_sha256")
+        and declared_sha256 == receipt.get("native_mcp_declared_source_set_sha256"),
+        "five-role native MCP declared source-set digest mismatch",
+        errors,
+    )
+    _require(
+        consumer_sha256 == _canonical_json_sha256(bindings)
+        and consumer_sha256 == graph.get("native_mcp_consumer_binding_set_sha256")
+        and consumer_sha256 == receipt.get("native_mcp_consumer_binding_set_sha256"),
+        "five-role native MCP consumer binding-set digest mismatch",
+        errors,
+    )
+    evaluation = _aware_datetime(graph.get("evaluated_at"))
+    started = _native_timestamp(native_receipt.get("evidence_started_at"), evaluation)
+    completed = _native_timestamp(native_receipt.get("evidence_completed_at"), evaluation)
+    _require(
+        evaluation is not None
+        and started is not None
+        and completed is not None
+        and started <= completed <= evaluation
+        and evaluation - completed <= FIVE_ROLE_NATIVE_MAX_AGE
+        and bundle.get("evidence_started_at") == native_receipt.get("evidence_started_at")
+        and bundle.get("evidence_completed_at")
+        == native_receipt.get("evidence_completed_at")
+        and receipt.get("evaluated_at") == graph.get("evaluated_at"),
+        "five-role native MCP generation is stale or chronologically invalid",
+        errors,
+    )
+    bundle_scopes = {
+        (str(row.get("tenant_session_id") or ""), str(row.get("account_id") or ""))
+        for row in bundle.get("scope", [])
+        if isinstance(row, dict)
+    }
+    _require(
+        bundle_scopes == FIVE_ROLE_NATIVE_SCOPES,
+        "five-role native MCP generation exact account scopes are incomplete",
+        errors,
+    )
+    for source_id, binding in bindings.items():
+        result = results.get(source_id)
+        evidence_time = _native_timestamp(
+            binding.get("evidence_timestamp") if isinstance(binding, dict) else None,
+            evaluation,
+        )
+        _require(
+            isinstance(binding, dict)
+            and isinstance(result, dict)
+            and binding.get("ok") is True
+            and binding.get("payload_sha256") == _canonical_json_sha256(result)
+            and evidence_time is not None
+            and evaluation is not None
+            and evidence_time <= evaluation
+            and evaluation - evidence_time <= FIVE_ROLE_NATIVE_MAX_AGE,
+            f"five-role native MCP generation source is invalid: {source_id}",
+            errors,
+        )
+    assertions = native_receipt.get("assertions")
+    _require(
+        isinstance(assertions, dict),
+        "five-role native MCP generation authorization assertions are missing",
+        errors,
+    )
+    if isinstance(assertions, dict):
+        for tenant, _ in FIVE_ROLE_NATIVE_SCOPES:
+            _require(
+                assertions.get(f"{tenant}_live_authorization_state") == "NONE"
+                and assertions.get(f"{tenant}_authorized_accounts") == [],
+                f"five-role native MCP generation authorization is not off: {tenant}",
+                errors,
+            )
+    return errors
+
+
+def _validate_five_role_native_account_bundles(
+    graph: dict[str, Any], receipt: dict[str, Any]
+) -> list[str]:
+    """Validate the two exact thirteen-call native bundles used by the publisher."""
+
+    errors: list[str] = []
+    evaluation = _aware_datetime(graph.get("evaluated_at"))
+    _require(
+        evaluation is not None and receipt.get("evaluated_at") == graph.get("evaluated_at"),
+        "five-role native evaluation time is invalid or differs from receipt",
+        errors,
+    )
+    source_bindings = graph.get("source_bindings")
+    if not isinstance(source_bindings, list):
+        return errors + ["five-role native source bindings are missing"]
+
+    observed: dict[
+        tuple[str, str], tuple[dict[str, Any], dict[str, Any], Path, str]
+    ] = {}
+    for binding in source_bindings:
+        if not isinstance(binding, dict):
+            continue
+        payload, path, raw_sha256 = _load_bound_json(binding)
+        if payload is None or path is None or raw_sha256 is None:
+            errors.append(f"five-role pinned native input cannot be read: {path}")
+            continue
+        _require(
+            raw_sha256 == binding.get("raw_sha256")
+            and _canonical_json_sha256(payload) == binding.get("payload_sha256"),
+            f"five-role pinned native input hash mismatch: {path}",
+            errors,
+        )
+        candidate_rows = payload.get("sources")
+        if candidate_rows is None:
+            candidate_rows = payload.get("calls")
+        if not isinstance(candidate_rows, list) or not candidate_rows:
+            continue
+        scope = payload.get("scope")
+        if not isinstance(scope, dict):
+            continue
+        identity = (
+            str(scope.get("tenant_session_id") or ""),
+            str(scope.get("account_id") or ""),
+        )
+        if identity not in FIVE_ROLE_NATIVE_SCOPES:
+            continue
+        _require(
+            identity not in observed,
+            f"five-role duplicate native MCP account bundle: {identity}",
+            errors,
+        )
+        observed[identity] = (payload, binding, path, raw_sha256)
+
+    _require(
+        set(observed) == FIVE_ROLE_NATIVE_SCOPES,
+        "five-role native MCP exact account bundles are incomplete",
+        errors,
+    )
+    if set(observed) != FIVE_ROLE_NATIVE_SCOPES:
+        return errors
+
+    generation_ids: set[str] = set()
+    computed_account_rows: list[dict[str, Any]] = []
+    for identity in ((render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__PRIMARY_ACCOUNT__")), (render_scope_text("__SECONDARY_TENANT__"), render_scope_text("__SECONDARY_ACCOUNT__"))):
+        payload, binding, path, raw_sha256 = observed[identity]
+        rows = payload.get("sources")
+        if rows is None:
+            rows = payload.get("calls")
+        _require(
+            isinstance(rows, list)
+            and len(rows) == 13
+            and all(isinstance(row, dict) for row in rows),
+            f"five-role native MCP bundle must contain 13 source calls: {identity}",
+            errors,
+        )
+        if not isinstance(rows, list):
+            continue
+        tools = [str(row.get("tool") or "") for row in rows if isinstance(row, dict)]
+        semantic_roles = [
+            _native_semantic_role(row) for row in rows if isinstance(row, dict)
+        ]
+        _require(
+            len(tools) == 13
+            and all(tools)
+            and len(semantic_roles) == 13
+            and len(set(semantic_roles)) == 13
+            and set(semantic_roles) == set(FIVE_ROLE_NATIVE_SEMANTIC_ROLES),
+            f"five-role native MCP semantic source set is incomplete: {identity}",
+            errors,
+        )
+        generated_at = _native_timestamp(payload.get("generated_at"), evaluation)
+        _require(
+            evaluation is not None
+            and generated_at is not None
+            and generated_at <= evaluation
+            and evaluation - generated_at <= FIVE_ROLE_NATIVE_MAX_AGE
+            and generated_at.astimezone(STOCKHOLM).date()
+            == evaluation.astimezone(STOCKHOLM).date(),
+            f"five-role native MCP account bundle is stale: {identity}",
+            errors,
+        )
+        generation_id = str(payload.get("generation_id") or "")
+        generation_ids.add(generation_id)
+
+        by_semantic_role: dict[str, dict[str, Any]] = {}
+        semantic_bindings: list[dict[str, Any]] = []
+        for source_index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            tool = str(row.get("tool") or "")
+            semantic_role = _native_semantic_role(row)
+            args = row.get("args")
+            result = row.get("result")
+            if result is None:
+                result = row.get("structured_result")
+            evidence_time = _native_timestamp(
+                row.get("evidence_timestamp")
+                or row.get("called_at")
+                or row.get("captured_at"),
+                evaluation,
+            )
+            result_sha256 = (
+                _canonical_json_sha256(result) if isinstance(result, dict) else ""
+            )
+            account_arg = str(args.get("account_id") or "") if isinstance(args, dict) else ""
+            _require(
+                (row.get("ok") is True or row.get("is_error") is False)
+                and isinstance(args, dict)
+                and args.get("tenant_session_id") == identity[0]
+                and (
+                    account_arg == identity[1]
+                    or (
+                        semantic_role == "ACCOUNT_INVENTORY"
+                        and account_arg == ""
+                    )
+                )
+                and isinstance(result, dict)
+                and _native_semantic_result_valid(
+                    semantic_role, result, identity[1]
+                )
+                and row.get("transport_is_error") in (None, False)
+                and row.get("parse_error") in (None, "")
+                and (
+                    row.get("payload_sha256") in (None, result_sha256)
+                )
+                and evidence_time is not None
+                and evaluation is not None
+                and evidence_time <= evaluation
+                and evaluation - evidence_time <= FIVE_ROLE_NATIVE_MAX_AGE,
+                f"five-role native MCP source call is invalid: {identity}/{semantic_role}",
+                errors,
+            )
+            if semantic_role:
+                by_semantic_role[semantic_role] = row
+            semantic_binding = {
+                "semantic_role": semantic_role,
+                "tool": tool,
+                "source_index": source_index,
+                "args_sha256": _canonical_json_sha256(args)
+                if isinstance(args, dict)
+                else "",
+                "payload_sha256": result_sha256,
+            }
+            semantic_bindings.append(semantic_binding)
+        semantic_bindings.sort(key=lambda row: row["semantic_role"])
+
+        snapshot_call = by_semantic_role.get("LIVE_PORTFOLIO_SNAPSHOT", {})
+        snapshot_result = snapshot_call.get("result")
+        if snapshot_result is None:
+            snapshot_result = snapshot_call.get("structured_result")
+        snapshot = _native_result_surface(snapshot_result)
+        capabilities = snapshot.get("capabilities") if isinstance(snapshot, dict) else None
+        live_authorization = (
+            capabilities.get("live_authorization")
+            if isinstance(capabilities, dict)
+            else None
+        )
+        _require(
+            isinstance(snapshot, dict)
+            and str(snapshot.get("account_id") or "") == identity[1]
+            and isinstance(snapshot.get("portfolio"), dict)
+            and isinstance(snapshot["portfolio"].get("positions"), list)
+            and isinstance(snapshot.get("realtime_quotes"), list)
+            and isinstance(snapshot.get("open_orders"), dict)
+            and isinstance(snapshot["open_orders"].get("orders"), list)
+            and isinstance(snapshot.get("stoplosses"), dict)
+            and isinstance(snapshot["stoplosses"].get("stoplosses"), list)
+            and isinstance(live_authorization, dict)
+            and live_authorization.get("authorization_state") == "NONE"
+            and type(live_authorization.get("authorized_account_count")) is int
+            and live_authorization.get("authorized_account_count") == 0
+            and live_authorization.get("authorized_accounts") == []
+            and live_authorization.get("live_trading") is False
+            and snapshot.get("live_trading_allowed_for_this_session") is False
+            and snapshot.get("live_trading_allowed_for_account") is False,
+            f"five-role native MCP snapshot semantics or authorization are invalid: {identity}",
+            errors,
+        )
+        safety = payload.get("safety_state")
+        root_authorization_state = payload.get("live_authorization_state")
+        root_authorization = (
+            root_authorization_state.get("live_authorization")
+            if isinstance(root_authorization_state, dict)
+            and isinstance(root_authorization_state.get("live_authorization"), dict)
+            else root_authorization_state
+        )
+        safety_off = (
+            type(safety.get("paper_trading_enabled")) is bool
+            and safety.get("can_place_live_orders") is False
+            and safety.get("can_cancel_live_orders") is False
+            if isinstance(safety, dict)
+            else isinstance(root_authorization_state, dict)
+            and type(root_authorization_state.get("paper_trading_enabled")) is bool
+            and root_authorization_state.get("live_trading_allowed_for_this_session") is False
+            and root_authorization_state.get("live_trading_allowed_for_account") is False
+            and root_authorization_state.get("can_place_live_orders") is False
+            and root_authorization_state.get("can_cancel_live_orders") is False
+        )
+        _require(
+            isinstance(root_authorization, dict)
+            and root_authorization.get("authorization_state") == "NONE"
+            and type(root_authorization.get("authorized_account_count")) is int
+            and root_authorization.get("authorized_account_count") == 0
+            and root_authorization.get("authorized_accounts") == []
+            and root_authorization.get("live_trading") is False
+            and safety_off
+            and _native_bundle_paper_mode_consistent(payload),
+            f"five-role native MCP bundle authorization is not off: {identity}",
+            errors,
+        )
+
+        transaction_call = by_semantic_role.get("TRANSACTION_CHRONOLOGY", {})
+        transaction_result = transaction_call.get("result")
+        if transaction_result is None:
+            transaction_result = transaction_call.get("structured_result")
+        transaction = _native_result_surface(transaction_result)
+        transaction_args = transaction_call.get("args")
+        raw_payload = transaction.get("raw_payload") if isinstance(transaction, dict) else None
+        raw_scope = transaction.get("raw_scope") if isinstance(transaction, dict) else None
+        transactions = transaction.get("transactions") if isinstance(transaction, dict) else None
+        raw_transactions = raw_payload.get("transactions") if isinstance(raw_payload, dict) else None
+        _require(
+            isinstance(transaction, dict)
+            and str(transaction.get("account_id") or "") == identity[1]
+            and transaction.get("executed_only") is True
+            and isinstance(transaction_args, dict)
+            and transaction_args.get("include_raw") is True
+            and transaction_args.get("executed_only") is True
+            and transaction_args.get("max_elements") == 1000
+            and transaction_args.get("types") == ["BUY", "SELL"]
+            and transaction.get("max_elements") == 1000
+            and transaction.get("truncation_risk") is False
+            and isinstance(transactions, list)
+            and isinstance(raw_transactions, list)
+            and all(isinstance(row, dict) for row in raw_transactions)
+            and transaction.get("returned_count") == len(transactions)
+            and transaction.get("fetched_count") == len(raw_transactions)
+            and isinstance(raw_scope, dict)
+            and raw_scope.get("exact_account_scope") is True
+            and str(raw_scope.get("account_id") or "") == identity[1]
+            and raw_scope.get("foreign_rows_filtered") == 0
+            and all(str(row.get("id") or "") for row in raw_transactions),
+            f"five-role native MCP raw transaction boundary is incomplete: {identity}",
+            errors,
+        )
+
+        _require(
+            payload.get("source_count") == 13
+            and payload.get("successful_source_count") == 13
+            and payload.get("failed_sources") in ([], 0)
+            and payload.get("source_failures") in (None, [], 0),
+            f"five-role native MCP bundle source counts are invalid: {identity}",
+            errors,
+        )
+        computed_account_rows.append(
+            {
+                "tenant_session_id": identity[0],
+                "account_id": identity[1],
+                "source_count": 13,
+                "successful_source_count": 13,
+                "authorization_off": True,
+                "generated_at": generated_at.isoformat(timespec="seconds")
+                if generated_at is not None
+                else "",
+                "binding_role": str(binding.get("role") or ""),
+                "path": str(binding.get("path") or ""),
+                "raw_sha256": raw_sha256,
+                "payload_sha256": str(binding.get("payload_sha256") or ""),
+                "semantic_source_roles": list(FIVE_ROLE_NATIVE_SEMANTIC_ROLES),
+                "semantic_source_bindings": semantic_bindings,
+                "semantic_source_binding_set_sha256": _canonical_json_sha256(
+                    semantic_bindings
+                ),
+            }
+        )
+
+    _require(
+        generation_ids == {str(graph.get("native_mcp_generation_id") or "")}
+        and receipt.get("native_mcp_generation_id")
+        == graph.get("native_mcp_generation_id"),
+        "five-role native MCP bundle/publication generation mismatch",
+        errors,
+    )
+    published_account_rows = receipt.get("native_mcp_account_bindings")
+    _require(
+        published_account_rows == computed_account_rows
+        and receipt.get("native_mcp_account_bindings_sha256")
+        == _canonical_json_sha256(computed_account_rows)
+        and graph.get("native_mcp_account_bindings_sha256")
+        == receipt.get("native_mcp_account_bindings_sha256"),
+        "five-role native MCP account bundle receipt/hash parity mismatch",
+        errors,
+    )
+    return errors
+
+
+def _has_ambiguous_buy_execution(value: Any, orderbook_id: str, *, execution_context: bool = False,
+         recent_fill_surface: bool = False) -> bool:
+    """Any possible same-book BUY execution blocks absence-based retirement.
+
+    Quantity equality is deliberately irrelevant. Distinct ACTIVE orders are
+    not execution evidence; partial fills remain evidence after cancellation.
+    """
+    if isinstance(value, list):
+        return any(_has_ambiguous_buy_execution(row, orderbook_id, execution_context=execution_context,
+                       recent_fill_surface=recent_fill_surface) for row in value)
+    if not isinstance(value, dict):
+        return False
+    books = [value[key] for key in ("orderbook_id", "orderBookId", "Order Book ID") if value.get(key) is not None]
+    if isinstance(value.get("orderbook"), dict) and value["orderbook"].get("id") is not None:
+        books.append(value["orderbook"]["id"])
+    sides = {str(value[key]).upper() for key in ("side", "type", "Type", "buyOrSell") if value.get(key) is not None}
+    statuses = {str(value[key]).upper() for key in ("status", "Status") if value.get(key) is not None}
+    execution_status = bool(statuses & {"FILLED", "PARTIALLY_FILLED", "EXECUTED", "PARTIAL", "PENDING_SETTLEMENT"})
+    quantity_fields = ("filled_volume", "filledVolume", "executed_volume", "executedVolume",
+                       "filled_quantity", "filled_quantity_exact", "tradedVolume", "matchedVolume")
+    partial_quantity = False
+    for field in quantity_fields:
+        if field not in value:
+            continue
+        raw = value[field]
+        if isinstance(raw, dict): raw = raw.get("value")
+        try:
+            amount = Decimal(str(raw))
+            partial_quantity = partial_quantity or not amount.is_finite() or amount != 0
+        except (InvalidOperation, ValueError):
+            partial_quantity = True
+    execution_signal = (
+        execution_context or partial_quantity
+        or execution_status
+        or any(value.get(field) is True for field in ("intraday", "executed", "is_filled", "partially_filled"))
+    )
+    candidate = sides != {"SELL"} and (bool(books) or execution_context or "BUY" in sides)
+    possible_book = not books or orderbook_id in {str(book) for book in books}
+    if candidate and possible_book and execution_signal and (
+        value.get("cancelled") is not True or partial_quantity
+        or execution_status
+    ):
+        return True
+    for key, child in value.items():
+        child_context = key in {"transactions", "fills", "executions", "deals"} or (
+            recent_fill_surface and key == "items"
+        )
+        if _has_ambiguous_buy_execution(child, orderbook_id, execution_context=child_context,
+                recent_fill_surface=recent_fill_surface):
+            return True
+    return False
+
+
+def _validate_absent_source_retirements(graph: dict[str, Any]) -> list[str]:
+    """Independently verify absent-source reservations without inferring executions."""
+    errors: list[str] = []
+    preimage = graph.get("normalized_graph_preimage", {})
+    evidence = preimage.get("source_transition_evidence", {})
+    events = evidence.get("absent_retirement_events", [])
+    manifests = []
+    bound = {}
+    for binding in graph.get("source_bindings", []):
+        payload, path, digest = _load_bound_json(binding)
+        if not isinstance(payload, dict): continue
+        bound[str(binding.get("path"))] = (payload, digest)
+        if payload.get("artifact") == "PORTFOLIO_ABSENT_ACTIVE_BUY_RESERVATION_RETIREMENTS":
+            _require(digest == binding.get("raw_sha256") and _canonical_json_sha256(payload) == binding.get("payload_sha256"), "absent-source manifest hash changed", errors)
+            manifests.append(payload)
+    if not events and not manifests:
+        return errors
+    _require(isinstance(events,list) and bool(events) and all(isinstance(e,dict) for e in events), "absent-source event array is invalid", errors)
+    if not isinstance(events,list) or not all(isinstance(e,dict) for e in events): return errors
+    rows = manifests[0].get("retirements") if len(manifests)==1 else None
+    _require(len(manifests)==1 and type(manifests[0].get("schema_version")) is int and manifests[0].get("schema_version")==1 and isinstance(rows,list) and all(isinstance(r,dict) for r in rows) and sorted(rows, key=lambda r:str(r.get("event_id") or "")) == [e.get("retirement") for e in events], "absent-source exact retirement receipt is missing or differs", errors)
+    _require(evidence.get("absent_retirement_set_sha256")==_canonical_json_sha256(events),"absent-source event digest differs",errors)
+    parity=graph.get("current_parity",{}).get("source_transition",{})
+    _require(parity.get("absent_retirement_event_count")==len(events) and parity.get("absent_retirement_set_sha256")==_canonical_json_sha256(events),"absent-source parity summary differs",errors)
+    seen_ids=set(); seen_sources=set(); seen_lots=set()
+    current_sources=preimage.get("active_recovery_sources",[])+preimage.get("independent_target_build_sources",[])
+    current_allocations=preimage.get("active_recovery_allocations",[])
+    current_lots={str(l.get("sale_lot_id")):l for l in preimage.get("immutable_sale_lots",[])}
+    conflicts={str(e.get(k) or "") for e in evidence.get("replacement_events",[]) for k in ("old_source_id","replacement_source_id")}
+    conflicts.update(str(e.get("parent_source_id") or "") for e in evidence.get("durable_fill_events",[]))
+    for event in events:
+        row=event.get("retirement")
+        if not isinstance(row,dict):
+            errors.append("absent-source retirement row is invalid"); continue
+        source_id=str(row.get("source_id") or ""); event_id=str(row.get("event_id") or "")
+        scope={k:str(row.get(k) or "") for k in ("tenant_session_id","account_id","orderbook_id")}
+        quantity=_exact_nonnegative(row.get("quantity_exact"))
+        _require(bool(source_id) and bool(event_id) and source_id not in seen_sources and event_id not in seen_ids and source_id not in conflicts and row.get("cause")=="UNKNOWN" and quantity is not None and quantity>0, "absent-source duplicate, conflicting or invalid identity/cause",errors)
+        seen_ids.add(event_id);seen_sources.add(source_id)
+        _require(event.get("event_type")=="ACTIVE_BUY_SOURCE_ABSENT_RESERVATION_RELEASED" and event.get("execution_state")=="UNKNOWN" and _exact_decimal(event.get("executed_recovery_credit_quantity_exact"))==0 and _exact_decimal(event.get("economic_restoration_credit_quantity_exact"))==0, "absent-source event infers execution or economic credit",errors)
+        _require(not any(_source_id(x)==source_id for x in current_sources+current_allocations),"absent-source retired reservation remains current",errors)
+        _require(preimage.get("active_source_lifecycle_history",[]).count(event)==1,"absent-source immutable event history is missing or duplicated",errors)
+        binding=row.get("native_bundle_binding")
+        bundle,digest=bound.get(str(binding.get("path")),({},None)) if isinstance(binding,dict) else ({},None)
+        validated_paths={(x.get("tenant_session_id"),x.get("account_id"),x.get("path"),x.get("raw_sha256")) for x in graph.get("native_mcp_account_bindings",[]) if isinstance(x,dict)}
+        _require(isinstance(binding,dict) and (scope["tenant_session_id"],scope["account_id"],binding.get("path"),binding.get("raw_sha256")) in validated_paths and digest is not None and digest==binding.get("raw_sha256") and bundle.get("scope")=={k:scope[k] for k in ("tenant_session_id","account_id")}, "absent-source native account/hash differs",errors)
+        calls=bundle.get("sources",bundle.get("calls",[]))
+        _require(isinstance(calls,list) and len(calls)==13 and {_native_semantic_role(c) for c in calls if isinstance(c,dict)}==set(FIVE_ROLE_NATIVE_SEMANTIC_ROLES),"absent-source complete native readback missing",errors)
+        def inspect(value: Any) -> None:
+            if isinstance(value,dict):
+                _require(not any(value.get(k) is not False for k in ("truncated","truncation_risk","has_more") if k in value) and not any(value.get(k) not in (None,"",[],{}) for k in ("error","errors")),"absent-source readback incomplete",errors)
+                _require(not (("account_id" in value and str(value["account_id"])!=scope["account_id"]) or (isinstance(value.get("account"),dict) and "id" in value["account"] and str(value["account"]["id"])!=scope["account_id"])),"absent-source foreign account inventory",errors)
+                for child in value.values(): inspect(child)
+            elif isinstance(value,list):
+                for child in value: inspect(child)
+            elif isinstance(value,(str,int,float)) and not isinstance(value,bool):
+                _require(str(value)!=source_id,"absent-source ID still present in unfiltered readback",errors)
+        for call in calls if isinstance(calls,list) else []:
+            if isinstance(call,dict) and _native_semantic_role(call) in {"LIVE_PORTFOLIO_SNAPSHOT","ONGOING_ORDER_STATE","RAW_OPEN_ORDER_STATE","RAW_FAILED_ORDER_VERIFICATION","RECENT_FILL_PROTECTION","TRANSACTION_CHRONOLOGY"}:
+                result=call.get("result")
+                surface = _native_result_surface(result if result is not None else call.get("structured_result"))
+                inspect(surface)
+                _require(not _has_ambiguous_buy_execution(
+                    surface, scope["orderbook_id"],
+                    recent_fill_surface=_native_semantic_role(call) == "RECENT_FILL_PROTECTION",
+                ), "absent-source same-account/book BUY execution is ambiguous", errors)
+        source=row.get("original_source"); allocations=row.get("original_allocations"); before_lots=row.get("lot_preimages");after_lots=event.get("lot_postimages")
+        _require(isinstance(source,dict) and _source_id(source)==source_id and all(str(source.get(k) or "")==v for k,v in scope.items()) and _exact_nonnegative(source.get("source_quantity_exact"))==quantity and _exact_nonnegative(source.get("allocated_recovery_quantity_exact"))==quantity and _exact_nonnegative(source.get("unattributed_quantity_exact"))==0,"absent-source original source differs",errors)
+        if not isinstance(allocations,list) or not allocations or not all(isinstance(a,dict) for a in allocations) or not isinstance(before_lots,list) or not all(isinstance(l,dict) for l in before_lots) or not isinstance(after_lots,list):
+            errors.append("absent-source original allocation or lot set invalid");continue
+        _require(isinstance(source,dict) and all(_exact_decimal(source.get(field,"0"))==0 for field in ("economic_restoration_credit_quantity_exact","executed_recovery_credit_quantity_exact")) and all(_exact_decimal(a.get(field,"0"))==0 for a in allocations for field in ("economic_restoration_credit_quantity_exact","executed_recovery_credit_quantity_exact")),"absent-source original reservation claims execution credit",errors)
+        ids=[str(a.get("allocation_id") or "") for a in allocations];quantities=[_exact_nonnegative(a.get("quantity_exact")) for a in allocations]
+        _require(all(ids) and len(set(ids))==len(ids) and all(_source_id(a)==source_id for a in allocations) and all(q is not None and q>0 for q in quantities) and sum((q or Decimal(0) for q in quantities),Decimal(0))==quantity,"absent-source full allocation parity differs",errors)
+        before_map={str(l.get("sale_lot_id") or ""):l for l in before_lots}
+        _require(len(before_map)==len(before_lots) and set(before_map)=={str(a.get("sale_lot_id") or "") for a in allocations},"absent-source exact lot preimage set differs",errors)
+        _require(not seen_lots.intersection(before_map),"absent-source overlapping-lot batch requires explicit cumulative transition",errors)
+        seen_lots.update(before_map)
+        expected=[]
+        for lot_id,before in sorted(before_map.items()):
+            _require(all(str(before.get(k) or "")==v for k,v in scope.items()) and all(a.get("effective_lineage_id")==before.get("effective_lineage_id") for a in allocations if a.get("sale_lot_id")==lot_id),"absent-source lot scope/lineage differs",errors)
+            released=sum((_exact_nonnegative(a.get("quantity_exact")) or Decimal(0) for a in allocations if a.get("sale_lot_id")==lot_id),Decimal(0))
+            active=_exact_nonnegative(before.get("active_recovery_quantity_exact"));remaining=_exact_nonnegative(before.get("remaining_open_quantity_exact"))
+            if active is None or remaining is None or active<released:
+                errors.append("absent-source lot release underflows");continue
+            after=dict(before);after["active_recovery_quantity_exact"]=format(active-released,"f").rstrip("0").rstrip(".") if "." in format(active-released,"f") else format(active-released,"f");after["remaining_open_quantity_exact"]=format(remaining+released,"f").rstrip("0").rstrip(".") if "." in format(remaining+released,"f") else format(remaining+released,"f")
+            expected.append(after)
+            _require(current_lots.get(lot_id)==after,"absent-source current lot differs from zero-credit release",errors)
+        _require(after_lots==expected,"absent-source immutable lot postimages differ",errors)
+    return errors
+
+
+def _validate_five_role_current_source_transitions(
+    graph: dict[str, Any], receipt: dict[str, Any]
+) -> list[str]:
+    """Reconcile current BUY sources and posted fills to exact native evidence.
+
+    Bound transition receipts explain how source IDs changed. They cannot make
+    a cancelled stop active or turn an unposted provisional BUY into a fill.
+    """
+
+    errors: list[str] = []
+    preimage = graph.get("normalized_graph_preimage")
+    bindings = graph.get("source_bindings")
+    if not isinstance(preimage, dict) or not isinstance(bindings, list):
+        return ["five-role current source transition graph or bindings are missing"]
+
+    native_bundles: dict[tuple[str, str], dict[str, Any]] = {}
+    transition_receipts: dict[str, dict[str, Any]] = {}
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            continue
+        payload, path, raw_sha256 = _load_bound_json(binding)
+        if not isinstance(payload, dict):
+            continue
+        scope = payload.get("scope")
+        rows = payload.get("sources", payload.get("calls"))
+        if (
+            isinstance(scope, dict)
+            and isinstance(rows, list)
+            and len(rows) == len(FIVE_ROLE_NATIVE_SEMANTIC_ROLES)
+            and all(isinstance(row, dict) for row in rows)
+            and {_native_semantic_role(row) for row in rows}
+            == set(FIVE_ROLE_NATIVE_SEMANTIC_ROLES)
+        ):
+            identity = (
+                str(scope.get("tenant_session_id") or ""),
+                str(scope.get("account_id") or ""),
+            )
+            if identity in FIVE_ROLE_NATIVE_SCOPES:
+                _require(
+                    identity not in native_bundles,
+                    f"five-role duplicate native transition scope: {identity}",
+                    errors,
+                )
+                native_bundles[identity] = payload
+        artifact = str(payload.get("artifact") or "")
+        if artifact in {
+            FIVE_ROLE_REPLACEMENT_RECEIPT_ARTIFACT,
+            FIVE_ROLE_DURABLE_FILL_RECEIPT_ARTIFACT,
+        }:
+            _require(
+                artifact not in transition_receipts
+                and raw_sha256 == binding.get("raw_sha256")
+                and _canonical_json_sha256(payload) == binding.get("payload_sha256"),
+                f"five-role bound source transition receipt is duplicate or changed: {artifact}",
+                errors,
+            )
+            transition_receipts[artifact] = payload
+    _require(
+        set(native_bundles) == FIVE_ROLE_NATIVE_SCOPES,
+        "five-role current BUY source native bundles are incomplete",
+        errors,
+    )
+    if set(native_bundles) != FIVE_ROLE_NATIVE_SCOPES:
+        return errors
+
+    native_active: list[dict[str, str]] = []
+    native_raw_buys: dict[tuple[str, str, str], tuple[str, Decimal, str]] = {}
+    for identity in sorted(FIVE_ROLE_NATIVE_SCOPES):
+        bundle = native_bundles[identity]
+        by_role = {
+            _native_semantic_role(row): row
+            for row in bundle.get("sources", bundle.get("calls", []))
+            if isinstance(row, dict)
+        }
+        native_by_surface: list[list[dict[str, str]]] = []
+        for semantic_role in ("LIVE_PORTFOLIO_SNAPSHOT", "ONGOING_ORDER_STATE"):
+            call = by_role.get(semantic_role, {})
+            result = call.get("result", call.get("structured_result"))
+            surface = _native_result_surface(result)
+            stop_container = surface.get("stoplosses") if isinstance(surface, dict) else None
+            stop_rows = (
+                stop_container.get("stoplosses")
+                if isinstance(stop_container, dict)
+                else stop_container
+            )
+            _require(
+                isinstance(stop_rows, list),
+                f"five-role native active BUY stop rows are missing: {identity}/{semantic_role}",
+                errors,
+            )
+            normalized_rows: list[dict[str, str]] = []
+            if isinstance(stop_rows, list):
+                for row in stop_rows:
+                    if not isinstance(row, dict) or str(row.get("side") or "").upper() != "BUY":
+                        continue
+                    if str(row.get("status") or "").upper() != "ACTIVE":
+                        continue
+                    source_id = str(row.get("stop_loss_id") or "")
+                    account = str(row.get("account_id") or "")
+                    orderbook = str(row.get("orderbook_id") or "")
+                    quantity = _exact_nonnegative(row.get("volume"))
+                    _require(
+                        bool(source_id)
+                        and account == identity[1]
+                        and bool(orderbook)
+                        and quantity is not None
+                        and quantity > 0,
+                        f"five-role native active BUY row has invalid exact identity: {identity}/{source_id}",
+                        errors,
+                    )
+                    if source_id and quantity is not None:
+                        normalized_rows.append(
+                            {
+                                "source_id": source_id,
+                                "tenant_session_id": identity[0],
+                                "account_id": account,
+                                "orderbook_id": orderbook,
+                                "quantity_exact": format(quantity.normalize(), "f"),
+                                "side": "BUY",
+                                "status": "ACTIVE",
+                            }
+                        )
+            normalized_rows.sort(
+                key=lambda row: (
+                    row["tenant_session_id"], row["account_id"],
+                    row["orderbook_id"], row["source_id"],
+                )
+            )
+            _require(
+                len({row["source_id"] for row in normalized_rows}) == len(normalized_rows),
+                f"five-role native active BUY source ID is duplicated: {identity}/{semantic_role}",
+                errors,
+            )
+            native_by_surface.append(normalized_rows)
+            regular_orders = surface.get("open_orders") if isinstance(surface, dict) else None
+            if isinstance(regular_orders, dict):
+                regular_orders = regular_orders.get("orders")
+            _require(
+                isinstance(regular_orders, list)
+                and not any(
+                    isinstance(row, dict)
+                    and str(row.get("side") or row.get("order_type") or "").upper() == "BUY"
+                    for row in regular_orders
+                ),
+                f"five-role native active regular BUY requires explicit source reconciliation: {identity}/{semantic_role}",
+                errors,
+            )
+        if len(native_by_surface) == 2:
+            _require(
+                native_by_surface[0] == native_by_surface[1],
+                f"five-role native active BUY source snapshot/ongoing mismatch: {identity}",
+                errors,
+            )
+            native_active.extend(native_by_surface[0])
+
+        raw_order_call = by_role.get("RAW_OPEN_ORDER_STATE", {})
+        raw_order_surface = _native_result_surface(
+            raw_order_call.get("result", raw_order_call.get("structured_result"))
+        )
+        raw_open_orders = (
+            raw_order_surface.get("orders")
+            if isinstance(raw_order_surface, dict)
+            else None
+        )
+        _require(
+            isinstance(raw_open_orders, list)
+            and not any(
+                isinstance(row, dict)
+                and str(row.get("side") or row.get("order_type") or "").upper() == "BUY"
+                for row in raw_open_orders
+            ),
+            f"five-role raw active regular BUY requires explicit source reconciliation: {identity}",
+            errors,
+        )
+
+        transaction_call = by_role.get("TRANSACTION_CHRONOLOGY", {})
+        transaction_surface = _native_result_surface(
+            transaction_call.get("result", transaction_call.get("structured_result"))
+        )
+        raw_payload = (
+            transaction_surface.get("raw_payload")
+            if isinstance(transaction_surface, dict)
+            else None
+        )
+        transactions = (
+            raw_payload.get("transactions") if isinstance(raw_payload, dict) else None
+        )
+        if not isinstance(transactions, list):
+            errors.append(f"five-role durable BUY native chronology is missing: {identity}")
+            continue
+        for row in transactions:
+            if not isinstance(row, dict) or str(row.get("type") or "").upper() != "BUY":
+                continue
+            source_id = str(row.get("id") or "")
+            raw_account = row.get("account")
+            raw_orderbook = row.get("orderbook")
+            volume = row.get("volume")
+            account = str(raw_account.get("id") or "") if isinstance(raw_account, dict) else ""
+            orderbook = str(raw_orderbook.get("id") or "") if isinstance(raw_orderbook, dict) else ""
+            quantity = _exact_nonnegative(
+                volume.get("value") if isinstance(volume, dict) else volume
+            )
+            key = (identity[0], identity[1], source_id)
+            _require(
+                bool(source_id)
+                and key not in native_raw_buys
+                and account == identity[1]
+                and bool(orderbook)
+                and quantity is not None
+                and quantity > 0,
+                f"five-role durable BUY native transaction is duplicated or foreign: {identity}/{source_id}",
+                errors,
+            )
+            if source_id and quantity is not None:
+                native_raw_buys[key] = (
+                    orderbook,
+                    quantity,
+                    str(row.get("tradeDate") or ""),
+                )
+
+    native_active.sort(
+        key=lambda row: (
+            row["tenant_session_id"], row["account_id"],
+            row["orderbook_id"], row["source_id"],
+        )
+    )
+    graph_active: list[dict[str, str]] = []
+    active_rows = _graph_rows(graph, "active_recovery_sources")
+    independent_rows = _graph_rows(graph, "independent_target_build_sources")
+    for row in active_rows + independent_rows:
+        quantity = _exact_nonnegative(row.get("source_quantity_exact"))
+        graph_active.append(
+            {
+                "source_id": _source_id(row),
+                "tenant_session_id": str(row.get("tenant_session_id") or ""),
+                "account_id": str(row.get("account_id") or ""),
+                "orderbook_id": str(row.get("orderbook_id") or ""),
+                "quantity_exact": format(quantity.normalize(), "f") if quantity is not None else "",
+                "side": "BUY",
+                "status": "ACTIVE",
+            }
+        )
+    graph_active.sort(
+        key=lambda row: (
+            row["tenant_session_id"], row["account_id"],
+            row["orderbook_id"], row["source_id"],
+        )
+    )
+    _require(
+        native_active == graph_active,
+        "five-role native active BUY source set differs from normalized graph",
+        errors,
+    )
+
+    transition_evidence = preimage.get("source_transition_evidence")
+    if transition_evidence is None and not transition_receipts:
+        return errors
+    _require(
+        isinstance(transition_evidence, dict)
+        and transition_evidence.get("schema_version") == 1,
+        "five-role source transition evidence is missing or invalid",
+        errors,
+    )
+    if not isinstance(transition_evidence, dict):
+        return errors
+    native_claim = transition_evidence.get("native_active_buy_sources")
+    _require(
+        native_claim == native_active
+        and transition_evidence.get("native_active_buy_set_sha256")
+        == _canonical_json_sha256(native_active),
+        "five-role source transition native active BUY set differs from broker bundles",
+        errors,
+    )
+
+    replacement_events = transition_evidence.get("replacement_events")
+    durable_events = transition_evidence.get("durable_fill_events")
+    scoped_seed_contract = preimage.get("post_base_scope_contract_version") == 1
+    _require(
+        isinstance(replacement_events, list)
+        and isinstance(durable_events, list)
+        and all(isinstance(row, dict) for row in replacement_events + durable_events),
+        "five-role source transition event arrays are invalid",
+        errors,
+    )
+    if not isinstance(replacement_events, list) or not isinstance(durable_events, list):
+        return errors
+    _require(
+        transition_evidence.get("replacement_set_sha256")
+        == _canonical_json_sha256(replacement_events)
+        and transition_evidence.get("durable_fill_set_sha256")
+        == _canonical_json_sha256(durable_events),
+        "five-role source transition event digest mismatch",
+        errors,
+    )
+    transition_parity = graph.get("current_parity", {}).get("source_transition")
+    _require(
+        isinstance(transition_parity, dict)
+        and transition_parity.get("replacement_event_count") == len(replacement_events)
+        and transition_parity.get("replacement_set_sha256")
+        == transition_evidence.get("replacement_set_sha256")
+        and transition_parity.get("durable_fill_event_count") == len(durable_events)
+        and transition_parity.get("durable_fill_set_sha256")
+        == transition_evidence.get("durable_fill_set_sha256")
+        and transition_parity.get("native_active_buy_source_count") == len(native_active)
+        and transition_parity.get("native_active_buy_set_sha256")
+        == transition_evidence.get("native_active_buy_set_sha256"),
+        "five-role source transition current parity differs from graph evidence",
+        errors,
+    )
+
+    native_by_id = {row["source_id"]: row for row in native_active}
+    _require(
+        len(native_by_id) == len(native_active),
+        "five-role native active BUY source IDs are duplicated across accounts",
+        errors,
+    )
+    graph_by_id = {_source_id(row): row for row in active_rows + independent_rows}
+    buy_sources = _graph_rows(graph, "buy_sources")
+    buy_by_id = {_source_id(row): row for row in buy_sources}
+    fill_allocations = _graph_rows(graph, "qualifying_fill_allocations")
+    lots = {str(row.get("sale_lot_id") or ""): row for row in _graph_rows(graph, "immutable_sale_lots")}
+
+    if replacement_events:
+        replacement_receipt = transition_receipts.get(FIVE_ROLE_REPLACEMENT_RECEIPT_ARTIFACT)
+        _require(
+            isinstance(replacement_receipt, dict)
+            and isinstance(replacement_receipt.get("source_replacements"), list),
+            "five-role source replacement receipt is not pinned",
+            errors,
+        )
+        receipt_rows = (
+            replacement_receipt.get("source_replacements", [])
+            if isinstance(replacement_receipt, dict)
+            else []
+        )
+        _require(
+            all(
+                isinstance(row, dict)
+                and row.get("side") == "BUY"
+                and row.get("old_source_absent_current") is True
+                and row.get("replacement_source_active") is True
+                and _exact_decimal(row.get("fill_credit_quantity_exact")) == 0
+                and _exact_decimal(row.get("economic_restoration_credit_quantity_exact")) == 0
+                for row in receipt_rows
+            ),
+            "five-role source replacement receipt claims fill credit or lacks exact active readback",
+            errors,
+        )
+        projected = [
+            {
+                "old_source_id": str(row.get("old_source_id") or ""),
+                "replacement_source_id": str(row.get("replacement_source_id") or ""),
+                "source_class": str(row.get("source_class") or ""),
+                "tenant_session_id": str(row.get("tenant_session_id") or ""),
+                "account_id": str(row.get("account_id") or ""),
+                "orderbook_id": str(row.get("orderbook_id") or ""),
+                "quantity_exact": str(row.get("quantity_exact") or ""),
+            }
+            for row in receipt_rows if isinstance(row, dict)
+        ]
+        projected.sort(key=lambda row: (
+            row["tenant_session_id"], row["account_id"],
+            row["orderbook_id"], row["old_source_id"],
+        ))
+        replacement_fields = (
+            "old_source_id", "replacement_source_id", "source_class",
+            "tenant_session_id", "account_id", "orderbook_id", "quantity_exact",
+        )
+        _require(
+            [
+                {field: row.get(field) for field in replacement_fields}
+                for row in replacement_events if isinstance(row, dict)
+            ] == projected
+            and len(receipt_rows) == len(projected) == _TRANSITION_RECEIPTS["replacement_rows"],
+            "five-role source replacement events differ from the configured bound receipt rows",
+            errors,
+        )
+    elif FIVE_ROLE_REPLACEMENT_RECEIPT_ARTIFACT in transition_receipts:
+        errors.append("five-role bound source replacement receipt is omitted from graph")
+
+    replacement_old_ids: set[str] = set()
+    replacement_new_ids: set[str] = set()
+    for row in replacement_events:
+        if not isinstance(row, dict):
+            continue
+        old_id = str(row.get("old_source_id") or "")
+        new_id = str(row.get("replacement_source_id") or "")
+        identity = (
+            str(row.get("tenant_session_id") or ""),
+            str(row.get("account_id") or ""),
+        )
+        quantity = _exact_nonnegative(row.get("quantity_exact"))
+        current = graph_by_id.get(new_id)
+        native = native_by_id.get(new_id)
+        independent = row.get("source_class") == "INDEPENDENT_TARGET_BUILD"
+        original_targets = row.get("original_target_allocations")
+        current_targets = [
+            {
+                "sale_lot_id": str(item.get("sale_lot_id") or ""),
+                "quantity_exact": str(item.get("quantity_exact") or ""),
+            }
+            for item in _graph_rows(graph, "active_recovery_allocations")
+            if _source_id(item) == new_id
+        ]
+        current_targets.sort(key=lambda item: item["sale_lot_id"])
+        _require(
+            bool(old_id) and bool(new_id) and old_id != new_id
+            and old_id not in replacement_old_ids
+            and new_id not in replacement_new_ids
+            and identity in FIVE_ROLE_NATIVE_SCOPES
+            and old_id not in graph_by_id
+            and old_id not in native_by_id
+            and old_id not in buy_by_id
+            and current is not None and native is not None
+            and (new_id in {_source_id(item) for item in independent_rows}) == independent
+            and row.get("source_class") in {"RECOVERY", "INDEPENDENT_TARGET_BUILD"}
+            and str(current.get("tenant_session_id") or "") == identity[0]
+            and str(current.get("account_id") or "") == identity[1]
+            and str(current.get("orderbook_id") or "") == str(row.get("orderbook_id") or "")
+            and native.get("tenant_session_id") == identity[0]
+            and native.get("account_id") == identity[1]
+            and native.get("orderbook_id") == str(row.get("orderbook_id") or "")
+            and quantity is not None and quantity > 0
+            and _exact_nonnegative(current.get("source_quantity_exact")) == quantity
+            and _exact_nonnegative(native.get("quantity_exact")) == quantity
+            and isinstance(original_targets, list)
+            and original_targets == current_targets
+            and (original_targets == [] if independent else bool(original_targets))
+            and sum(
+                (_exact_nonnegative(item.get("quantity_exact")) or Decimal("0"))
+                for item in original_targets
+            ) == (Decimal("0") if independent else quantity),
+            f"five-role source replacement identity or quantity mismatch: {old_id}->{new_id}",
+            errors,
+        )
+        replacement_old_ids.add(old_id)
+        replacement_new_ids.add(new_id)
+
+    if durable_events:
+        durable_receipt = transition_receipts.get(FIVE_ROLE_DURABLE_FILL_RECEIPT_ARTIFACT)
+        _require(
+            isinstance(durable_receipt, dict)
+            and isinstance(durable_receipt.get("transitions"), list),
+            "five-role durable BUY transition receipt is not pinned",
+            errors,
+        )
+        receipt_rows = (
+            durable_receipt.get("transitions", [])
+            if isinstance(durable_receipt, dict)
+            else []
+        )
+        transition_ids = [
+            str(row.get("transition_id") or "")
+            for row in receipt_rows if isinstance(row, dict)
+        ]
+        provisional_aliases = [
+            str(alias)
+            for row in receipt_rows if isinstance(row, dict)
+            for alias in (row.get("provisional_aliases") or [])
+        ]
+        _require(
+            all(transition_ids)
+            and len(set(transition_ids)) == len(transition_ids)
+            and all(
+                isinstance(row.get("provisional_aliases"), list)
+                for row in receipt_rows if isinstance(row, dict)
+            )
+            and all(provisional_aliases)
+            and len(set(provisional_aliases)) == len(provisional_aliases)
+            and not (set(provisional_aliases) & set(graph_by_id))
+            and not (set(provisional_aliases) & set(buy_by_id))
+            and not any(
+                _source_id(allocation) in provisional_aliases
+                for allocation in fill_allocations
+            ),
+            "five-role durable BUY transition ID or provisional alias is replayed as a source",
+            errors,
+        )
+        projected = [
+            {
+                "parent_source_id": str(row.get("parent_source_id") or ""),
+                "durable_source_id": str(row.get("durable_source_id") or ""),
+                "target_sale_lot_id": str(row.get("target_sale_lot_id") or ""),
+                "tenant_session_id": str(row.get("tenant_session_id") or ""),
+                "account_id": str(row.get("account_id") or ""),
+                "orderbook_id": str(row.get("orderbook_id") or ""),
+                "quantity_exact": format(
+                    (_exact_nonnegative(row.get("quantity")) or Decimal("0")).normalize(),
+                    "f",
+                ),
+            }
+            for row in receipt_rows if isinstance(row, dict)
+        ]
+        if scoped_seed_contract:
+            for row in projected:
+                raw = native_raw_buys.get(
+                    (
+                        row["tenant_session_id"],
+                        row["account_id"],
+                        row["durable_source_id"],
+                    )
+                )
+                row["trade_date"] = raw[2] if raw is not None else ""
+        projected.sort(key=lambda row: (
+            row["tenant_session_id"], row["account_id"],
+            row["orderbook_id"], row["parent_source_id"],
+            row["durable_source_id"],
+        ))
+        _require(
+            durable_events == projected
+            and len(receipt_rows) == len(projected) == _TRANSITION_RECEIPTS["durable_fill_rows"],
+            "five-role durable BUY events differ from the configured bound receipt rows",
+            errors,
+        )
+    elif FIVE_ROLE_DURABLE_FILL_RECEIPT_ARTIFACT in transition_receipts:
+        errors.append("five-role bound durable BUY receipt is omitted from graph")
+
+    durable_parents: set[str] = set()
+    durable_ids: set[str] = set()
+    for row in durable_events:
+        if not isinstance(row, dict):
+            continue
+        parent_id = str(row.get("parent_source_id") or "")
+        durable_id = str(row.get("durable_source_id") or "")
+        lot_id = str(row.get("target_sale_lot_id") or "")
+        identity = (
+            str(row.get("tenant_session_id") or ""),
+            str(row.get("account_id") or ""),
+        )
+        orderbook = str(row.get("orderbook_id") or "")
+        quantity = _exact_nonnegative(row.get("quantity_exact"))
+        raw = native_raw_buys.get((identity[0], identity[1], durable_id))
+        buy = buy_by_id.get(durable_id)
+        lot = lots.get(lot_id)
+        allocations = [
+            item for item in fill_allocations if _source_id(item) == durable_id
+        ]
+        _require(
+            bool(parent_id) and bool(durable_id) and parent_id != durable_id
+            and parent_id not in durable_parents
+            and durable_id not in durable_ids
+            and identity in FIVE_ROLE_NATIVE_SCOPES
+            and parent_id not in graph_by_id
+            and parent_id not in native_by_id
+            and parent_id not in buy_by_id
+            and durable_id not in graph_by_id
+            and raw is not None and raw[0] == orderbook
+            and buy is not None and lot is not None
+            and str(buy.get("tenant_session_id") or "") == identity[0]
+            and str(buy.get("account_id") or "") == identity[1]
+            and str(buy.get("orderbook_id") or orderbook) == orderbook
+            and str(lot.get("tenant_session_id") or "") == identity[0]
+            and str(lot.get("account_id") or "") == identity[1]
+            and str(lot.get("orderbook_id") or "") == orderbook
+            and quantity is not None and quantity > 0
+            and raw[1] == quantity
+            and (
+                not scoped_seed_contract
+                or (
+                    _canonical_trade_date(raw[2]) == raw[2]
+                    and row.get("trade_date") == raw[2]
+                )
+            )
+            and _exact_nonnegative(buy.get("source_quantity_exact")) == quantity
+            and len(allocations) == 1
+            and str(allocations[0].get("sale_lot_id") or "") == lot_id
+            and _exact_nonnegative(allocations[0].get("quantity_exact")) == quantity,
+            f"five-role durable BUY transition native/source/lot parity mismatch: {parent_id}->{durable_id}",
+            errors,
+        )
+        durable_parents.add(parent_id)
+        durable_ids.add(durable_id)
+
+    return errors
+
+
+def _five_role_open_lot_sets(preimage: dict[str, Any]) -> tuple[list[str], list[str]]:
+    lots = [
+        row
+        for row in preimage.get("immutable_sale_lots", [])
+        if isinstance(row, dict)
+    ]
+    accounting = sorted(
+        str(row.get("sale_lot_id") or "")
+        for row in lots
+        if (_exact_nonnegative(row.get("remaining_open_quantity_exact")) or Decimal("0"))
+        > 0
+    )
+    economic = sorted(
+        str(row.get("sale_lot_id") or "")
+        for row in lots
+        if (
+            _exact_nonnegative(row.get("economic_unrestored_quantity_exact"))
+            or Decimal("0")
+        )
+        > 0
+    )
+    return accounting, economic
+
+
+def _expected_five_role_projection_fields(
+    role: str, preimage: dict[str, Any]
+) -> dict[str, Any]:
+    accounting, economic = _five_role_open_lot_sets(preimage)
+    if role == "canonical":
+        field_names = (
+            "source_identity_to_lineage_map",
+            "effective_lineages",
+            "immutable_sale_lots",
+            "buy_sources",
+            "qualifying_fill_allocations",
+            "active_recovery_sources",
+            "independent_target_build_sources",
+            "active_recovery_allocations",
+            "current_terminal_closures",
+            "terminal_withdrawal_events",
+            "historical_terminal_closures",
+            "immutable_terminal_withdrawal_history",
+        )
+        return {field: preimage.get(field, []) for field in field_names}
+    if role in {"remediation", "dynamic", "mirror"}:
+        fields = {
+            field: preimage.get(field, [])
+            for field in FIVE_ROLE_PROJECTION_COMMON_FIELDS
+        }
+        fields["current_accounting_open_lot_ids"] = accounting
+        fields["current_economically_unrestored_lot_ids"] = economic
+        return fields
+    required_ids = set(accounting) | set(economic)
+    return {
+        "current_accounting_open_lot_ids": accounting,
+        "current_economically_unrestored_lot_ids": economic,
+        "open_lot_projection": [
+            row
+            for row in preimage.get("immutable_sale_lots", [])
+            if isinstance(row, dict) and str(row.get("sale_lot_id") or "") in required_ids
+        ],
+    }
+
+
+def _five_role_semantic_row_lot_ids(
+    role: str, row: dict[str, Any]
+) -> list[str] | None:
+    if role == "remediation":
+        sale_lots = row.get("sale_lots")
+        if not isinstance(sale_lots, list) or any(
+            not isinstance(lot, dict) for lot in sale_lots
+        ):
+            return None
+        return [str(lot.get("sale_lot_id") or "") for lot in sale_lots]
+    sale_lot_ids = row.get("sale_lot_ids")
+    if not isinstance(sale_lot_ids, list):
+        return None
+    return [str(lot_id or "") for lot_id in sale_lot_ids]
+
+
+def _five_role_quantity_sum(
+    rows: list[dict[str, Any]], field: str
+) -> Decimal | None:
+    values = [_exact_nonnegative(row.get(field)) for row in rows]
+    if any(value is None for value in values):
+        return None
+    return sum((value for value in values if value is not None), Decimal("0"))
+
+
+def _validate_five_role_semantic_rows(
+    graph: dict[str, Any], roles: dict[str, dict[str, Any]], receipt: dict[str, Any]
+) -> list[str]:
+    """Recompute native role-row meaning from the normalized graph.
+
+    Hash and projection equality alone do not prove that remediation, dynamic,
+    and mirror rows contain the graph's actual lots and quantities.
+    """
+
+    errors: list[str] = []
+    preimage = graph.get("normalized_graph_preimage")
+    if not isinstance(preimage, dict):
+        return ["five-role normalized graph preimage is missing"]
+    lots = {
+        str(row.get("sale_lot_id") or ""): row
+        for row in preimage.get("immutable_sale_lots", [])
+        if isinstance(row, dict)
+    }
+    lineages = {
+        str(row.get("effective_lineage_id") or ""): row
+        for row in preimage.get("effective_lineages", [])
+        if isinstance(row, dict)
+    }
+    receipt_parity = receipt.get("role_semantic_parity")
+    graph_parity = graph.get("role_semantic_parity")
+
+    for role in ("remediation", "dynamic", "mirror"):
+        payload = roles.get(role)
+        rows_value = payload.get("rows") if isinstance(payload, dict) else None
+        _require(
+            isinstance(rows_value, list)
+            and all(isinstance(row, dict) for row in rows_value)
+            and (bool(rows_value) or not lots),
+            f"five-role {role} semantic rows are missing or empty",
+            errors,
+        )
+        rows = (
+            [row for row in rows_value if isinstance(row, dict)]
+            if isinstance(rows_value, list)
+            else []
+        )
+        referenced: set[str] = set()
+        semantic_row_count = 0
+        for row_index, row in enumerate(rows):
+            row_ids = _five_role_semantic_row_lot_ids(role, row)
+            row_label = f"{role}[{row_index}]"
+            _require(
+                isinstance(row_ids, list)
+                and bool(row_ids)
+                and all(row_ids)
+                and len(row_ids) == len(set(row_ids)),
+                f"five-role {row_label} normalized sale-lot scope is invalid",
+                errors,
+            )
+            if not isinstance(row_ids, list) or not row_ids:
+                continue
+            semantic_row_count += 1
+            _require(
+                not referenced.intersection(row_ids)
+                and all(lot_id in lots for lot_id in row_ids),
+                f"five-role {row_label} sale-lot scope is duplicated or unknown",
+                errors,
+            )
+            if any(lot_id not in lots for lot_id in row_ids):
+                continue
+            referenced.update(row_ids)
+            lineage_ids = {
+                str(lots[lot_id].get("effective_lineage_id") or "")
+                for lot_id in row_ids
+            }
+            lineage_id = next(iter(lineage_ids)) if len(lineage_ids) == 1 else ""
+            lineage = lineages.get(lineage_id)
+            expected_ids = (
+                [str(value) for value in lineage.get("sale_lot_ids", [])]
+                if isinstance(lineage, dict)
+                else []
+            )
+            _require(
+                len(lineage_ids) == 1
+                and isinstance(lineage, dict)
+                and row_ids == expected_ids,
+                f"five-role {row_label} lineage/lot projection differs from graph",
+                errors,
+            )
+            lineage_lots = [lots[lot_id] for lot_id in row_ids]
+            first = lineage_lots[0]
+            for field in ("tenant_session_id", "account_id", "orderbook_id"):
+                expected_scope = str(
+                    (lineage.get(field) if isinstance(lineage, dict) else None)
+                    or first.get(field)
+                    or ""
+                )
+                _require(
+                    not expected_scope or str(row.get(field) or "") == expected_scope,
+                    f"five-role {row_label} {field} differs from graph",
+                    errors,
+                )
+            _require(
+                row.get("effective_lineage_id") in (None, "", lineage_id),
+                f"five-role {row_label} effective lineage differs from graph",
+                errors,
+            )
+
+            sold = _five_role_quantity_sum(
+                lineage_lots, "normalized_sold_quantity_exact"
+            )
+            filled = _five_role_quantity_sum(
+                lineage_lots, "qualifying_filled_quantity_exact"
+            )
+            active = _five_role_quantity_sum(
+                lineage_lots, "active_recovery_quantity_exact"
+            )
+            terminal = _five_role_quantity_sum(
+                lineage_lots, "terminal_closure_quantity_exact"
+            )
+            remaining = _five_role_quantity_sum(
+                lineage_lots, "remaining_open_quantity_exact"
+            )
+            economic = _five_role_quantity_sum(
+                lineage_lots, "economic_unrestored_quantity_exact"
+            )
+            expected_quantities = {
+                "remediation": {
+                    "normalized_sale_quantity_total": sold,
+                    "later_filled_quantity": filled,
+                    "sale_attributed_active_buy_quantity": active,
+                    "closed_no_reentry_quantity": terminal,
+                    "remaining_open_quantity": remaining,
+                    "economic_unrestored_quantity_exact": economic,
+                },
+                "dynamic": {
+                    "sale_attributed_active_buy_quantity": active,
+                    "accounting_unreserved_quantity_exact": remaining,
+                    "economic_unrestored_quantity_exact": economic,
+                },
+                "mirror": {
+                    "sale_attributed_active_buy_quantity": active,
+                    "accounting_unreserved_quantity_exact": remaining,
+                    "economic_unrestored_quantity_exact": economic,
+                    "r137_normalized_sold_quantity_exact": sold,
+                    "r137_qualifying_filled_quantity_exact": filled,
+                    "r137_active_recovery_quantity_exact": active,
+                    "r137_terminal_closure_quantity_exact": terminal,
+                    "r137_remaining_open_quantity_exact": remaining,
+                    "remaining_open_quantity_exact": remaining,
+                    "terminal_closure_quantity_exact": terminal,
+                },
+            }[role]
+            for field, expected in expected_quantities.items():
+                _require(
+                    expected is not None
+                    and _exact_nonnegative(row.get(field)) == expected,
+                    f"five-role {row_label} {field} differs from graph",
+                    errors,
+                )
+            for field in (
+                "current_planning_credit_quantity",
+                "current_economic_restoration_credit_quantity",
+            ):
+                _require(
+                    field in row and _exact_decimal(row.get(field)) == 0,
+                    f"five-role {row_label} grants or omits unfilled {field}",
+                    errors,
+                )
+            if role in {"dynamic", "mirror"}:
+                _require(
+                    _exact_decimal(
+                        row.get("unfilled_active_reservation_economic_credit_quantity")
+                    )
+                    == 0,
+                    f"five-role {row_label} grants unfilled economic credit",
+                    errors,
+                )
+                accounting_ids = sorted(
+                    lot_id
+                    for lot_id in row_ids
+                    if (_exact_nonnegative(lots[lot_id].get("remaining_open_quantity_exact")) or Decimal("0"))
+                    > 0
+                )
+                economic_ids = sorted(
+                    lot_id
+                    for lot_id in row_ids
+                    if (_exact_nonnegative(lots[lot_id].get("economic_unrestored_quantity_exact")) or Decimal("0"))
+                    > 0
+                )
+                for field, expected_ids_for_field in (
+                    ("open_sale_lot_ids", accounting_ids),
+                    ("accounting_open_sale_lot_ids", accounting_ids),
+                    ("economically_unrestored_sale_lot_ids", economic_ids),
+                ):
+                    _require(
+                        [str(value) for value in row.get(field, [])]
+                        == expected_ids_for_field,
+                        f"five-role {row_label} {field} differs from graph",
+                        errors,
+                    )
+                if role == "mirror":
+                    _require(
+                        [str(value) for value in row.get("r137_sale_lot_ids", [])]
+                        == row_ids,
+                        f"five-role {row_label} r137 sale-lot scope differs from graph",
+                        errors,
+                    )
+            else:
+                for nested, lot_id in zip(row.get("sale_lots", []), row_ids):
+                    canonical = lots[lot_id]
+                    _require(
+                        str(nested.get("sale_transaction_id") or "")
+                        == str(canonical.get("sale_transaction_id") or "")
+                        and str(nested.get("sale_timestamp") or "")
+                        == str(canonical.get("sale_timestamp") or "")
+                        and _exact_nonnegative(nested.get("sold_quantity"))
+                        == _exact_nonnegative(
+                            canonical.get("normalized_sold_quantity_exact")
+                        )
+                        and _exact_nonnegative(
+                            nested.get("qualifying_filled_quantity")
+                        )
+                        == _exact_nonnegative(
+                            canonical.get("qualifying_filled_quantity_exact")
+                        )
+                        and _exact_nonnegative(nested.get("active_recovery_quantity"))
+                        == _exact_nonnegative(
+                            canonical.get("active_recovery_quantity_exact")
+                        )
+                        and _exact_nonnegative(nested.get("closed_no_reentry_quantity"))
+                        == _exact_nonnegative(
+                            canonical.get("terminal_closure_quantity_exact")
+                        )
+                        and _exact_nonnegative(nested.get("remaining_open_quantity"))
+                        == _exact_nonnegative(
+                            canonical.get("remaining_open_quantity_exact")
+                        )
+                        and _exact_nonnegative(
+                            nested.get("economic_unrestored_quantity_exact")
+                        )
+                        == _exact_nonnegative(
+                            canonical.get("economic_unrestored_quantity_exact")
+                        ),
+                        f"five-role {row_label} nested sale lot differs from graph: {lot_id}",
+                        errors,
+                    )
+
+        _require(
+            referenced == set(lots),
+            f"five-role {role} semantic rows do not cover the normalized lot set",
+            errors,
+        )
+        expected_parity = {
+            "status": "PASSED",
+            "native_row_count": len(rows),
+            "semantic_row_count": semantic_row_count,
+            "referenced_sale_lot_count": len(referenced),
+            "complete_sale_lot_parity": referenced == set(lots),
+            "native_rows_sha256": _canonical_json_sha256(rows),
+            "semantic_projection_sha256": payload.get(
+                "normalized_graph_projection_sha256"
+            )
+            if isinstance(payload, dict)
+            else None,
+        }
+        payload_parity = (
+            payload.get("normalized_graph_semantic_parity")
+            if isinstance(payload, dict)
+            else None
+        )
+        receipt_role_parity = (
+            receipt_parity.get(role) if isinstance(receipt_parity, dict) else None
+        )
+        graph_role_parity = (
+            graph_parity.get(role) if isinstance(graph_parity, dict) else None
+        )
+        _require(
+            payload_parity == expected_parity
+            and receipt_role_parity == expected_parity
+            and graph_role_parity == expected_parity,
+            f"five-role {role} semantic row parity differs from normalized graph",
+            errors,
+        )
+    return errors
+
+
+def _validate_five_role_semantic_projections(
+    graph: dict[str, Any], roles: dict[str, dict[str, Any]], receipt: dict[str, Any]
+) -> list[str]:
+    """Reject role files that are bound by hash but do not represent the graph."""
+
+    errors: list[str] = []
+    preimage = graph.get("normalized_graph_preimage")
+    if not isinstance(preimage, dict):
+        return ["five-role normalized graph preimage is missing"]
+    receipt_roles = receipt.get("roles")
+    receipt_parity = receipt.get("role_semantic_parity")
+    _require(
+        isinstance(receipt_roles, dict) and isinstance(receipt_parity, dict),
+        "five-role receipt semantic projection parity is missing",
+        errors,
+    )
+    expected_projections: dict[str, dict[str, Any]] = {}
+    for role in FIVE_ROLE_SPECS:
+        payload = roles.get(role)
+        metadata = receipt_roles.get(role) if isinstance(receipt_roles, dict) else None
+        projection = (
+            payload.get("normalized_graph_projection")
+            if isinstance(payload, dict)
+            else None
+        )
+        top_digest = (
+            payload.get("normalized_graph_projection_sha256")
+            if isinstance(payload, dict)
+            else None
+        )
+        _require(
+            isinstance(projection, dict),
+            f"five-role normalized graph projection is missing: {role}",
+            errors,
+        )
+        if not isinstance(projection, dict):
+            continue
+        embedded_digest = projection.get("projection_sha256")
+        projection_preimage = dict(projection)
+        projection_preimage.pop("projection_sha256", None)
+        observed_digest = _canonical_json_sha256(projection_preimage)
+        expected_fields = _expected_five_role_projection_fields(role, preimage)
+        expected_projection = {
+            "schema_version": 1,
+            "role": role,
+            "normalized_graph_sha256": graph.get("normalized_graph_sha256"),
+            "fields": expected_fields,
+        }
+        expected_projection["projection_sha256"] = _canonical_json_sha256(
+            expected_projection
+        )
+        expected_projections[role] = expected_projection
+        _require(
+            projection.get("schema_version") == 1
+            and projection.get("role") == role
+            and projection.get("normalized_graph_sha256")
+            == graph.get("normalized_graph_sha256")
+            and _is_sha256(top_digest)
+            and top_digest == embedded_digest == observed_digest,
+            f"five-role normalized graph projection digest is invalid: {role}",
+            errors,
+        )
+        _require(
+            projection == expected_projection,
+            f"five-role {role} semantic projection differs from normalized graph",
+            errors,
+        )
+        _require(
+            isinstance(metadata, dict)
+            and metadata.get("semantic_projection_sha256") == observed_digest,
+            f"five-role receipt semantic projection digest mismatch: {role}",
+            errors,
+        )
+        parity_row = receipt_parity.get(role) if isinstance(receipt_parity, dict) else None
+        _require(
+            isinstance(parity_row, dict)
+            and parity_row.get("status") == "PASSED"
+            and parity_row.get("semantic_projection_sha256") == observed_digest,
+            f"five-role receipt semantic parity did not pass: {role}",
+            errors,
+        )
+    _require(
+        isinstance(receipt_parity, dict)
+        and set(receipt_parity) == set(FIVE_ROLE_SPECS),
+        "five-role receipt semantic parity role set is incomplete",
+        errors,
+    )
+    _require(
+        graph.get("role_projections") == expected_projections
+        and receipt.get("role_projection_set_sha256")
+        == _canonical_json_sha256(expected_projections)
+        and graph.get("role_projection_set_sha256")
+        == receipt.get("role_projection_set_sha256"),
+        "five-role role-projection set digest mismatch",
+        errors,
+    )
+    return errors
+
+
+def _validate_five_role_envelope(
+    pinned: dict[str, Any],
+    *,
+    expected_release_id: str | None,
+) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, Any] | None]:
+    errors: list[str] = []
+    receipt = pinned.get("receipt")
+    _require(isinstance(receipt, dict), "five-role publication receipt is missing", errors)
+    if not isinstance(receipt, dict):
+        return errors, {}, None
+
+    release_id = str(pinned.get("release_id") or "")
+    _require(_is_sha256(release_id), "five-role release id is invalid", errors)
+    _require(
+        receipt.get("artifact") == FIVE_ROLE_PUBLICATION_ARTIFACT,
+        "five-role publication receipt artifact is invalid",
+        errors,
+    )
+    _require(
+        receipt.get("schema_version") == FIVE_ROLE_PUBLICATION_SCHEMA_VERSION,
+        "five-role publication receipt schema must be 2",
+        errors,
+    )
+    _require(
+        receipt.get("structural_status") == "PASSED",
+        "five-role publication receipt is not structurally passed",
+        errors,
+    )
+    _require(
+        isinstance(receipt.get("completion_blocker_codes"), list),
+        "five-role publication blocker list is missing",
+        errors,
+    )
+    _require(
+        receipt.get("release_id") == release_id,
+        "five-role pinned release and receipt identity differ",
+        errors,
+    )
+    if expected_release_id is not None:
+        _require(
+            release_id == expected_release_id,
+            "five-role pinned reader did not return the expected current release",
+            errors,
+        )
+
+    authority = receipt.get("authority")
+    _require(isinstance(authority, dict), "five-role receipt authority is missing", errors)
+    if isinstance(authority, dict):
+        _require(
+            set(authority)
+            == {
+                "trade_authority",
+                "broker_mutation",
+                "paper_mutation",
+                "tracked_repository_mutation",
+            },
+            "five-role receipt authority fields are not exact",
+            errors,
+        )
+        for field in (
+            "trade_authority",
+            "broker_mutation",
+            "paper_mutation",
+            "tracked_repository_mutation",
+        ):
+            _require(
+                authority.get(field) is False,
+                f"five-role receipt {field} must be false",
+                errors,
+            )
+
+    receipt_roles = receipt.get("roles")
+    _require(isinstance(receipt_roles, dict), "five-role receipt role map is missing", errors)
+    if not isinstance(receipt_roles, dict):
+        return errors, {}, None
+    _require(
+        set(receipt_roles) == set(FIVE_ROLE_SPECS),
+        "five-role publication role set mismatch",
+        errors,
+    )
+
+    loaded_roles = pinned.get("roles")
+    if not isinstance(loaded_roles, dict):
+        loaded_roles = {
+            role: pinned.get(role)
+            for role in FIVE_ROLE_SPECS
+            if isinstance(pinned.get(role), dict)
+        }
+    roles = {
+        role: payload
+        for role, payload in loaded_roles.items()
+        if role in FIVE_ROLE_SPECS and isinstance(payload, dict)
+    }
+    _require(
+        set(roles) == set(FIVE_ROLE_SPECS),
+        "five-role pinned reader payload set mismatch",
+        errors,
+    )
+
+    binding = {
+        field: receipt.get(field)
+        for field in FIVE_ROLE_BINDING_FIELDS
+    }
+    for field in FIVE_ROLE_BINDING_FIELDS:
+        value = binding[field]
+        if field.endswith("sha256"):
+            _require(_is_sha256(value), f"five-role binding {field} is invalid", errors)
+        else:
+            _require(bool(str(value or "")), f"five-role binding {field} is missing", errors)
+
+    for role, (artifact, schema_version) in FIVE_ROLE_SPECS.items():
+        payload = roles.get(role)
+        metadata = receipt_roles.get(role)
+        if not isinstance(payload, dict) or not isinstance(metadata, dict):
+            continue
+        _require(
+            metadata.get("artifact") == artifact
+            and metadata.get("schema_version") == schema_version,
+            f"five-role receipt identity mismatch for {role}",
+            errors,
+        )
+        _require(
+            payload.get("artifact") == artifact
+            and payload.get("schema_version") == schema_version,
+            f"five-role payload identity mismatch for {role}",
+            errors,
+        )
+        _require(
+            Path(str(metadata.get("filename") or "")).name
+            == str(metadata.get("filename") or "")
+            and str(metadata.get("filename") or "") not in {"", "publication.json"},
+            f"five-role receipt filename is invalid for {role}",
+            errors,
+        )
+        _require(
+            _is_sha256(metadata.get("raw_sha256"))
+            and _is_sha256(metadata.get("payload_sha256")),
+            f"five-role receipt hashes are invalid for {role}",
+            errors,
+        )
+        _require(
+            metadata.get("payload_sha256") == _canonical_json_sha256(payload),
+            f"five-role payload hash mismatch for {role}",
+            errors,
+        )
+        _require(
+            payload.get("governance_binding") == binding,
+            f"five-role governance binding mismatch for {role}",
+            errors,
+        )
+        _require(
+            all(payload.get(field) == value for field, value in binding.items()),
+            f"five-role top-level binding mismatch for {role}",
+            errors,
+        )
+
+    filenames = [
+        str(metadata.get("filename") or "")
+        for metadata in receipt_roles.values()
+        if isinstance(metadata, dict)
+    ]
+    _require(
+        len(filenames) == len(set(filenames)) == len(FIVE_ROLE_SPECS),
+        "five-role receipt filenames are missing or duplicated",
+        errors,
+    )
+
+    sources = receipt.get("source_bindings")
+    _require(isinstance(sources, list), "five-role source bindings are missing", errors)
+    if isinstance(sources, list):
+        source_keys: list[tuple[str, str]] = []
+        for source in sources:
+            if not isinstance(source, dict):
+                errors.append("five-role source binding is not an object")
+                continue
+            key = (str(source.get("role") or ""), str(source.get("path") or ""))
+            source_keys.append(key)
+            _require(
+                all(key)
+                and _is_sha256(source.get("raw_sha256"))
+                and _is_sha256(source.get("payload_sha256")),
+                f"five-role source binding is invalid for {key}",
+                errors,
+            )
+        _require(
+            source_keys == sorted(source_keys) and len(source_keys) == len(set(source_keys)),
+            "five-role source bindings are not uniquely sorted",
+            errors,
+        )
+        _require(
+            receipt.get("source_binding_sha256") == _canonical_json_sha256(sources),
+            "five-role source binding digest mismatch",
+            errors,
+        )
+        _require(
+            receipt.get("pinned_input_set_sha256") == _canonical_json_sha256(sources),
+            "five-role pinned input digest mismatch",
+            errors,
+        )
+
+    evidence = receipt.get("publication_evidence")
+    _require(
+        isinstance(evidence, dict)
+        and receipt.get("publication_evidence_sha256")
+        == _canonical_json_sha256(evidence),
+        "five-role publication evidence digest mismatch",
+        errors,
+    )
+    release_preimage = _five_role_release_preimage(receipt)
+    _require(release_preimage is not None, "five-role release preimage is incomplete", errors)
+    if release_preimage is not None:
+        _require(
+            _canonical_json_sha256(release_preimage) == release_id,
+            "five-role release id does not bind the receipt",
+            errors,
+        )
+
+    canonical = roles.get("canonical", {})
+    graph = _normalized_graph_surface(pinned, canonical)
+    _require(graph is not None, "five-role normalized graph is missing", errors)
+    if graph is not None:
+        _require(
+            canonical.get("normalized_governance_graph") == graph,
+            "five-role canonical normalized graph differs from the pinned graph",
+            errors,
+        )
+        _require(
+            graph.get("artifact") == "PORTFOLIO_GOVERNANCE_NORMALIZED_GRAPH"
+            and graph.get("schema_version") == 1,
+            "five-role normalized graph identity is invalid",
+            errors,
+        )
+        preimage = graph.get("normalized_graph_preimage")
+        _require(isinstance(preimage, dict), "five-role normalized graph preimage is missing", errors)
+        if isinstance(preimage, dict):
+            _require(
+                graph.get("normalized_graph_sha256") == _canonical_json_sha256(preimage),
+                "five-role normalized graph hash mismatch",
+                errors,
+            )
+            events = preimage.get("terminal_withdrawal_events", [])
+            _require(
+                isinstance(events, list)
+                and graph.get("lifecycle_event_set_sha256")
+                == _canonical_json_sha256(events),
+                "five-role lifecycle event digest mismatch",
+                errors,
+            )
+        for field, value in binding.items():
+            _require(
+                graph.get(field) == value,
+                f"five-role normalized graph binding mismatch for {field}",
+                errors,
+            )
+        if isinstance(sources, list):
+            _require(
+                graph.get("source_bindings") == sources,
+                "five-role normalized graph source bindings differ from the receipt",
+                errors,
+            )
+        _require(
+            graph.get("current_parity") == receipt.get("current_parity"),
+            "five-role normalized graph parity differs from the receipt",
+            errors,
+        )
+        _require(
+            sorted(graph.get("completion_blocker_codes", []))
+            == sorted(receipt.get("completion_blocker_codes", [])),
+            "five-role normalized graph blockers differ from the receipt",
+            errors,
+        )
+    return errors, roles, graph
+
+
+def _validate_date_only_sale_lot(lot: dict[str, Any]) -> list[str]:
+    """Independent guard: a reporting day grants neither order nor recovery proof."""
+    if lot.get("sale_timestamp_precision") != "BROKER_DATE_ONLY" and "date_only_evidence" not in lot:
+        return []
+    errors: list[str] = []
+    lot_id = str(lot.get("sale_lot_id") or "")
+    evidence = lot.get("date_only_evidence")
+    valid = isinstance(evidence, dict) and set(evidence) == {
+        "schema_version", "raw_date", "reporting_timezone", "timezone_basis",
+        "day_start_inclusive", "day_end_exclusive",
+    }
+    if valid:
+        day = str(evidence.get("raw_date") or "")
+        try:
+            lower = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=ZoneInfo(str(evidence.get("reporting_timezone"))))
+            upper = lower + timedelta(days=1)
+            valid = (
+                len(day) == 10 and day == lower.strftime("%Y-%m-%d")
+                and type(evidence.get("schema_version")) is int
+                and evidence.get("schema_version") == 1
+                and evidence.get("timezone_basis") == "AUTHENTICATED_BROKER_REPORTING_TIMEZONE"
+                and evidence.get("day_start_inclusive") == lower.isoformat()
+                and evidence.get("day_end_exclusive") == upper.isoformat()
+                and lot.get("sale_timestamp") in (day, day + "T00:00:00")
+            )
+        except (ValueError, KeyError):
+            valid = False
+    _require(valid and lot.get("sale_timestamp_precision") == "BROKER_DATE_ONLY",
+             f"date-only sale precision or day bounds are invalid: {lot_id}", errors)
+    sold = _exact_nonnegative(lot.get("normalized_sold_quantity_exact"))
+    _require(
+        sold is not None and sold > 0
+        and all(_exact_decimal(lot.get(field)) == 0 for field in (
+            "qualifying_filled_quantity_exact", "active_recovery_quantity_exact",
+            "terminal_closure_quantity_exact", "explicit_current_target_reduction_quantity_exact",
+        ))
+        and _exact_decimal(lot.get("remaining_open_quantity_exact")) == sold
+        and _exact_decimal(lot.get("economic_unrestored_quantity_exact")) == sold
+        and lot.get("terminal_closure_ids", []) == []
+        and all(lot.get(field) is None for field in ("sequence", "sale_sequence", "execution_sequence"))
+        and lot.get("path_governance_state") == "PATH_EVIDENCE_INCOMPLETE",
+        f"date-only sale must remain fully unresolved without order or credit claims: {lot_id}", errors,
+    )
+    return errors
+
+
+def _validate_normalized_graph_source_parity(
+    graph: dict[str, Any],
+    canonical: dict[str, Any],
+    receipt: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    preimage = graph.get("normalized_graph_preimage")
+    if not isinstance(preimage, dict):
+        return ["five-role normalized graph preimage is missing"]
+
+    array_fields = (
+        "immutable_sale_lots",
+        "buy_sources",
+        "qualifying_fill_allocations",
+        "active_recovery_sources",
+        "independent_target_build_sources",
+        "active_recovery_allocations",
+        "current_terminal_closures",
+        "terminal_withdrawal_events",
+        "historical_terminal_closures",
+        "immutable_terminal_withdrawal_history",
+    )
+    arrays: dict[str, list[dict[str, Any]]] = {}
+    for field in array_fields:
+        value = preimage.get(field)
+        _require(
+            isinstance(value, list) and all(isinstance(row, dict) for row in value),
+            f"five-role normalized graph {field} must be an object array",
+            errors,
+        )
+        arrays[field] = (
+            [row for row in value if isinstance(row, dict)]
+            if isinstance(value, list)
+            else []
+        )
+
+    graph_parity = graph.get("current_parity")
+    _require(isinstance(graph_parity, dict), "five-role current parity is missing", errors)
+    if isinstance(graph_parity, dict):
+        _require(
+            graph_parity.get("sold_lot_parity") is True
+            and graph_parity.get("current_source_parity") is True
+            and graph_parity.get("duplicate_source_count") == 0
+            and graph_parity.get("duplicate_allocation_count") == 0
+            and graph_parity.get("duplicate_lot_count") == 0
+            and graph_parity.get("omitted_source_count") == 0
+            and graph_parity.get("orphan_allocation_source_count") == 0
+            and graph_parity.get("overallocation_count") == 0
+            and graph_parity.get("mismatch_count") == 0,
+            "five-role current parity summary is not clean",
+            errors,
+        )
+        component_hashes = graph_parity.get("component_sha256")
+        expected_components = {
+            field: _canonical_json_sha256(preimage.get(field, []) or [])
+            for field in (
+                "immutable_sale_lots",
+                "active_recovery_sources",
+                "independent_target_build_sources",
+                "active_recovery_allocations",
+                "terminal_withdrawal_events",
+                "current_terminal_closures",
+            )
+        }
+        _require(
+            component_hashes == dict(sorted(expected_components.items())),
+            "five-role current parity component hashes are stale",
+            errors,
+        )
+
+    canonical_field_map = {
+        "immutable_sale_lots": "immutable_sale_lots",
+        "buy_sources": "buy_sources",
+        "qualifying_fill_allocations": "qualifying_fill_allocations",
+        "active_recovery_sources": "active_recovery_sources",
+        "independent_target_build_sources": "independent_target_build_sources",
+        "active_recovery_allocations": "active_recovery_allocations",
+        "current_terminal_closures": "terminal_closures",
+        "terminal_withdrawal_events": "terminal_withdrawal_events",
+        "historical_terminal_closures": "historical_terminal_closures",
+        "immutable_terminal_withdrawal_history": "immutable_terminal_withdrawal_history",
+    }
+    for graph_field, canonical_field in canonical_field_map.items():
+        if canonical_field in canonical:
+            _require(
+                canonical.get(canonical_field) == preimage.get(graph_field),
+                f"five-role canonical projection differs from normalized graph for {graph_field}",
+                errors,
+            )
+
+    # The arrays are the authority for the current release. A stale summary can
+    # otherwise claim sold-lot coverage that no longer exists after a stop
+    # replacement or fill, even when every underlying lot and source reconciles.
+    _require(
+        canonical.get("summary") == preimage.get("summary"),
+        "five-role canonical summary differs from normalized graph",
+        errors,
+    )
+    expected_summary_counts = {
+        "buy_source_count": len(arrays["buy_sources"]),
+        "qualifying_fill_allocation_count": len(arrays["qualifying_fill_allocations"]),
+        "active_recovery_source_count": len(arrays["active_recovery_sources"]),
+        "active_recovery_allocation_count": len(arrays["active_recovery_allocations"]),
+        "terminal_closure_count": len(arrays["current_terminal_closures"]),
+        "withdrawn_expired_terminal_event_count": len(arrays["terminal_withdrawal_events"]),
+    }
+    open_quantities = [
+        _exact_nonnegative(row.get("remaining_open_quantity_exact"))
+        for row in arrays["immutable_sale_lots"]
+    ]
+    economic_quantities = [
+        _exact_nonnegative(row.get("economic_unrestored_quantity_exact"))
+        for row in arrays["immutable_sale_lots"]
+    ]
+    active_quantities = [
+        _exact_nonnegative(row.get("source_quantity_exact"))
+        for row in arrays["active_recovery_sources"]
+    ]
+    active_economic_credit = [
+        _exact_nonnegative(row.get("economic_restoration_credit_quantity_exact"))
+        for row in arrays["active_recovery_sources"]
+    ]
+    _require(
+        all(
+            value is not None
+            for values in (
+                open_quantities,
+                economic_quantities,
+                active_quantities,
+                active_economic_credit,
+            )
+            for value in values
+        ),
+        "five-role current summary source quantity is missing or invalid",
+        errors,
+    )
+    if all(
+        value is not None
+        for values in (
+            open_quantities,
+            economic_quantities,
+            active_quantities,
+            active_economic_credit,
+        )
+        for value in values
+    ):
+        expected_summary_counts.update(
+            {
+                "open_sale_lot_count": sum(value > 0 for value in open_quantities),
+                "economically_unrestored_sale_lot_count": sum(
+                    value > 0 for value in economic_quantities
+                ),
+            }
+        )
+        expected_summary_quantities = {
+            "open_sale_quantity_exact": sum(open_quantities, Decimal("0")),
+            "economically_unrestored_quantity_exact": sum(
+                economic_quantities, Decimal("0")
+            ),
+            "current_unfilled_active_source_quantity_exact": sum(
+                active_quantities, Decimal("0")
+            ),
+            "current_unfilled_active_source_economic_credit_exact": sum(
+                active_economic_credit, Decimal("0")
+            ),
+        }
+    else:
+        expected_summary_quantities = {}
+    for role_name, summary in (
+        ("normalized graph", preimage.get("summary")),
+        ("canonical", canonical.get("summary")),
+    ):
+        _require(
+            isinstance(summary, dict),
+            f"five-role {role_name} current summary is missing",
+            errors,
+        )
+        if not isinstance(summary, dict):
+            continue
+        for field, expected in expected_summary_counts.items():
+            actual = summary.get(field)
+            _require(
+                isinstance(actual, int)
+                and not isinstance(actual, bool)
+                and actual == expected,
+                f"five-role {role_name} current summary {field} differs from current rows",
+                errors,
+            )
+        for field, expected in expected_summary_quantities.items():
+            _require(
+                _exact_nonnegative(summary.get(field)) == expected,
+                f"five-role {role_name} current summary {field} differs from current rows",
+                errors,
+            )
+
+    # The post-base counters describe a bounded seed chronology. Later durable
+    # fills change the current rows, so the counters must carry their exact
+    # historical window rather than appear to be current cumulative metrics.
+    seed_history = preimage.get("post_base_transaction_history")
+    seed_summary = preimage.get("summary")
+    seed_metric_keys = (
+        {
+            key for key in seed_summary
+            if key.startswith("post_base_") and key != "post_base_metrics_scope"
+        }
+        if isinstance(seed_summary, dict) else set()
+    )
+    seed_contract_version = preimage.get("post_base_scope_contract_version")
+    _require(
+        seed_contract_version is None
+        or (isinstance(seed_contract_version, int)
+            and not isinstance(seed_contract_version, bool)
+            and seed_contract_version == 1),
+        "five-role post-base scope contract version is invalid",
+        errors,
+    )
+    scope_required = seed_contract_version == 1
+    if scope_required:
+        _require(
+            bool(seed_metric_keys),
+            "five-role post-base scope contract has no seed metrics",
+            errors,
+        )
+        _require(
+            isinstance(seed_history, list)
+            and bool(seed_history)
+            and all(isinstance(row, dict) for row in seed_history),
+            "five-role post-base seed metrics lack bounded object history",
+            errors,
+        )
+        if isinstance(seed_history, list) and seed_history and all(
+            isinstance(row, dict) for row in seed_history
+        ):
+            _require(
+                canonical.get("post_base_transaction_history") == seed_history,
+                "five-role canonical post-base seed history differs from normalized graph",
+                errors,
+            )
+            seed_dates = [
+                _canonical_trade_date(row.get("trade_date")) for row in seed_history
+            ]
+            seed_sides = [str(row.get("side") or "").upper() for row in seed_history]
+            _require(
+                all(seed_dates) and all(side in {"BUY", "SELL"} for side in seed_sides),
+                "five-role post-base seed history has invalid trade dates or sides",
+                errors,
+            )
+            if all(seed_dates) and all(
+                side in {"BUY", "SELL"} for side in seed_sides
+            ):
+                for field, side in (
+                    ("post_base_buy_source_count", "BUY"),
+                    ("post_base_sale_lot_count", "SELL"),
+                ):
+                    if field in seed_metric_keys:
+                        actual = seed_summary.get(field)
+                        expected = seed_sides.count(side)
+                        _require(
+                            isinstance(actual, int)
+                            and not isinstance(actual, bool)
+                            and actual == expected,
+                            f"five-role historical seed {field} differs from bounded history",
+                            errors,
+                        )
+                transition = preimage.get("source_transition_evidence")
+                events = (
+                    transition.get("durable_fill_events")
+                    if isinstance(transition, dict) else None
+                )
+                _require(
+                    isinstance(events, list)
+                    and all(isinstance(event, dict) for event in events),
+                    "five-role post-base later durable-fill events are invalid",
+                    errors,
+                )
+                if isinstance(events, list) and all(
+                    isinstance(event, dict) for event in events
+                ):
+                    event_dates = [
+                        _canonical_trade_date(event.get("trade_date"))
+                        for event in events
+                    ]
+                    _require(
+                        all(event_dates),
+                        "five-role post-base durable-fill trade date is invalid",
+                        errors,
+                    )
+                    if all(event_dates):
+                        cutoff = max(seed_dates)
+                        expected_scope = {
+                            "classification": "HISTORICAL_SEED_WINDOW_ONLY",
+                            "first_trade_date": min(seed_dates),
+                            "through_trade_date": cutoff,
+                            "source_row_count": len(seed_history),
+                            "source_set_sha256": _canonical_json_sha256(seed_history),
+                            "later_durable_fill_transition_count": sum(
+                                trade_date > cutoff for trade_date in event_dates
+                            ),
+                        }
+                        _require(
+                            isinstance(seed_summary, dict)
+                            and seed_summary.get("post_base_metrics_scope") == expected_scope,
+                            "five-role historical seed metrics scope is missing or stale",
+                            errors,
+                        )
+    else:
+        _require(
+            not isinstance(seed_summary, dict)
+            or "post_base_metrics_scope" not in seed_summary,
+            "five-role post-base scope is missing its contract marker",
+            errors,
+        )
+
+    lineages = _graph_rows(graph, "effective_lineages")
+    lineage_by_id = {
+        str(row.get("effective_lineage_id") or ""): row for row in lineages
+    }
+    _require(
+        all(lineage_by_id) and len(lineage_by_id) == len(lineages),
+        "five-role normalized graph lineage identity is missing or duplicated",
+        errors,
+    )
+
+    lots = arrays["immutable_sale_lots"]
+    lot_by_id = {str(row.get("sale_lot_id") or ""): row for row in lots}
+    _require(
+        all(lot_by_id) and len(lot_by_id) == len(lots),
+        "five-role normalized graph sale-lot identity is missing or duplicated",
+        errors,
+    )
+    for lot_id, lot in lot_by_id.items():
+        lineage_id = str(lot.get("effective_lineage_id") or "")
+        lineage = lineage_by_id.get(lineage_id)
+        _require(
+            lineage is not None
+            and lot_id in [str(value) for value in lineage.get("sale_lot_ids", [])],
+            f"five-role sale lot is missing from its lineage: {lot_id}",
+            errors,
+        )
+        quantities = {
+            field: _exact_nonnegative(lot.get(field))
+            for field in (
+                "normalized_sold_quantity_exact",
+                "qualifying_filled_quantity_exact",
+                "active_recovery_quantity_exact",
+                "terminal_closure_quantity_exact",
+                "remaining_open_quantity_exact",
+                "economic_unrestored_quantity_exact",
+            )
+        }
+        _require(
+            all(value is not None for value in quantities.values()),
+            f"five-role sale-lot quantity is invalid: {lot_id}",
+            errors,
+        )
+        if all(value is not None for value in quantities.values()):
+            sold = quantities["normalized_sold_quantity_exact"]
+            filled = quantities["qualifying_filled_quantity_exact"]
+            active = quantities["active_recovery_quantity_exact"]
+            terminal = quantities["terminal_closure_quantity_exact"]
+            remaining = quantities["remaining_open_quantity_exact"]
+            economic = quantities["economic_unrestored_quantity_exact"]
+            target_reduction = _exact_nonnegative(
+                lot.get(
+                    "explicit_current_target_reduction_quantity_exact",
+                    lot.get("explicit_target_reduction_quantity_exact", "0"),
+                )
+            )
+            assert sold is not None
+            assert filled is not None
+            assert active is not None
+            assert terminal is not None
+            assert remaining is not None
+            assert economic is not None
+            assert target_reduction is not None
+            _require(
+                sold == filled + active + terminal + remaining,
+                f"five-role sale-lot accounting parity mismatch: {lot_id}",
+                errors,
+            )
+            _require(
+                economic == sold - filled - target_reduction - terminal,
+                f"five-role sale-lot economic parity mismatch: {lot_id}",
+                errors,
+            )
+            if "parity_delta_exact" in lot:
+                _require(
+                    _exact_decimal(lot.get("parity_delta_exact")) == 0,
+                    f"five-role sale-lot parity delta is nonzero: {lot_id}",
+                    errors,
+                )
+
+    for lot in lot_by_id.values():
+        errors.extend(_validate_date_only_sale_lot(lot))
+
+    buy_sources = arrays["buy_sources"]
+    buy_by_id = {
+        _source_id(row): row for row in buy_sources
+    }
+    _require(
+        all(buy_by_id) and len(buy_by_id) == len(buy_sources),
+        "five-role buy-source identity is missing or duplicated",
+        errors,
+    )
+    fill_allocations = arrays["qualifying_fill_allocations"]
+    fill_ids: set[str] = set()
+    filled_by_source: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    filled_by_lot: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    for allocation in fill_allocations:
+        allocation_id = str(allocation.get("allocation_id") or "")
+        source_id = _source_id(allocation)
+        lot_id = str(allocation.get("sale_lot_id") or "")
+        quantity = _exact_nonnegative(allocation.get("quantity_exact"))
+        _require(
+            bool(allocation_id) and allocation_id not in fill_ids,
+            f"five-role fill allocation identity is missing or duplicated: {allocation_id}",
+            errors,
+        )
+        fill_ids.add(allocation_id)
+        _require(
+            source_id in buy_by_id and lot_id in lot_by_id and quantity is not None,
+            f"five-role fill allocation source, lot, or quantity is invalid: {allocation_id}",
+            errors,
+        )
+        if source_id in buy_by_id and lot_id in lot_by_id and quantity is not None:
+            source_lineage = buy_by_id[source_id].get("effective_lineage_id")
+            lot_lineage = lot_by_id[lot_id].get("effective_lineage_id")
+            _require(
+                allocation.get("effective_lineage_id")
+                == lot_lineage
+                and source_lineage in (None, "", lot_lineage),
+                f"five-role fill allocation lineage mismatch: {allocation_id}",
+                errors,
+            )
+            filled_by_source[source_id] += quantity
+            filled_by_lot[lot_id] += quantity
+    for source_id, source in buy_by_id.items():
+        exact_quantity_fields = (
+            "source_quantity_exact",
+            "allocated_recovery_quantity_exact",
+            "non_recovery_quantity_exact",
+            "unattributed_quantity_exact",
+        )
+        exact_quantities = {
+            field: _exact_nonnegative(source.get(field))
+            for field in exact_quantity_fields
+        }
+        exact_classifications_present = all(
+            field in source and exact_quantities[field] is not None
+            for field in exact_quantity_fields
+        )
+        total = exact_quantities["source_quantity_exact"]
+        allocated = exact_quantities["allocated_recovery_quantity_exact"]
+        non_recovery = exact_quantities["non_recovery_quantity_exact"]
+        unattributed = exact_quantities["unattributed_quantity_exact"]
+        semantic_classifications_valid = (
+            exact_classifications_present
+            and _buy_source_semantic_classifications_cover_quantities(
+                source,
+                allocated=allocated,
+                non_recovery=non_recovery,
+                unattributed=unattributed,
+            )
+        )
+        is_independent = source.get("classification") == INDEPENDENT_TARGET_BUILD_CLASS
+        if is_independent:
+            _require(
+                total is not None
+                and total > 0
+                and source.get("target_allocations") == []
+                and _exact_decimal(source.get("planning_accounting_reservation_quantity_exact")) == 0
+                and _exact_decimal(source.get("economic_restoration_credit_quantity_exact")) == 0
+                and _exact_decimal(source.get("executed_recovery_credit_quantity_exact")) == 0
+                and allocated == 0
+                and filled_by_source[source_id] == 0
+                and source.get("counts_for_factor_capacity_duplicate_risk") is True,
+                f"five-role independent buy-source semantics are invalid: {source_id}",
+                errors,
+            )
+        else:
+            _require(
+                exact_classifications_present,
+                f"five-role buy-source exact quantity classifications are missing or invalid: {source_id}",
+                errors,
+            )
+            _require(
+                exact_classifications_present
+                and total == allocated + non_recovery + unattributed,
+                f"five-role buy-source quantity parity mismatch: {source_id}",
+                errors,
+            )
+            _require(
+                exact_classifications_present
+                and not (
+                    unattributed > 0
+                    and (allocated > 0 or non_recovery > 0)
+                ),
+                f"five-role buy-source is both exactly classified and unattributed: {source_id}",
+                errors,
+            )
+            _require(
+                semantic_classifications_valid,
+                f"five-role buy-source semantic classifications do not cover exact quantity buckets: {source_id}",
+                errors,
+            )
+        _require(
+            allocated is not None and filled_by_source[source_id] == allocated,
+            f"five-role buy-source allocation parity mismatch: {source_id}",
+            errors,
+        )
+    for lot_id, lot in lot_by_id.items():
+        _require(
+            filled_by_lot[lot_id]
+            == _exact_nonnegative(lot.get("qualifying_filled_quantity_exact")),
+            f"five-role filled lot parity mismatch: {lot_id}",
+            errors,
+        )
+
+    active_sources = arrays["active_recovery_sources"]
+    active_by_id = {
+        _source_id(row): row
+        for row in active_sources
+    }
+    _require(
+        all(active_by_id) and len(active_by_id) == len(active_sources),
+        "five-role active-source identity is missing or duplicated",
+        errors,
+    )
+    active_allocations = arrays["active_recovery_allocations"]
+    active_allocation_ids: set[str] = set()
+    active_by_source: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    active_by_lot: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    for allocation in active_allocations:
+        allocation_id = str(allocation.get("allocation_id") or "")
+        source_id = _source_id(allocation)
+        lot_id = str(allocation.get("sale_lot_id") or "")
+        quantity = _exact_nonnegative(allocation.get("quantity_exact"))
+        _require(
+            bool(allocation_id) and allocation_id not in active_allocation_ids,
+            f"five-role active allocation identity is missing or duplicated: {allocation_id}",
+            errors,
+        )
+        active_allocation_ids.add(allocation_id)
+        _require(
+            source_id in active_by_id and lot_id in lot_by_id and quantity is not None,
+            f"five-role active allocation source, lot, or quantity is invalid: {allocation_id}",
+            errors,
+        )
+        if source_id in active_by_id and lot_id in lot_by_id and quantity is not None:
+            source = active_by_id[source_id]
+            lineage = lot_by_id[lot_id].get("effective_lineage_id")
+            _require(
+                allocation.get("effective_lineage_id") == lineage
+                and source.get("effective_lineage_id") in (None, "", lineage),
+                f"five-role active allocation lineage mismatch: {allocation_id}",
+                errors,
+            )
+            active_by_source[source_id] += quantity
+            active_by_lot[lot_id] += quantity
+
+    for source_id, source in active_by_id.items():
+        total = _exact_nonnegative(source.get("source_quantity_exact"))
+        allocated = _exact_nonnegative(source.get("allocated_recovery_quantity_exact"))
+        unattributed = _exact_nonnegative(source.get("unattributed_quantity_exact", "0"))
+        _require(
+            source.get("classification") != INDEPENDENT_TARGET_BUILD_CLASS
+            and None not in {total, allocated, unattributed}
+            and total == allocated + unattributed
+            and (
+                (allocated == total and unattributed == 0)
+                or (allocated == 0 and unattributed == total)
+            ),
+            f"five-role active-source quantity parity mismatch: {source_id}",
+            errors,
+        )
+        _require(
+            allocated is not None and active_by_source[source_id] == allocated,
+            f"five-role active-source allocation parity mismatch: {source_id}",
+            errors,
+        )
+        _require(
+            "economic_restoration_credit_quantity_exact" in source
+            and "executed_recovery_credit_quantity_exact" in source
+            and _exact_decimal(
+                source.get("economic_restoration_credit_quantity_exact")
+            )
+            == 0
+            and _exact_decimal(source.get("executed_recovery_credit_quantity_exact"))
+            == 0,
+            f"five-role active unfilled source grants economic or executed credit: {source_id}",
+            errors,
+        )
+    for lot_id, lot in lot_by_id.items():
+        _require(
+            active_by_lot[lot_id]
+            == _exact_nonnegative(lot.get("active_recovery_quantity_exact")),
+            f"five-role active lot parity mismatch: {lot_id}",
+            errors,
+        )
+
+    independent_sources = arrays["independent_target_build_sources"]
+    independent_by_id = {_source_id(row): row for row in independent_sources}
+    _require(
+        all(independent_by_id)
+        and len(independent_by_id) == len(independent_sources),
+        "five-role independent target-build source identity is missing or duplicated",
+        errors,
+    )
+    for source_id, source in independent_by_id.items():
+        _require(
+            source.get("classification") == INDEPENDENT_TARGET_BUILD_CLASS
+            and (_exact_nonnegative(source.get("source_quantity_exact")) or Decimal("0")) > 0
+            and _exact_decimal(source.get("allocated_recovery_quantity_exact")) == 0
+            and _exact_decimal(source.get("planning_accounting_reservation_quantity_exact")) == 0
+            and _exact_decimal(source.get("sold_lot_allocation_antal", 0)) == 0
+            and _exact_decimal(source.get("planning_credit_antal", 0)) == 0
+            and _exact_decimal(source.get("fill_credit_antal", 0)) == 0
+            and _exact_decimal(source.get("economic_restoration_credit_quantity_exact")) == 0
+            and _exact_decimal(source.get("economic_restoration_credit_antal", 0)) == 0
+            and _exact_decimal(source.get("executed_recovery_credit_quantity_exact")) == 0
+            and _exact_decimal(source.get("executed_recovery_credit_antal", 0)) == 0
+            and source.get("target_allocations") == []
+            and source.get("counts_for_factor_capacity_duplicate_risk") is True
+            and source_id not in active_by_id
+            and source_id not in buy_by_id
+            and source_id not in filled_by_source,
+            f"five-role independent target-build semantics are invalid: {source_id}",
+            errors,
+        )
+    graph_parity = graph.get("current_parity")
+    _require(
+        isinstance(graph_parity, dict),
+        "five-role normalized graph current parity is missing",
+        errors,
+    )
+    if isinstance(graph_parity, dict):
+        recovery_quantity = sum(
+            (_exact_nonnegative(row.get("source_quantity_exact")) or Decimal("0"))
+            for row in active_sources
+        )
+        independent_quantity = sum(
+            (_exact_nonnegative(row.get("source_quantity_exact")) or Decimal("0"))
+            for row in independent_sources
+        )
+        _require(
+            graph_parity.get("current_source_count")
+            == len(active_sources) + len(independent_sources)
+            and graph_parity.get("sold_lot_recovery_source_count") == len(active_sources),
+            "five-role current source counts misclassify independent inventory",
+            errors,
+        )
+        _require(
+            _exact_nonnegative(graph_parity.get("current_source_quantity_antal"))
+            == recovery_quantity + independent_quantity
+            and _exact_nonnegative(
+                graph_parity.get("sold_lot_recovery_source_quantity_antal")
+            ) == recovery_quantity
+            and graph_parity.get("independent_target_build_source_count")
+            == len(independent_sources)
+            and _exact_nonnegative(
+                graph_parity.get("independent_target_build_source_quantity_antal")
+            ) == independent_quantity,
+            "five-role current source quantity totals misclassify independent inventory",
+            errors,
+        )
+        target_parity_rows = graph_parity.get("independent_target_build_sources")
+        expected_target_parity_rows = [
+            {
+                "source_id": source_id,
+                "tenant_session_id": source.get("tenant_session_id"),
+                "account_id": str(source.get("account_id") or ""),
+                "orderbook_id": str(source.get("orderbook_id") or ""),
+                "classification": INDEPENDENT_TARGET_BUILD_CLASS,
+                "quantity_antal": _exact_nonnegative(source.get("source_quantity_exact")),
+                "sold_lot_allocation_antal": Decimal("0"),
+                "planning_credit_antal": Decimal("0"),
+                "economic_restoration_credit_antal": Decimal("0"),
+                "executed_recovery_credit_antal": Decimal("0"),
+                "counts_for_factor_capacity_duplicate_risk": True,
+                "target_allocations": [],
+            }
+            for source_id, source in sorted(
+                independent_by_id.items(),
+                key=lambda item: (
+                    str(item[1].get("tenant_session_id") or ""),
+                    str(item[1].get("account_id") or ""),
+                    str(item[1].get("orderbook_id") or ""),
+                    item[0],
+                ),
+            )
+        ]
+        _require(
+            isinstance(target_parity_rows, list)
+            and len(target_parity_rows) == len(expected_target_parity_rows)
+            and all(isinstance(row, dict) for row in target_parity_rows)
+            and [str(row.get("source_id") or "") for row in target_parity_rows]
+            == [row["source_id"] for row in expected_target_parity_rows]
+            and all(
+                row.get("source_id") == expected["source_id"]
+                and row.get("tenant_session_id") == expected["tenant_session_id"]
+                and str(row.get("account_id") or "") == expected["account_id"]
+                and str(row.get("orderbook_id") or "") == expected["orderbook_id"]
+                and row.get("classification") == expected["classification"]
+                and _exact_nonnegative(row.get("quantity_antal")) == expected["quantity_antal"]
+                and _exact_decimal(row.get("sold_lot_allocation_antal")) == 0
+                and _exact_decimal(row.get("planning_credit_antal")) == 0
+                and _exact_decimal(row.get("economic_restoration_credit_antal")) == 0
+                and _exact_decimal(row.get("executed_recovery_credit_antal")) == 0
+                and row.get("counts_for_factor_capacity_duplicate_risk") is True
+                and row.get("target_allocations") == []
+                for row, expected in zip(target_parity_rows, expected_target_parity_rows)
+            ),
+            "five-role current parity independent target-build sources differ from graph",
+            errors,
+        )
+        singleton = graph_parity.get("independent_target_build")
+        _require(
+            (len(independent_sources) == 1 and singleton == target_parity_rows[0])
+            if isinstance(target_parity_rows, list) and len(target_parity_rows) == 1
+            else singleton in (None, {}),
+            "five-role legacy independent target-build singleton differs from current source array",
+            errors,
+        )
+
+    current_closures = arrays["current_terminal_closures"]
+    terminal_by_lot: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    current_decision_ids: set[str] = set()
+    current_closure_keys: set[tuple[str, str]] = set()
+    evaluated_at = _aware_datetime(graph.get("evaluated_at"))
+    _require(evaluated_at is not None, "five-role trusted evaluation time is invalid", errors)
+    for closure in current_closures:
+        decision_id = str(closure.get("decision_id") or "")
+        lot_id = str(closure.get("sale_lot_id") or "")
+        closure_key = (decision_id, lot_id)
+        quantity = _quantity_from_fields(
+            closure,
+            "quantity_exact",
+            "closed_quantity_exact",
+            "terminal_closure_quantity_exact",
+            "canonical_terminal_closure_antal_exact",
+            "terminal_closure_antal_exact",
+        )
+        _require(
+            bool(decision_id)
+            and closure_key not in current_closure_keys
+            and lot_id in lot_by_id
+            and quantity is not None,
+            f"five-role current terminal closure identity or quantity is invalid: {closure_key}",
+            errors,
+        )
+        current_closure_keys.add(closure_key)
+        current_decision_ids.add(decision_id)
+        expiry = _aware_datetime(closure.get("expires_at"))
+        if evaluated_at is not None:
+            _require(
+                expiry is not None and expiry > evaluated_at,
+                f"five-role expired terminal decision retains current credit: {decision_id}",
+                errors,
+            )
+        _require(
+            closure.get("contradiction_status") in (None, "NONE"),
+            f"five-role contradicted terminal decision retains current credit: {decision_id}",
+            errors,
+        )
+        if lot_id in lot_by_id and quantity is not None:
+            terminal_by_lot[lot_id] += quantity
+    for lot_id, lot in lot_by_id.items():
+        _require(
+            terminal_by_lot[lot_id]
+            == _exact_nonnegative(lot.get("terminal_closure_quantity_exact")),
+            f"five-role terminal lot parity mismatch: {lot_id}",
+            errors,
+        )
+
+    historical = arrays["historical_terminal_closures"]
+    historical_ids: set[tuple[str, str]] = set()
+    for item in historical:
+        original = item.get("original_terminal_closure")
+        record = original if isinstance(original, dict) else item
+        if item.get("withdrawal_event_id") or record.get("withdrawal_event_id"):
+            _require(
+                item.get("current_closure_credit") is False
+                or record.get("current_closure_credit") is False,
+                "five-role withdrawn terminal history still claims current credit",
+                errors,
+            )
+        historical_ids.add(
+            (
+                str(record.get("decision_id") or ""),
+                str(record.get("sale_lot_id") or ""),
+            )
+        )
+    event_ids: set[str] = set()
+    for event in arrays["terminal_withdrawal_events"]:
+        event_id = str(event.get("event_id") or "")
+        decision_id = str(event.get("decision_id") or "")
+        lot_id = str(event.get("sale_lot_id") or "")
+        prior = _exact_nonnegative(event.get("prior_current_credit_antal"))
+        withdrawn = _exact_nonnegative(event.get("withdrawal_antal"))
+        post = _exact_nonnegative(event.get("post_event_current_credit_antal"))
+        expiry = _aware_datetime(event.get("expires_at"))
+        _require(
+            bool(event_id) and event_id not in event_ids,
+            f"five-role terminal withdrawal event is missing or duplicated: {event_id}",
+            errors,
+        )
+        event_ids.add(event_id)
+        _require(
+            prior is not None
+            and withdrawn is not None
+            and post == 0
+            and prior == withdrawn
+            and withdrawn > 0,
+            f"five-role terminal withdrawal quantity mismatch: {event_id}",
+            errors,
+        )
+        _require(
+            event.get("historical_record_action") in {
+                "PRESERVE_IMMUTABLY",
+                "PRESERVE_ORIGINAL_OBJECT_IMMUTABLY",
+            }
+            and event.get("current_projection_action") == "REMOVE_CREDIT",
+            f"five-role terminal withdrawal lifecycle action is invalid: {event_id}",
+            errors,
+        )
+        if evaluated_at is not None:
+            _require(
+                expiry is not None and expiry <= evaluated_at,
+                f"five-role terminal withdrawal was not elapsed at evaluation: {event_id}",
+                errors,
+            )
+        _require(
+            decision_id not in current_decision_ids
+            and (decision_id, lot_id) not in current_closure_keys,
+            f"five-role withdrawn terminal decision still has current credit: {event_id}",
+            errors,
+        )
+        _require(
+            any(
+                historical_decision == decision_id
+                and historical_lot == lot_id
+                for historical_decision, historical_lot in historical_ids
+            ),
+            f"five-role withdrawn terminal history is missing: {event_id}",
+            errors,
+        )
+        _require(
+            any(
+                str(item.get("event_id") or "") == event_id
+                and str(item.get("decision_id") or "") == decision_id
+                and str(item.get("sale_lot_id") or "") == lot_id
+                and _exact_decimal(item.get("current_credit_antal")) == 0
+                and _exact_nonnegative(item.get("withdrawal_antal")) == withdrawn
+                and item.get("historical_record_action") == "PRESERVE_IMMUTABLY"
+                and item.get("current_projection_action") == "REMOVE_CREDIT"
+                for item in arrays["immutable_terminal_withdrawal_history"]
+            ),
+            f"five-role immutable terminal withdrawal history is missing: {event_id}",
+            errors,
+        )
+    withdrawal_events_by_id = {
+        str(event.get("event_id") or ""): event
+        for event in arrays["terminal_withdrawal_events"]
+    }
+    for lot_id, lot in lot_by_id.items():
+        # Older graphs omit this optional reverse index. When present, it must
+        # identify this exact sold lot, not merely another lot of the ticker.
+        references = lot.get("withdrawal_event_ids", [])
+        valid_references = (
+            isinstance(references, list)
+            and all(isinstance(value, str) and bool(value.strip()) for value in references)
+            and len(references) == len(set(references))
+        )
+        _require(
+            valid_references,
+            f"five-role lot withdrawal references are malformed or duplicated: {lot_id}",
+            errors,
+        )
+
+        def matches_exact_lot(event: dict[str, Any]) -> bool:
+            return str(event.get("sale_lot_id") or "") == lot_id and all(
+                str(event.get(field) or "") == str(lot.get(field) or "")
+                for field in (
+                    "tenant_session_id", "account_id", "orderbook_id",
+                    "recovery_cycle_id", "sale_transaction_id", "sale_timestamp",
+                )
+                if lot.get(field) not in (None, "")
+            )
+
+        if valid_references:
+            for event_id in references:
+                event = withdrawal_events_by_id.get(event_id)
+                _require(
+                    event is not None and matches_exact_lot(event),
+                    f"five-role lot withdrawal reference is unknown or belongs to a different exact lot: {lot_id}/{event_id}",
+                    errors,
+                )
+        if lot.get("current_terminal_credit_state") == "WITHDRAWN_EXPIRED_HISTORY_RETAINED":
+            _require(
+                any(matches_exact_lot(event) for event in withdrawal_events_by_id.values()),
+                f"five-role withdrawn lot credit state has no same-lot withdrawal event: {lot_id}",
+                errors,
+            )
+
+    terminal_summary = (
+        graph_parity.get("terminal_withdrawal")
+        if isinstance(graph_parity, dict)
+        else None
+    )
+    events = arrays["terminal_withdrawal_events"]
+    total_withdrawn = sum(
+        (
+            _exact_nonnegative(event.get("withdrawal_antal")) or Decimal("0")
+            for event in events
+        ),
+        Decimal("0"),
+    )
+    _require(
+        isinstance(terminal_summary, dict)
+        and terminal_summary.get("event_count") == len(events)
+        and terminal_summary.get("sale_lot_count")
+        == len({str(event.get("sale_lot_id") or "") for event in events})
+        and _exact_nonnegative(terminal_summary.get("withdrawal_antal"))
+        == total_withdrawn
+        and _exact_decimal(terminal_summary.get("current_credit_antal")) == 0
+        and terminal_summary.get("event_set_sha256")
+        == _canonical_json_sha256(events)
+        and terminal_summary.get("history_preserved") is True
+        and terminal_summary.get("expired_credit_removed") is True,
+        "five-role terminal withdrawal parity summary is stale",
+        errors,
+    )
+    return errors
+
+
+def _five_role_path_attempt_reason_code(value: Any) -> bool:
+    text = str(value or "")
+    return (
+        bool(text)
+        and text == text.upper()
+        and all(character.isalnum() or character == "_" for character in text)
+    )
+
+
+def _validate_five_role_fail_closed_path_evidence(
+    graph: dict[str, Any],
+    path_row: dict[str, Any],
+    *,
+    lot_id: str,
+    tenant: str,
+    account_id: str,
+    orderbook_id: str,
+    sale_transaction_id: str,
+    path_state: str,
+    invalid_surfaces: set[str],
+    errors: list[str],
+) -> set[str]:
+    """Validate immutable evidence-attempt records without granting path credit."""
+
+    evidence = path_row.get("fail_closed_evidence")
+    expected_evidence_fields = {
+        "schema_version",
+        "state",
+        "immutable",
+        "attempts",
+        "attempt_set_sha256",
+        "governance_credit",
+    }
+    _require(
+        isinstance(evidence, dict)
+        and set(evidence) == expected_evidence_fields
+        and evidence.get("schema_version") == 1
+        and evidence.get("state") == path_state
+        and evidence.get("immutable") is True,
+        f"five-role fail-closed path evidence envelope is invalid: {lot_id}",
+        errors,
+    )
+    if not isinstance(evidence, dict):
+        return set()
+
+    credit = evidence.get("governance_credit")
+    _require(
+        isinstance(credit, dict)
+        and set(credit) == set(FIVE_ROLE_FAIL_CLOSED_PATH_CREDIT_FIELDS)
+        and all(
+            _exact_decimal(credit.get(field)) == 0
+            for field in FIVE_ROLE_FAIL_CLOSED_PATH_CREDIT_FIELDS
+        ),
+        f"five-role fail-closed path grants planning/accounting/executed/economic credit: {lot_id}",
+        errors,
+    )
+    for field in (
+        *FIVE_ROLE_FAIL_CLOSED_PATH_CREDIT_FIELDS,
+        "current_planning_credit_quantity",
+        "current_accounting_credit_quantity",
+        "current_executed_recovery_credit_quantity",
+        "current_economic_restoration_credit_quantity",
+        "unfilled_reservation_economic_credit_quantity_exact",
+    ):
+        if field in path_row:
+            _require(
+                _exact_decimal(path_row.get(field)) == 0,
+                f"five-role fail-closed path grants {field}: {lot_id}",
+                errors,
+            )
+
+    attempts = evidence.get("attempts")
+    _require(
+        isinstance(attempts, list) and bool(attempts),
+        f"five-role fail-closed path evidence attempts are missing: {lot_id}",
+        errors,
+    )
+    if not isinstance(attempts, list):
+        return set()
+    _require(
+        evidence.get("attempt_set_sha256") == _canonical_json_sha256(attempts),
+        f"five-role fail-closed path attempt-set digest is invalid: {lot_id}",
+        errors,
+    )
+    _require(
+        bool(invalid_surfaces),
+        f"five-role fail-closed path has no unavailable evidence surface: {lot_id}",
+        errors,
+    )
+
+    evaluated_at = _aware_datetime(graph.get("evaluated_at"))
+    source_role_counts = Counter(
+        str(binding.get("role") or "")
+        for binding in graph.get("source_bindings", [])
+        if isinstance(binding, dict) and str(binding.get("role") or "")
+    )
+    native_scope_by_role = {
+        str(binding.get("binding_role") or ""): (
+            str(binding.get("tenant_session_id") or ""),
+            str(binding.get("account_id") or ""),
+        )
+        for binding in graph.get("native_mcp_account_bindings", [])
+        if isinstance(binding, dict) and str(binding.get("binding_role") or "")
+    }
+    observed_surfaces: set[str] = set()
+    attempt_ids: set[str] = set()
+    attempt_order: list[tuple[float, str]] = []
+    expected_attempt_fields = {
+        "attempt_id",
+        "attempted_at",
+        "evidence_surfaces",
+        "method",
+        "outcome",
+        "reason_code",
+        "tenant_session_id",
+        "account_id",
+        "orderbook_id",
+        "sale_lot_id",
+        "sale_transaction_id",
+        "source_binding_roles",
+        "completion_eligible",
+        "attempt_record_sha256",
+    }
+    for index, attempt in enumerate(attempts):
+        label = f"{lot_id}/{index}"
+        _require(
+            isinstance(attempt, dict) and set(attempt) == expected_attempt_fields,
+            f"five-role fail-closed path attempt shape is invalid: {label}",
+            errors,
+        )
+        if not isinstance(attempt, dict):
+            continue
+        attempt_id = str(attempt.get("attempt_id") or "")
+        attempted_at = _aware_datetime(attempt.get("attempted_at"))
+        surfaces = attempt.get("evidence_surfaces")
+        bound_roles = attempt.get("source_binding_roles")
+        attempt_preimage = dict(attempt)
+        attempt_digest = attempt_preimage.pop("attempt_record_sha256", None)
+        _require(
+            bool(attempt_id) and attempt_id not in attempt_ids,
+            f"five-role fail-closed path attempt identity is missing or duplicated: {label}",
+            errors,
+        )
+        attempt_ids.add(attempt_id)
+        _require(
+            attempted_at is not None
+            and evaluated_at is not None
+            and attempted_at <= evaluated_at,
+            f"five-role fail-closed path attempt time is invalid: {label}",
+            errors,
+        )
+        if attempted_at is not None:
+            attempt_order.append((attempted_at.timestamp(), attempt_id))
+        surfaces_valid = (
+            isinstance(surfaces, list)
+            and bool(surfaces)
+            and surfaces == sorted(set(map(str, surfaces)))
+            and set(map(str, surfaces)) <= FIVE_ROLE_PATH_EVIDENCE_SURFACES
+        )
+        _require(
+            surfaces_valid,
+            f"five-role fail-closed path attempt surfaces are invalid: {label}",
+            errors,
+        )
+        if surfaces_valid:
+            observed_surfaces.update(map(str, surfaces))
+        _require(
+            bool(str(attempt.get("method") or "").strip())
+            and attempt.get("outcome") in FIVE_ROLE_FAIL_CLOSED_ATTEMPT_OUTCOMES
+            and _five_role_path_attempt_reason_code(attempt.get("reason_code")),
+            f"five-role fail-closed path attempt outcome is invalid: {label}",
+            errors,
+        )
+        _require(
+            attempt.get("tenant_session_id") == tenant
+            and str(attempt.get("account_id") or "") == account_id
+            and str(attempt.get("orderbook_id") or "") == orderbook_id
+            and str(attempt.get("sale_lot_id") or "") == lot_id
+            and str(attempt.get("sale_transaction_id") or "")
+            == sale_transaction_id,
+            f"five-role fail-closed path attempt scope is invalid: {label}",
+            errors,
+        )
+        bound_role_names = (
+            list(map(str, bound_roles)) if isinstance(bound_roles, list) else []
+        )
+        matching_native_roles = {
+            role
+            for role in bound_role_names
+            if native_scope_by_role.get(role) == (tenant, account_id)
+        }
+        foreign_native_roles = {
+            role
+            for role in bound_role_names
+            if role in native_scope_by_role
+            and native_scope_by_role[role] != (tenant, account_id)
+        }
+        _require(
+            bool(bound_role_names)
+            and bound_role_names == sorted(set(bound_role_names))
+            and all(source_role_counts.get(role) == 1 for role in bound_role_names)
+            and bool(matching_native_roles)
+            and not foreign_native_roles,
+            f"five-role fail-closed path attempt source binding is invalid: {label}",
+            errors,
+        )
+        _require(
+            attempt.get("completion_eligible") is False,
+            f"five-role fail-closed path attempt claims completion eligibility: {label}",
+            errors,
+        )
+        _require(
+            _is_sha256(attempt_digest)
+            and attempt_digest == _canonical_json_sha256(attempt_preimage),
+            f"five-role fail-closed path attempt digest is invalid: {label}",
+            errors,
+        )
+    _require(
+        observed_surfaces == invalid_surfaces,
+        f"five-role fail-closed path attempt coverage differs from unavailable surfaces: {lot_id}",
+        errors,
+    )
+    _require(
+        len(attempt_order) == len(attempts)
+        and attempt_order == sorted(attempt_order),
+        f"five-role fail-closed path attempt order is not canonical: {lot_id}",
+        errors,
+    )
+    return attempt_ids
+
+
+def _validate_schema_two_path_lineage(
+    graph: dict[str, Any], path_payload: dict[str, Any]
+) -> list[str]:
+    errors: list[str] = []
+    _require(
+        path_payload.get("artifact") == "PORTFOLIO_R17_OPEN_SALE_PATH_EVIDENCE"
+        and path_payload.get("schema_version") == 2,
+        "five-role path must use schema 2",
+        errors,
+    )
+    preimage = graph.get("normalized_graph_preimage")
+    if not isinstance(preimage, dict):
+        return errors + ["five-role normalized graph preimage is missing"]
+    canonical_lots = {
+        str(row.get("sale_lot_id") or ""): row
+        for row in preimage.get("immutable_sale_lots", [])
+        if isinstance(row, dict)
+    }
+    lineages = {
+        str(row.get("effective_lineage_id") or ""): row
+        for row in preimage.get("effective_lineages", [])
+        if isinstance(row, dict)
+    }
+    path_value = path_payload.get("lots")
+    _require(isinstance(path_value, list), "five-role schema-2 path lots are missing", errors)
+    path_lots = [row for row in path_value if isinstance(row, dict)] if isinstance(path_value, list) else []
+    if isinstance(path_value, list):
+        _require(
+            len(path_lots) == len(path_value),
+            "five-role schema-2 path contains a non-object lot",
+            errors,
+        )
+    path_by_id = {str(row.get("sale_lot_id") or ""): row for row in path_lots}
+    _require(
+        all(path_by_id) and len(path_by_id) == len(path_lots),
+        "five-role schema-2 path lot identity is missing or duplicated",
+        errors,
+    )
+
+    accounting_open_ids = sorted(
+        lot_id
+        for lot_id, lot in canonical_lots.items()
+        if (_exact_nonnegative(lot.get("remaining_open_quantity_exact")) or Decimal("0")) > 0
+    )
+    economic_open_ids = sorted(
+        lot_id
+        for lot_id, lot in canonical_lots.items()
+        if (_exact_nonnegative(lot.get("economic_unrestored_quantity_exact")) or Decimal("0")) > 0
+    )
+    required_path_ids = set(accounting_open_ids) | set(economic_open_ids)
+    _require(
+        set(path_by_id) == required_path_ids,
+        "five-role schema-2 path does not equal the current open canonical lot set",
+        errors,
+    )
+    if "current_accounting_open_lot_ids" in path_payload:
+        _require(
+            sorted(map(str, path_payload.get("current_accounting_open_lot_ids", [])))
+            == accounting_open_ids,
+            "five-role schema-2 accounting-open lot set mismatch",
+            errors,
+        )
+    if "current_economically_unrestored_lot_ids" in path_payload:
+        _require(
+            sorted(
+                map(str, path_payload.get("current_economically_unrestored_lot_ids", []))
+            )
+            == economic_open_ids,
+            "five-role schema-2 economically-unrestored lot set mismatch",
+            errors,
+        )
+
+    required_global_blockers: set[str] = set()
+    global_attempt_ids: set[str] = set()
+    for lot_id in required_path_ids:
+        path_row = path_by_id.get(lot_id)
+        canonical = canonical_lots[lot_id]
+        if not isinstance(path_row, dict):
+            continue
+        lineage_id = str(canonical.get("effective_lineage_id") or "")
+        lineage = lineages.get(lineage_id)
+        _require(
+            path_row.get("effective_lineage_id") == lineage_id
+            and lineage is not None
+            and lot_id in [str(value) for value in lineage.get("sale_lot_ids", [])],
+            f"five-role schema-2 path lineage mismatch: {lot_id}",
+            errors,
+        )
+        for field in (
+            "tenant_session_id",
+            "account_id",
+            "orderbook_id",
+            "recovery_cycle_id",
+            "sale_transaction_id",
+            "sale_timestamp",
+            "normalized_sold_quantity_exact",
+            "qualifying_filled_quantity_exact",
+            "economic_unrestored_quantity_exact",
+        ):
+            _require(
+                str(path_row.get(field)) == str(canonical.get(field)),
+                f"five-role schema-2 path {field} mismatch: {lot_id}",
+                errors,
+            )
+        _require(
+            _exact_nonnegative(path_row.get("active_unfilled_reservation_quantity_exact"))
+            == _exact_nonnegative(canonical.get("active_recovery_quantity_exact")),
+            f"five-role schema-2 path active quantity mismatch: {lot_id}",
+            errors,
+        )
+        _require(
+            _exact_nonnegative(path_row.get("terminal_current_credit_quantity_exact"))
+            == _exact_nonnegative(canonical.get("terminal_closure_quantity_exact")),
+            f"five-role schema-2 path terminal quantity mismatch: {lot_id}",
+            errors,
+        )
+
+        tenant = str(canonical.get("tenant_session_id") or "")
+        account_id = str(canonical.get("account_id") or "")
+        orderbook_id = str(canonical.get("orderbook_id") or "")
+        sale_transaction_id = str(canonical.get("sale_transaction_id") or "")
+        strict_status = str(path_row.get("strict_schema2_status") or "")
+        blockers = path_row.get("blocker_codes")
+        path_state = str(path_row.get("path_governance_state") or strict_status)
+        date_only = canonical.get("sale_timestamp_precision") == "BROKER_DATE_ONLY"
+        if date_only:
+            _require(
+                strict_status == path_state == "PATH_EVIDENCE_INCOMPLETE"
+                and path_row.get("sale_timestamp_precision") == "BROKER_DATE_ONLY"
+                and path_row.get("date_only_evidence") == canonical.get("date_only_evidence")
+                and path_row.get("exclusive_post_sale_start") in (None, "")
+                and (not isinstance(path_row.get("path_boundary"), dict)
+                     or path_row["path_boundary"].get("start_exclusive") in (None, "")),
+                f"date-only sale path must preserve precision and remain incomplete: {lot_id}", errors,
+            )
+        fail_closed = path_state in FIVE_ROLE_FAIL_CLOSED_PATH_STATES
+        _require(
+            bool(strict_status) and isinstance(blockers, list),
+            f"five-role schema-2 path status is missing: {lot_id}",
+            errors,
+        )
+        if fail_closed:
+            _require(
+                strict_status == path_state
+                and isinstance(blockers, list)
+                and blockers == sorted(set(map(str, blockers)))
+                and all(isinstance(code, str) and code for code in blockers)
+                and path_state in blockers
+                and "PATH_EVIDENCE_INCOMPLETE" in blockers,
+                f"five-role fail-closed path state/blockers are inconsistent: {lot_id}",
+                errors,
+            )
+        invalid_surfaces: set[str] = set()
+        chronology = path_row.get("raw_transaction_chronology")
+        chronology_complete = (
+            isinstance(chronology, dict)
+            and chronology.get("tool") == "avanza_instrument_transactions"
+            and chronology.get("exact_account_scope") is True
+            and chronology.get("tenant_session_id") == tenant
+            and str(chronology.get("account_id") or "") == account_id
+            and str(chronology.get("orderbook_id") or "") == orderbook_id
+            and chronology.get("sale_transaction_ids") == [sale_transaction_id]
+            and chronology.get("complete") is True
+            and chronology.get("truncation_risk") is False
+            and _is_sha256(chronology.get("raw_payload_sha256"))
+        )
+        if not chronology_complete:
+            invalid_surfaces.add("RAW_TRANSACTION_CHRONOLOGY")
+        if not fail_closed:
+            _require(
+                chronology_complete,
+                f"five-role schema-2 raw chronology is incomplete: {lot_id}",
+                errors,
+            )
+
+        order_stop = path_row.get("active_order_stop_evidence")
+        order_stop_complete = (
+            isinstance(order_stop, dict)
+            and order_stop.get("order_tool") == "avanza_instrument_open_orders"
+            and order_stop.get("stop_tool") == "avanza_instrument_stoplosses"
+            and order_stop.get("tenant_session_id") == tenant
+            and str(order_stop.get("account_id") or "") == account_id
+            and str(order_stop.get("orderbook_id") or "") == orderbook_id
+            and isinstance(order_stop.get("active_order_source_ids"), list)
+            and isinstance(order_stop.get("active_stop_source_ids"), list)
+            and len(order_stop.get("active_order_source_ids", []))
+            == len(set(map(str, order_stop.get("active_order_source_ids", []))))
+            and len(order_stop.get("active_stop_source_ids", []))
+            == len(set(map(str, order_stop.get("active_stop_source_ids", []))))
+            and order_stop.get("complete") is True
+            and _is_sha256(order_stop.get("order_payload_sha256"))
+            and _is_sha256(order_stop.get("stop_payload_sha256"))
+        )
+        if not order_stop_complete:
+            invalid_surfaces.add("ACTIVE_ORDER_STOP_EVIDENCE")
+        if not fail_closed:
+            _require(
+                order_stop_complete,
+                f"five-role schema-2 active order/stop evidence is incomplete: {lot_id}",
+                errors,
+            )
+
+        chart = path_row.get("native_chart_evidence")
+        chart_complete = (
+            isinstance(chart, dict)
+            and chart.get("tool") == "avanza_instrument_chart"
+            and chart.get("tenant_session_id") == tenant
+            and str(chart.get("account_id") or "") == account_id
+            and str(chart.get("orderbook_id") or "") == orderbook_id
+            and chart.get("resolution") == "DAY"
+            and isinstance(chart.get("point_count"), int)
+            and chart.get("point_count") > 0
+            and chart.get("truncation_risk") is False
+            and _is_sha256(chart.get("chart_payload_sha256"))
+            and _is_sha256(chart.get("chart_point_set_sha256"))
+        )
+        if not chart_complete:
+            invalid_surfaces.add("NATIVE_CHART_EVIDENCE")
+        if not fail_closed:
+            _require(
+                chart_complete,
+                f"five-role schema-2 native chart evidence is incomplete: {lot_id}",
+                errors,
+            )
+
+        calendar = path_row.get("exchange_calendar")
+        expected_sessions = path_row.get("expected_session_dates")
+        observed_sessions = path_row.get("observed_session_dates")
+        calendar_complete = (
+            isinstance(calendar, dict)
+            and bool(str(calendar.get("calendar_id") or ""))
+            and bool(str(calendar.get("timezone") or ""))
+            and calendar.get("expected_session_dates") == expected_sessions
+            and calendar.get("observed_session_dates") == observed_sessions
+            and calendar.get("missing_session_dates") == []
+            and calendar.get("unexpected_session_dates") == []
+            and isinstance(calendar.get("early_close_dates"), list)
+            and isinstance(calendar.get("halt_dates"), list)
+            and _is_sha256(calendar.get("calendar_payload_sha256"))
+        )
+        if not calendar_complete:
+            invalid_surfaces.add("EXCHANGE_CALENDAR")
+        if not fail_closed:
+            _require(
+                calendar_complete,
+                f"five-role schema-2 exchange calendar is incomplete: {lot_id}",
+                errors,
+            )
+
+        adjustment = path_row.get("adjustment_corporate_action_basis")
+        adjustment_complete = (
+            isinstance(adjustment, dict)
+            and adjustment.get("status")
+            in {"NO_ADJUSTMENT_REQUIRED", "ADJUSTED_WITH_EXACT_BASIS"}
+            and adjustment.get("corporate_action_status")
+            in {"NONE", "APPLIED_WITH_EXACT_EVENT_IDS"}
+            and (_exact_decimal(adjustment.get("quantity_normalization_factor")) or Decimal("0"))
+            > 0
+            and (_exact_decimal(adjustment.get("price_adjustment_factor")) or Decimal("0"))
+            > 0
+            and isinstance(adjustment.get("corporate_action_event_ids"), list)
+            and _is_sha256(adjustment.get("basis_payload_sha256"))
+        )
+        if not adjustment_complete:
+            invalid_surfaces.add("ADJUSTMENT_CORPORATE_ACTION_BASIS")
+        if not fail_closed:
+            _require(
+                adjustment_complete,
+                f"five-role schema-2 adjustment/corporate-action basis is incomplete: {lot_id}",
+                errors,
+            )
+
+        boundary = path_row.get("path_boundary")
+        boundary_complete = (
+            not date_only
+            and isinstance(boundary, dict)
+            and boundary.get("start_exclusive") == canonical.get("sale_timestamp")
+            and boundary.get("exclusive") is True
+            and boundary.get("sale_session_observations_included") is False
+            and bool(str(boundary.get("end_inclusive") or ""))
+            and _is_sha256(boundary.get("boundary_payload_sha256"))
+        )
+        if not boundary_complete:
+            invalid_surfaces.add("PATH_BOUNDARY")
+        if not fail_closed:
+            _require(
+                boundary_complete,
+                f"five-role schema-2 exclusive path boundary is invalid: {lot_id}",
+                errors,
+            )
+
+        session_coverage = path_row.get("session_coverage")
+        session_coverage_complete = (
+            isinstance(session_coverage, dict)
+            and session_coverage.get("expected_session_dates") == expected_sessions
+            and session_coverage.get("observed_session_dates") == observed_sessions
+            and session_coverage.get("missing_session_dates") == []
+            and session_coverage.get("unexpected_session_dates") == []
+            and session_coverage.get("gap_explanations") == []
+            and session_coverage.get("truncation_risk") is False
+            and session_coverage.get("complete") is True
+        )
+        if not session_coverage_complete:
+            invalid_surfaces.add("SESSION_COVERAGE")
+        if not fail_closed:
+            _require(
+                session_coverage_complete,
+                f"five-role schema-2 session/gap/truncation coverage is incomplete: {lot_id}",
+                errors,
+            )
+
+        price_path = path_row.get("price_path")
+        sale_marker = (
+            _exact_decimal(price_path.get("sale_marker"))
+            if isinstance(price_path, dict)
+            else None
+        )
+        path_low = (
+            _exact_decimal(price_path.get("post_sale_low"))
+            if isinstance(price_path, dict)
+            else None
+        )
+        max_drop = (
+            _exact_decimal(price_path.get("maximum_drop_below_sale_percent"))
+            if isinstance(price_path, dict)
+            else None
+        )
+        completed_close = (
+            _exact_decimal(price_path.get("completed_close"))
+            if isinstance(price_path, dict)
+            else None
+        )
+        current_price = (
+            _exact_decimal(price_path.get("current_price"))
+            if isinstance(price_path, dict)
+            else None
+        )
+        expected_drop = (
+            ((sale_marker - path_low) / sale_marker * Decimal("100"))
+            if sale_marker is not None
+            and path_low is not None
+            and sale_marker > 0
+            else None
+        )
+        price_path_complete = (
+            isinstance(price_path, dict)
+            and sale_marker is not None
+            and path_low is not None
+            and max_drop is not None
+            and completed_close is not None
+            and current_price is not None
+            and sale_marker > 0
+            and path_low >= 0
+            and completed_close >= 0
+            and current_price >= 0
+            and expected_drop is not None
+            and abs(max_drop - expected_drop) <= Decimal("0.0001")
+            and bool(str(price_path.get("post_sale_low_at") or ""))
+            and bool(str(price_path.get("completed_close_at") or ""))
+            and bool(str(price_path.get("current_price_as_of") or ""))
+            and price_path.get("values_are_separate_observations") is True
+        )
+        if not price_path_complete:
+            invalid_surfaces.add("PRICE_PATH")
+        if not fail_closed:
+            _require(
+                price_path_complete,
+                f"five-role schema-2 low/drop/close/current evidence is invalid: {lot_id}",
+                errors,
+            )
+
+        alarm = path_row.get("first_8pct_review_alarm")
+        crossed_alarm = max_drop is not None and max_drop >= Decimal("8")
+        alarm_complete = (
+            price_path_complete
+            and isinstance(alarm, dict)
+            and _exact_decimal(alarm.get("threshold_drop_percent")) == Decimal("8")
+            and alarm.get("crossed") is crossed_alarm
+            and alarm.get("review_alarm_only") is True
+            and alarm.get("creates_order_stage") is False
+            and (
+                not crossed_alarm
+                or bool(alarm.get("first_crossing_at"))
+            )
+        )
+        if not alarm_complete:
+            invalid_surfaces.add("FIRST_8PCT_REVIEW_ALARM")
+        if not fail_closed:
+            _require(
+                alarm_complete,
+                f"five-role schema-2 first 8 percent alarm is invalid: {lot_id}",
+                errors,
+            )
+        stages = path_row.get("recorded_stages")
+        stages_complete = (
+            isinstance(stages, list)
+            and all(isinstance(stage, dict) for stage in stages)
+        )
+        if not stages_complete:
+            invalid_surfaces.add("RECORDED_STAGE_SERVICE")
+        if not fail_closed:
+            _require(
+                stages_complete,
+                f"five-role schema-2 recorded stages are missing: {lot_id}",
+                errors,
+            )
+        missed_stage = False
+        stage_ids: set[str] = set()
+        if isinstance(stages, list):
+            for stage in stages:
+                if not isinstance(stage, dict):
+                    continue
+                stage_id = str(stage.get("stage_id") or "")
+                crossed = stage.get("crossed")
+                service = stage.get("service_at_crossing")
+                service_status = (
+                    str(service.get("status") or "")
+                    if isinstance(service, dict)
+                    else ""
+                )
+                stage_complete = (
+                    bool(stage_id)
+                    and stage_id not in stage_ids
+                    and (_exact_decimal(stage.get("threshold_drop_percent")) or Decimal("0"))
+                    > 0
+                    and (_exact_nonnegative(stage.get("quantity_exact")) or Decimal("0"))
+                    > 0
+                    and isinstance(crossed, bool)
+                    and isinstance(service, dict)
+                    and (
+                        (not crossed and service_status == "NOT_CROSSED")
+                        or (
+                            crossed
+                            and bool(stage.get("first_crossing_at"))
+                            and service_status
+                            in {
+                                "FILLED_AT_OR_BEFORE_CROSSING",
+                                "VALID_ACTIVE_SAME_SALE_ROW_AT_CROSSING",
+                                "MISSED_UNSERVED_CROSSING",
+                            }
+                        )
+                    )
+                )
+                if not stage_complete:
+                    invalid_surfaces.add("RECORDED_STAGE_SERVICE")
+                if not fail_closed:
+                    _require(
+                        stage_complete,
+                        f"five-role schema-2 stage crossing/service evidence is invalid: {lot_id}/{stage_id}",
+                        errors,
+                    )
+                stage_ids.add(stage_id)
+                if (
+                    stage_complete
+                    and crossed
+                    and service_status == "MISSED_UNSERVED_CROSSING"
+                ):
+                    missed_stage = True
+        if missed_stage:
+            _require(
+                path_state == "REPAIR_REQUIRED_MISSED_PATH"
+                and isinstance(blockers, list)
+                and "REPAIR_REQUIRED_MISSED_PATH" in blockers,
+                f"five-role schema-2 missed stage is not fail-closed: {lot_id}",
+                errors,
+            )
+        if fail_closed:
+            required_global_blockers.update(map(str, blockers or []))
+            _require(
+                bool(blockers)
+                and _exact_decimal(
+                    path_row.get("unfilled_reservation_economic_credit_quantity_exact")
+                )
+                == 0,
+                f"five-role fail-closed path state grants credit: {lot_id}",
+                errors,
+            )
+            if path_state == "REPAIR_REQUIRED_MISSED_PATH":
+                _require(
+                    missed_stage,
+                    f"five-role repair-required path has no exact missed stage: {lot_id}",
+                    errors,
+                )
+            row_attempt_ids = _validate_five_role_fail_closed_path_evidence(
+                graph,
+                path_row,
+                lot_id=lot_id,
+                tenant=tenant,
+                account_id=account_id,
+                orderbook_id=orderbook_id,
+                sale_transaction_id=sale_transaction_id,
+                path_state=path_state,
+                invalid_surfaces=invalid_surfaces,
+                errors=errors,
+            )
+            _require(
+                not global_attempt_ids.intersection(row_attempt_ids),
+                f"five-role fail-closed path attempt identity is duplicated across lots: {lot_id}",
+                errors,
+            )
+            global_attempt_ids.update(row_attempt_ids)
+            continue
+        _require(
+            "fail_closed_evidence" not in path_row,
+            f"five-role complete path contains fail-closed evidence: {lot_id}",
+            errors,
+        )
+        _require(
+            strict_status == "COMPLETE" and blockers == [],
+            f"five-role schema-2 path has an unrecognized completion state: {lot_id}",
+            errors,
+        )
+        _require(
+            isinstance(expected_sessions, list)
+            and isinstance(observed_sessions, list)
+            and expected_sessions == observed_sessions,
+            f"five-role schema-2 path session continuity mismatch: {lot_id}",
+            errors,
+        )
+    graph_blockers = set(map(str, graph.get("completion_blocker_codes", [])))
+    path_blocker_value = path_payload.get("completion_blocker_codes")
+    path_blockers = (
+        set(map(str, path_blocker_value))
+        if isinstance(path_blocker_value, list)
+        else set()
+    )
+    _require(
+        isinstance(path_blocker_value, list)
+        and path_blocker_value == sorted(path_blockers)
+        and path_blockers == required_global_blockers,
+        "five-role path completion blockers differ from the exact row-level union",
+        errors,
+    )
+    _require(
+        required_global_blockers <= graph_blockers,
+        "five-role fail-closed path state is missing from global completion blockers",
+        errors,
+    )
+    return errors
+
+
+def validate_five_role_governance_publication(
+    pinned: dict[str, Any],
+    *,
+    expected_release_id: str | None = None,
+) -> list[str]:
+    """Validate one immutable schema-two release returned by the pinned reader."""
+
+    errors, roles, graph = _validate_five_role_envelope(
+        pinned,
+        expected_release_id=expected_release_id,
+    )
+    if graph is None or set(roles) != set(FIVE_ROLE_SPECS):
+        return errors
+    receipt = pinned.get("receipt")
+    if not isinstance(receipt, dict):
+        return errors
+    errors.extend(
+        _validate_normalized_graph_source_parity(
+            graph,
+            roles["canonical"],
+            receipt,
+        )
+    )
+    errors.extend(_validate_five_role_native_generation(graph, receipt))
+    errors.extend(_validate_five_role_native_account_bundles(graph, receipt))
+    errors.extend(_validate_five_role_current_source_transitions(graph, receipt))
+    errors.extend(_validate_absent_source_retirements(graph))
+    errors.extend(_validate_five_role_semantic_projections(graph, roles, receipt))
+    errors.extend(_validate_five_role_semantic_rows(graph, roles, receipt))
+    errors.extend(_validate_schema_two_path_lineage(graph, roles["path"]))
+    return errors
+
+
+def validate_five_role_cas_readback(
+    publication_result: dict[str, Any],
+    pinned: dict[str, Any],
+) -> list[str]:
+    """Require a committed CAS result to match a fresh pinned-reader readback."""
+
+    errors: list[str] = []
+    if isinstance(publication_result.get("publication"), dict):
+        publication_result = publication_result["publication"]
+    release_id = str(publication_result.get("release_id") or "")
+    expected = publication_result.get("expected_current_release_id")
+    previous = publication_result.get("previous_release_id")
+    _require(
+        publication_result.get("readback_status") == "COMMITTED",
+        "five-role CAS publication did not finish with committed readback",
+        errors,
+    )
+    _require(
+        _is_sha256(release_id) and pinned.get("release_id") == release_id,
+        "five-role CAS result and pinned readback release differ",
+        errors,
+    )
+    expected_previous = None if expected == "ABSENT" else expected
+    _require(
+        previous == expected_previous,
+        "five-role CAS previous release does not match its expected compare value",
+        errors,
+    )
+    _require(
+        _is_sha256(publication_result.get("receipt_raw_sha256"))
+        and publication_result.get("receipt_raw_sha256")
+        == pinned.get("receipt_raw_sha256"),
+        "five-role CAS receipt hash differs from pinned readback",
+        errors,
+    )
+    receipt = pinned.get("receipt")
+    role_metadata = receipt.get("roles") if isinstance(receipt, dict) else None
+    published_hashes = publication_result.get("file_sha256")
+    if isinstance(role_metadata, dict) and isinstance(published_hashes, dict):
+        expected_hashes = {
+            str(metadata.get("filename") or ""): str(metadata.get("raw_sha256") or "")
+            for metadata in role_metadata.values()
+            if isinstance(metadata, dict)
+        }
+        _require(
+            published_hashes == expected_hashes,
+            "five-role CAS result file hashes differ from pinned receipt",
+            errors,
+        )
+    else:
+        errors.append("five-role CAS result or receipt file hashes are missing")
+    errors.extend(
+        validate_five_role_governance_publication(
+            pinned,
+            expected_release_id=release_id if _is_sha256(release_id) else None,
+        )
+    )
+    return errors
 
 
 def validate_full_history_canonical(
@@ -356,6 +4650,15 @@ def validate_full_history_canonical(
             None not in (source_quantity, allocated, non_recovery, unattributed)
             and source_quantity == allocated + non_recovery + unattributed,
             f"full-history buy source quantity parity failed for {source_id}",
+            errors,
+        )
+        _require(
+            None not in (allocated, non_recovery, unattributed)
+            and not (
+                unattributed > 0
+                and (allocated > 0 or non_recovery > 0)
+            ),
+            f"full-history buy source is both exactly classified and unattributed for {source_id}",
             errors,
         )
         _require(
@@ -519,6 +4822,7 @@ def validate_full_history_canonical(
         terminal = _exact_decimal(lot.get("terminal_closure_quantity_exact"))
         remaining = _exact_decimal(lot.get("remaining_open_quantity_exact"))
         _require(_artifact_time(lot.get("sale_timestamp")) is not None, f"full-history sale timestamp is invalid for {lot_id}", errors)
+        errors.extend(_validate_date_only_sale_lot(lot))
         _require(
             None not in (raw, factor, normalized, filled, active, terminal, remaining)
             and raw > 0
@@ -2552,9 +6856,9 @@ def validate_sold_marker_remediation(payload: dict[str, Any]) -> list[str]:
             for row in repair_rows
             if row.get("tenant_session_id") == tenant
         )
-        for tenant in ("personal", "darkcell")
+        for tenant in (render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__SECONDARY_TENANT__"))
     }
-    for tenant, account in (("personal", "5227886"), ("darkcell", "7616265")):
+    for tenant, account in ((render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__PRIMARY_ACCOUNT__")), (render_scope_text("__SECONDARY_TENANT__"), render_scope_text("__SECONDARY_ACCOUNT__"))):
         proof = verification.get(tenant, {})
         _require(proof.get("tenant_session_id") == tenant, f"sold-marker {tenant} tenant proof missing", errors)
         _require(proof.get("account_id") == account, f"sold-marker {tenant} account proof missing", errors)
@@ -3409,8 +7713,12 @@ def validate_r17_path_links(
         if not isinstance(dynamic_evidence, dict):
             continue
         exact_lots = source.get("exact_lots") if isinstance(source.get("exact_lots"), list) else []
+        source_generated_at = (
+            source.get("source_generated_at")
+            or path_payload.get("generated_at")
+        )
         expected_fields = {
-            "source_generated_at": path_payload.get("generated_at"),
+            "source_generated_at": source_generated_at,
             "chart_from": source.get("chart_from"),
             "chart_to": source.get("chart_to"),
             "chart_point_count": source.get("chart_point_count"),
@@ -4448,13 +8756,13 @@ def validate_dynamic_live_coverage(payload: dict[str, Any]) -> list[str]:
     _require(scopes == EXPECTED_DYNAMIC_SCOPES, "dynamic buyback scope must contain both exact accounts", errors)
     _require(governance.get("sessions_verified") is True, "dynamic buyback sessions must be verified", errors)
     _require(
-        governance.get("authorization_off") == {"personal": True, "darkcell": True},
+        governance.get("authorization_off") == {render_scope_text("__PRIMARY_TENANT__"): True, render_scope_text("__SECONDARY_TENANT__"): True},
         "dynamic buyback live authorization must be off for both tenants",
         errors,
     )
     _require(
-        governance.get("personal_unresolved_position_drift") == 0
-        and governance.get("darkcell_unresolved_position_drift") == 0,
+        governance.get(render_scope_text("__PRIMARY_TENANT___unresolved_position_drift")) == 0
+        and governance.get(render_scope_text("__SECONDARY_TENANT___unresolved_position_drift")) == 0,
         "dynamic buyback position drift must be zero",
         errors,
     )
@@ -4931,15 +9239,15 @@ def validate_dynamic_live_coverage(payload: dict[str, Any]) -> list[str]:
         )
 
     scope_by_tenant = dict(EXPECTED_DYNAMIC_SCOPES)
-    personal_rows = sum(
-        row.get("tenant_session_id") == "personal"
-        and row.get("account_id") == scope_by_tenant.get("personal")
+    primary_rows = sum(
+        row.get("tenant_session_id") == render_scope_text("__PRIMARY_TENANT__")
+        and row.get("account_id") == scope_by_tenant.get(render_scope_text("__PRIMARY_TENANT__"))
         for row in rows
         if isinstance(row, dict)
     )
-    darkcell_rows = sum(
-        row.get("tenant_session_id") == "darkcell"
-        and row.get("account_id") == scope_by_tenant.get("darkcell")
+    secondary_rows = sum(
+        row.get("tenant_session_id") == render_scope_text("__SECONDARY_TENANT__")
+        and row.get("account_id") == scope_by_tenant.get(render_scope_text("__SECONDARY_TENANT__"))
         for row in rows
         if isinstance(row, dict)
     )
@@ -4956,9 +9264,9 @@ def validate_dynamic_live_coverage(payload: dict[str, Any]) -> list[str]:
     )
     pending_rows = sum(bool(row.get("pending_cleanup_id")) for row in rows if isinstance(row, dict))
     _require(summary.get("exact_account_rows") == len(rows), "dynamic summary exact row count mismatch", errors)
-    _require(summary.get("personal_rows") == personal_rows, "dynamic summary Personal count mismatch", errors)
-    _require(summary.get("darkcell_rows") == darkcell_rows, "dynamic summary DarkCell count mismatch", errors)
-    _require(personal_rows + darkcell_rows == len(rows), "dynamic rows contain an unexpected account", errors)
+    _require(summary.get(render_scope_text("__PRIMARY_TENANT___rows")) == primary_rows, render_scope_text("dynamic summary __PRIMARY_LABEL__ count mismatch"), errors)
+    _require(summary.get(render_scope_text("__SECONDARY_TENANT___rows")) == secondary_rows, render_scope_text("dynamic summary __SECONDARY_LABEL__ count mismatch"), errors)
+    _require(primary_rows + secondary_rows == len(rows), "dynamic rows contain an unexpected account", errors)
     _require(summary.get("current_one_share_rows") == one_share_rows, "dynamic summary one-share count mismatch", errors)
     _require(summary.get("below_20000_sek_rows") == below_20000_rows, "dynamic summary low-exposure count mismatch", errors)
     if schema_version >= 3:
@@ -5115,6 +9423,7 @@ def validate(plan: dict[str, Any], table: str) -> list[str]:
     contract = plan.get("presentation_contract", {})
     latest_recovery = plan.get("latest_sold_slice_recovery_refresh", {})
     latest_inventory = plan.get("latest_active_buy_governance_audit", {})
+    expected = governance_expectation("legacy_buyback")
 
     _require(authority.get("trade_authority") is False, "trade authority must be false", errors)
     _require(authority.get("broker_mutation") is False, "broker mutation must be false", errors)
@@ -5122,14 +9431,14 @@ def validate(plan: dict[str, Any], table: str) -> list[str]:
     _require(isinstance(ladders, list), "validated_ladders must be a list", errors)
     _require(guard.get("current_source_of_truth") is not None, "render source must be declared", errors)
     _require(guard.get("stale_template_status") == "HISTORICAL_METADATA_ONLY", "stale templates must be historical-only", errors)
-    _require(guard.get("stale_template_count") == 3, "unexpected stale-template count", errors)
+    _require(guard.get("stale_template_count") == expected["stale_template_count"], "unexpected stale-template count", errors)
     _require("validated_ladders" in contract.get("main_table_rule", ""), "main table rule must name validated ladders", errors)
     _require("active broker BUY rows are not printed as ladders" in guard.get("table_assertions", []), "active-row render assertion missing", errors)
     _require("sold-slice recovery is a separate queue" in guard.get("table_assertions", []), "sold-slice separation assertion missing", errors)
     _require("repair-needed floating rows are separate" in guard.get("table_assertions", []), "floating-child separation assertion missing", errors)
-    _require(bool(latest_recovery.get("darkcell_newmont")), "Newmont sold-slice refresh missing", errors)
-    _require(bool(latest_recovery.get("darkcell_shopify")), "Shopify sold-slice refresh missing", errors)
-    _require(latest_inventory.get("active_buy_rows") == 46, "active BUY inventory count is not the recorded 46-row control", errors)
+    for key in expected["recovery_refresh_keys"]:
+        _require(bool(latest_recovery.get(key)), f"sold-slice refresh missing: {key}", errors)
+    _require(latest_inventory.get("active_buy_rows") == expected["active_buy_rows"], "active BUY inventory count differs from trusted history", errors)
     _require(latest_inventory.get("validated_ladders") == 0, "inventory must record zero validated ladders", errors)
     _require("**Validated ladder:** none." in table, "table must state that no ladder is validated", errors)
     _require("## Live sold-slice recovery queue" in table, "sold-slice queue section missing", errors)
@@ -5179,9 +9488,9 @@ def validate_current_live_refresh(plan: dict[str, Any], table: str) -> list[str]
         "validated ladder count/list mismatch",
         errors,
     )
-    _require(controls.get("live_authorization") == {"personal": False, "darkcell": False}, "live authorization must be off", errors)
-    _require(controls.get("raw_failed_orders") == {"personal": 0, "darkcell": 0}, "raw failed-order control is not zero", errors)
-    _require(controls.get("protection_gaps") == {"personal": 0, "darkcell": 0}, "protection-gap control is not zero", errors)
+    _require(controls.get("live_authorization") == {render_scope_text("__PRIMARY_TENANT__"): False, render_scope_text("__SECONDARY_TENANT__"): False}, "live authorization must be off", errors)
+    _require(controls.get("raw_failed_orders") == {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0}, "raw failed-order control is not zero", errors)
+    _require(controls.get("protection_gaps") == {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0}, "protection-gap control is not zero", errors)
     _require(isinstance(staged, list), "current dormant staged rebuilds must be a list", errors)
     for row in staged:
         stages = row.get("stages", []) if isinstance(row, dict) else []
@@ -5222,33 +9531,27 @@ def validate_live_refresh(plan: dict[str, Any], table: str) -> list[str]:
     _require(contract.get("validated_ladder_count") == 0, "validated ladder count must be zero", errors)
     _require(contract.get("active_broker_rows_are_not_ladders") is True, "broker rows must remain separate", errors)
     _require(contract.get("historical_20_percent_templates") == "HISTORICAL_METADATA_ONLY", "historical templates must be metadata-only", errors)
-    _require(len(staged) == 8, "live source must contain exactly eight dormant staged rebuilds", errors)
+    scope = get_governance_scope()
+    historical = governance_expectation("legacy_buyback")
     expected_stages = {
-        ("5227886", "PLTR"): (6, 6, 6),
-        ("7616265", "PLTR"): (8, 9, 9),
-        ("7616265", "W"): (10, 12, 12),
-        ("7616265", "NEM"): (8, 9, 9),
-        ("5227886", "MRVL"): (2, 3, 4),
-        ("5227886", "TER"): (2, 3, 4),
-        ("7616265", "AKAM"): (1, 2, 3),
-        ("7616265", "GMED"): (1, 1, 2),
+        (getattr(scope, row["account"]).account_id, row["ticker"]): tuple(row["volumes"])
+        for row in governance_expectation("staged_rebuilds")
     }
+    _require(len(staged) == len(expected_stages), "dormant staged rebuild count differs from trusted history", errors)
     for row in staged:
         key = (row.get("account_id"), row.get("ticker"))
         _require(key in expected_stages, f"unexpected dormant rebuild source row: {key}", errors)
         if key in expected_stages:
             errors.extend(validate_staged_row(row, expected_stages[key]))
-    _require(controls.get("regular_open_orders") == {"personal": 0, "darkcell": 0}, "regular open-order control is not zero", errors)
-    _require(controls.get("raw_failed_orders") == {"personal": 0, "darkcell": 0}, "raw failed-order control is not zero", errors)
-    _require(controls.get("protection_gaps") == {"personal": 0, "darkcell": 0}, "protection-gap control is not zero", errors)
-    _require(controls.get("live_authorization") == {"personal": False, "darkcell": False}, "live authorization must be off", errors)
-    _require(controls.get("stop_audits") == {"personal": "28/28 recorded", "darkcell": "26/26 recorded"}, "stop-audit control is incomplete", errors)
+    _require(controls.get("regular_open_orders") == {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0}, "regular open-order control is not zero", errors)
+    _require(controls.get("raw_failed_orders") == {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0}, "raw failed-order control is not zero", errors)
+    _require(controls.get("protection_gaps") == {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0}, "protection-gap control is not zero", errors)
+    _require(controls.get("live_authorization") == {render_scope_text("__PRIMARY_TENANT__"): False, render_scope_text("__SECONDARY_TENANT__"): False}, "live authorization must be off", errors)
+    _require(controls.get("stop_audits") == historical["stop_audits"], "stop-audit control is incomplete", errors)
     manual = {item.get("ticker"): item for item in plan.get("manual_exit_review", [])}
-    _require(manual.get("PLTR", {}).get("classification") == "DORMANT_STAGED_REBUILD_NOT_VALIDATED_LADDER", "PLTR classification missing", errors)
-    _require(manual.get("W", {}).get("classification") == "DORMANT_STAGED_REBUILD_NOT_VALIDATED_LADDER", "Wayfair classification missing", errors)
-    _require(manual.get("NEM", {}).get("classification") == "REVIEW_SCAFFOLD_NOT_LADDER", "Newmont classification missing", errors)
-    _require(manual.get("SHOP", {}).get("classification") == "MANUAL_EXIT_RECOVERY_REVIEW_NO_NEW_LADDER", "Shopify classification missing", errors)
-    _require(len(plan.get("repair_needed", [])) == 3, "repair-needed floating-child inventory must contain three rows", errors)
+    for ticker, classification in historical["manual_classifications"].items():
+        _require(manual.get(ticker, {}).get("classification") == classification, f"manual-exit classification missing: {ticker}", errors)
+    _require(len(plan.get("repair_needed", [])) == historical["repair_needed_count"], "repair-needed floating-child inventory differs from trusted history", errors)
     _require("## Dormant staged rebuilds" in table, "dormant rebuild section missing", errors)
     _require(
         ("## Manual exits without a ladder" in table or "## Manual exits and recovery separation" in table),
@@ -5259,8 +9562,8 @@ def validate_live_refresh(plan: dict[str, Any], table: str) -> list[str]:
     _require("Validated ladder:** none" in table, "table must state that no ladder is validated", errors)
     _require("A final approximately one-third stage may use" in table, "stock-specific final-stage policy must be visible", errors)
     _require("Ladder stages: volume @ % / USD / SEK" in table, "table must show percentage, native price, and SEK stage values", errors)
-    _require("$149.84 / 1,428.62 SEK" in table, "Personal PLTR stage price missing from table", errors)
-    _require("$101.33 / 966.06 SEK" in table, "Wayfair stage price missing from table", errors)
+    for marker in historical["stage_price_markers"]:
+        _require(marker in table, "configured stage price missing from table", errors)
     _require("20%" not in table, "historical 20% template must not render in current table", errors)
     return errors
 
@@ -5271,13 +9574,14 @@ def validate_daily_coverage(table: str) -> list[str]:
     errors: list[str] = []
     account_rows = [
         line for line in table.splitlines()
-        if line.startswith("| Personal | ") or line.startswith("| DarkCell | ")
+        if line.startswith(render_scope_text("| __PRIMARY_LABEL__ | ")) or line.startswith(render_scope_text("| __SECONDARY_LABEL__ | "))
     ]
-    personal_rows = [line for line in account_rows if line.startswith("| Personal | ")]
-    darkcell_rows = [line for line in account_rows if line.startswith("| DarkCell | ")]
-    _require(len(account_rows) == 44, f"daily coverage must contain 44 candidate rows, found {len(account_rows)}", errors)
-    _require(len(personal_rows) == 18, f"daily coverage must contain 18 Personal rows, found {len(personal_rows)}", errors)
-    _require(len(darkcell_rows) == 26, f"daily coverage must contain 26 DarkCell rows, found {len(darkcell_rows)}", errors)
+    primary_rows = [line for line in account_rows if line.startswith(render_scope_text("| __PRIMARY_LABEL__ | "))]
+    secondary_rows = [line for line in account_rows if line.startswith(render_scope_text("| __SECONDARY_LABEL__ | "))]
+    expected = governance_expectation("daily_coverage")
+    _require(len(account_rows) == expected["candidate_rows"], f"daily coverage candidate count differs from trusted history: {len(account_rows)}", errors)
+    _require(len(primary_rows) == expected["primary_rows"], "daily coverage primary row count differs from trusted history", errors)
+    _require(len(secondary_rows) == expected["secondary_rows"], "daily coverage secondary row count differs from trusted history", errors)
     _require("## Coverage contract" in table, "daily coverage contract section missing", errors)
     _require("## Dormant stock-specific ladder designs currently visible" in table, "daily staged-ladder section missing", errors)
     _require("## Daily candidate coverage" in table, "daily candidate section missing", errors)
@@ -5287,10 +9591,8 @@ def validate_daily_coverage(table: str) -> list[str]:
     _require("LADDER_GAP" in table, "ladder-gap state missing", errors)
     _require("REPAIR_REQUIRED" in table, "repair-required state missing", errors)
     _require("NAMED_EXCEPTION" in table, "named-exception state missing", errors)
-    _require("Palantir (`PLTR`)" in table, "Personal PLTR row missing", errors)
-    _require("Wayfair A (`W`)" in table, "Wayfair staged row missing", errors)
-    _require("Newmont" in table and "Manual exit-1" in table, "Newmont manual exit-1 coverage missing", errors)
-    _require("SpaceX" in table and "fresh exact SpaceX approval" in table, "SpaceX exception coverage missing", errors)
+    for group in governance_expectation("legacy_buyback")["daily_table_markers"]:
+        _require(all(marker in table for marker in group), "configured historical coverage marker missing", errors)
     _require("ordinary broker BUY row" in table and "not proof that a buyback ladder exists" in table, "broker-row separation rule missing", errors)
     _require("20%" not in table, "historical 20% template must not render in daily table", errors)
     _require("Current control state: live authorization off" in table, "daily live-control footer missing", errors)
@@ -5305,7 +9607,7 @@ def validate_candidate_rows(rows: list[dict[str, Any]]) -> list[str]:
     for row in rows:
         key = (row.get("account_id"), row.get("ticker"))
         account_id = str(row.get("account_id", ""))
-        expected_tenant = {"5227886": "personal", "7616265": "darkcell"}.get(account_id)
+        expected_tenant = {render_scope_text("__PRIMARY_ACCOUNT__"): render_scope_text("__PRIMARY_TENANT__"), render_scope_text("__SECONDARY_ACCOUNT__"): render_scope_text("__SECONDARY_TENANT__")}.get(account_id)
         _require(expected_tenant is not None, f"candidate account scope is invalid for {key}", errors)
         _require(row.get("tenant_session_id") == expected_tenant, f"candidate tenant scope mismatch for {key}", errors)
         _require(bool(str(row.get("instrument", "")).strip()), f"candidate instrument missing for {key}", errors)
@@ -5334,7 +9636,7 @@ def validate_daily_coverage_json(table: str) -> list[str]:
     rows = payload.get("rows", [])
     table_rows = [
         line for line in table.splitlines()
-        if line.startswith("| Personal | ") or line.startswith("| DarkCell | ")
+        if line.startswith(render_scope_text("| __PRIMARY_LABEL__ | ")) or line.startswith(render_scope_text("| __SECONDARY_LABEL__ | "))
     ]
     _require(payload.get("artifact") == "PORTFOLIO_BUYBACK_DAILY_COVERAGE", "daily coverage JSON artifact id missing", errors)
     freshness = payload.get("freshness", {})
@@ -5351,17 +9653,17 @@ def validate_daily_coverage_json(table: str) -> list[str]:
         _require("Stamped source snapshot:" in table, "daily table must label stamped evidence", errors)
     _require(payload.get("authority", {}).get("trade_authority") is False, "daily coverage JSON trade authority must be false", errors)
     _require(payload.get("authority", {}).get("broker_mutation") is False, "daily coverage JSON broker mutation must be false", errors)
-    _require(len(rows) == len(table_rows) == 44, "daily coverage JSON/table row count mismatch", errors)
-    _require(payload.get("candidate_universe", {}).get("count") == 44, "daily coverage JSON candidate count mismatch", errors)
-    _require(payload.get("candidate_universe", {}).get("account_rows") == {"personal_5227886": 18, "darkcell_7616265": 26}, "daily coverage JSON account counts mismatch", errors)
-    _require(payload.get("candidate_universe", {}).get("one_share_rows") == 42, "daily coverage JSON one-share count mismatch", errors)
-    _require(payload.get("candidate_universe", {}).get("low_sek_rows") == 43, "daily coverage JSON low-SEK count mismatch", errors)
-    _require(payload.get("candidate_universe", {}).get("without_active_buy_rows") == 14, "daily coverage JSON no-BUY count mismatch", errors)
+    expected = governance_expectation("daily_coverage")
+    _require(len(rows) == len(table_rows) == expected["candidate_rows"], "daily coverage JSON/table row count mismatch", errors)
+    _require(payload.get("candidate_universe", {}).get("count") == expected["candidate_rows"], "daily coverage JSON candidate count mismatch", errors)
+    _require(payload.get("candidate_universe", {}).get("account_rows") == {render_scope_text("__PRIMARY_TENANT_____PRIMARY_ACCOUNT__"): expected["primary_rows"], render_scope_text("__SECONDARY_TENANT_____SECONDARY_ACCOUNT__"): expected["secondary_rows"]}, "daily coverage JSON account counts mismatch", errors)
+    for field in ("one_share_rows", "low_sek_rows", "without_active_buy_rows"):
+        _require(payload.get("candidate_universe", {}).get(field) == expected[field], f"daily coverage JSON {field} mismatch", errors)
     required_states = {"LADDER_DORMANT", "LEDGER_ONLY", "LADDER_GAP", "REPAIR_REQUIRED", "NAMED_EXCEPTION"}
     _require(required_states.issubset(set(payload.get("coverage_states", {}))), "daily coverage JSON state coverage incomplete", errors)
     _require(all({"account_id", "tenant_session_id", "ticker", "instrument", "orderbook_id", "holding", "value_sek", "existing_buy", "coverage_state", "next_daily_evidence", "promotion_evidence", "rejection_evidence"}.issubset(row) for row in rows), "daily coverage JSON row fields incomplete", errors)
     errors.extend(validate_candidate_rows(rows))
-    _require(payload.get("live_controls", {}).get("live_authorization") == {"personal": False, "darkcell": False}, "daily coverage JSON authorization must be off", errors)
+    _require(payload.get("live_controls", {}).get("live_authorization") == {render_scope_text("__PRIMARY_TENANT__"): False, render_scope_text("__SECONDARY_TENANT__"): False}, "daily coverage JSON authorization must be off", errors)
     return errors
 
 
@@ -5377,17 +9679,18 @@ def validate_candidate_live_overlay() -> list[str]:
     _require(payload.get("authority", {}).get("trade_authority") is False, "candidate overlay trade authority must be false", errors)
     _require(payload.get("authority", {}).get("broker_mutation") is False, "candidate overlay broker mutation must be false", errors)
     _require(payload.get("authority", {}).get("paper_mutation") is False, "candidate overlay paper mutation must be false", errors)
-    _require(payload.get("row_count") == 44, "candidate overlay row count must be 44", errors)
-    _require(len(rows) == 44, "candidate overlay must contain 44 rows", errors)
+    expected = governance_expectation("daily_coverage")
+    _require(payload.get("row_count") == expected["candidate_rows"], "candidate overlay row count differs from trusted history", errors)
+    _require(len(rows) == expected["candidate_rows"], "candidate overlay row length differs from trusted history", errors)
     _require(
-        {row.get("account_id") for row in rows} == {"5227886", "7616265"},
+        {row.get("account_id") for row in rows} == {render_scope_text("__PRIMARY_ACCOUNT__"), render_scope_text("__SECONDARY_ACCOUNT__")},
         "candidate overlay account scope mismatch",
         errors,
     )
-    _require(sum(row.get("account_id") == "5227886" for row in rows) == 18, "candidate overlay Personal row count mismatch", errors)
-    _require(sum(row.get("account_id") == "7616265" for row in rows) == 26, "candidate overlay DarkCell row count mismatch", errors)
+    _require(sum(row.get("account_id") == render_scope_text("__PRIMARY_ACCOUNT__") for row in rows) == expected["primary_rows"], "candidate overlay primary row count mismatch", errors)
+    _require(sum(row.get("account_id") == render_scope_text("__SECONDARY_ACCOUNT__") for row in rows) == expected["secondary_rows"], "candidate overlay secondary row count mismatch", errors)
     keys = [(row.get("account_id"), str(row.get("orderbook_id"))) for row in rows]
-    _require(len(set(keys)) == 44, "candidate overlay contains duplicate account/orderbook rows", errors)
+    _require(len(set(keys)) == expected["candidate_rows"], "candidate overlay contains duplicate account/orderbook rows", errors)
     valid_states = {"LADDER_DORMANT", "LEDGER_ONLY", "LADDER_GAP", "REPAIR_REQUIRED", "NAMED_EXCEPTION"}
     _require(all(row.get("state") in valid_states for row in rows), "candidate overlay contains an unknown coverage state", errors)
     _require(all(isinstance(row.get("holding"), (int, float)) and row.get("holding") >= 1 for row in rows), "candidate overlay holding values are invalid", errors)
@@ -5414,6 +9717,20 @@ def main() -> int:
     parser.add_argument("--full-dynamic-mirror", type=Path)
     parser.add_argument("--official-close", type=Path)
     parser.add_argument("--raw-boundary", type=Path)
+    parser.add_argument(
+        "--publication-root",
+        type=Path,
+        help="Read and validate one schema-2 five-role release through its pinned current pointer.",
+    )
+    parser.add_argument(
+        "--expected-current-release-id",
+        help="Require the pinned five-role current pointer to resolve to this release ID.",
+    )
+    parser.add_argument(
+        "--publication-result",
+        type=Path,
+        help="Optional publisher result JSON used to verify CAS/readback parity.",
+    )
     args = parser.parse_args()
     plan_path = args.plan if args.plan.is_absolute() else ROOT / args.plan
     table_path = args.table if args.table.is_absolute() else ROOT / args.table
@@ -5424,12 +9741,90 @@ def main() -> int:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     table = table_path.read_text(encoding="utf-8")
     errors = validate_live_refresh(plan, table) if "LIVE_REFRESH" in plan_path.name else validate(plan, table)
+    pinned_publication: dict[str, Any] | None = None
+    if args.publication_root is not None:
+        publication_root = (
+            args.publication_root
+            if args.publication_root.is_absolute()
+            else ROOT / args.publication_root
+        )
+        expected_release_id = args.expected_current_release_id
+        if expected_release_id == "ABSENT":
+            expected_release_id = None
+        try:
+            try:
+                from scripts.enrich_r17_economic_classification import (
+                    read_pinned_five_role_governance_release,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name != "scripts":
+                    raise
+                from enrich_r17_economic_classification import (
+                    read_pinned_five_role_governance_release,
+                )
+
+            pinned_publication = read_pinned_five_role_governance_release(
+                publication_root,
+                expected_release_id=expected_release_id,
+            )
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            errors.append(f"five-role pinned publication read failed: {exc}")
+        else:
+            errors.extend(
+                validate_five_role_governance_publication(
+                    pinned_publication,
+                    expected_release_id=expected_release_id,
+                )
+            )
+            if args.publication_result is not None:
+                result_path = (
+                    args.publication_result
+                    if args.publication_result.is_absolute()
+                    else ROOT / args.publication_result
+                )
+                try:
+                    publication_result = json.loads(
+                        result_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, json.JSONDecodeError) as exc:
+                    errors.append(f"five-role CAS result read failed: {exc}")
+                else:
+                    if not isinstance(publication_result, dict):
+                        errors.append("five-role CAS result must be a JSON object")
+                    else:
+                        errors.extend(
+                            validate_five_role_cas_readback(
+                                publication_result,
+                                pinned_publication,
+                            )
+                        )
+    elif args.expected_current_release_id is not None or args.publication_result is not None:
+        errors.append(
+            "five-role expected release/CAS result requires --publication-root"
+        )
     governed_dormant_ladders = 0
     full_dynamic_rows = 0
     broker_sell_protection_summary = (
         "NOT_ASSESSED (active SELL rows and zero-SELL H>1 positions unknown)"
     )
-    if table_path == TABLE_PATH or table_path.name == "PORTFOLIO_BUYBACK_LADDER_TABLE_20260806.md":
+    default_table = (
+        table_path == TABLE_PATH
+        or table_path.name == "PORTFOLIO_BUYBACK_LADDER_TABLE_20260806.md"
+    )
+    if default_table and pinned_publication is not None:
+        daily_path = DAILY_COVERAGE_PATH
+        if not daily_path.exists():
+            errors.append(f"daily coverage table missing: {daily_path}")
+        else:
+            daily_table = daily_path.read_text(encoding="utf-8")
+            errors.extend(validate_daily_coverage(daily_table))
+            errors.extend(validate_daily_coverage_json(daily_table))
+            errors.extend(validate_candidate_live_overlay())
+        full_dynamic_rows = len(pinned_publication["mirror"].get("rows", []))
+        broker_sell_protection_summary = describe_dynamic_broker_sell_protection(
+            pinned_publication["dynamic"]
+        )
+    if default_table and pinned_publication is None:
         daily_path = DAILY_COVERAGE_PATH
         if not daily_path.exists():
             errors.append(f"daily coverage table missing: {daily_path}")
@@ -5502,7 +9897,18 @@ def main() -> int:
                         )
                     )
         full_history_path = args.full_history_canonical or latest_full_history_canonical_path()
-        full_dynamic_path = args.full_dynamic_mirror or latest_full_dynamic_governance_mirror_path()
+        full_dynamic_path = args.full_dynamic_mirror
+        if (
+            full_dynamic_path is None
+            and full_history_path is not None
+            and full_history_path.exists()
+        ):
+            selected_canonical_payload = json.loads(
+                full_history_path.read_text(encoding="utf-8")
+            )
+            full_dynamic_path = latest_full_dynamic_governance_mirror_path(
+                _canonical_json_sha256(selected_canonical_payload)
+            )
         official_close_path = args.official_close or latest_official_close_reachability_path()
         raw_boundary_path = args.raw_boundary or latest_current_raw_boundary_path()
         required_full_paths = {
@@ -5550,14 +9956,18 @@ def main() -> int:
             print(f"[buyback] FAIL: {error}")
         return 1
     ladders = plan.get("validated_ladders", plan.get("render_contract", {}).get("validated_ladders", []))
-    dynamic_path = latest_dynamic_coverage_path()
     dynamic_rows = 0
-    if dynamic_path is not None:
-        dynamic_rows = len(json.loads(dynamic_path.read_text(encoding="utf-8")).get("rows", []))
-    remediation_path = latest_sold_marker_remediation_path()
     remediation_rows = 0
-    if remediation_path is not None:
-        remediation_rows = len(json.loads(remediation_path.read_text(encoding="utf-8")).get("rows", []))
+    if pinned_publication is not None:
+        dynamic_rows = len(pinned_publication["dynamic"].get("rows", []))
+        remediation_rows = len(pinned_publication["remediation"].get("rows", []))
+    else:
+        dynamic_path = latest_dynamic_coverage_path()
+        if dynamic_path is not None:
+            dynamic_rows = len(json.loads(dynamic_path.read_text(encoding="utf-8")).get("rows", []))
+        remediation_path = latest_sold_marker_remediation_path()
+        if remediation_path is not None:
+            remediation_rows = len(json.loads(remediation_path.read_text(encoding="utf-8")).get("rows", []))
     print(
         f"[buyback] PASS: {len(ladders)} executable broker ladders; "
         f"{governed_dormant_ladders} governed dormant review ladders; "

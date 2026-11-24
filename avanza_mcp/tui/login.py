@@ -158,6 +158,7 @@ class LoginMixin:
             context.latest_open_order_items = [item for item in open_order_items(orders) if isinstance(item, dict)]
             context.auth_valid = True
             context.auth_error = ""
+            self.revoke_session_live_authorizations(context.session_id)
             self.live_refresh_auth_blocked_sessions.discard(context.session_id)
             self.live_refresh_auth_last_notice_at.pop(context.session_id, None)
         else:
@@ -357,6 +358,9 @@ class LoginMixin:
         self.login_target_mode = target_mode
         self.login_target_session_id = str(session_id or "").strip() or None
         self.login_target_session_label = session_label
+        if self.login_target_session_id:
+            self.revoke_session_live_authorizations(self.login_target_session_id)
+            self.on_state_changed("mcp_status")
         self.start_login_progress(progress_messages, initial_message)
         worker = threading.Thread(target=target, args=args, daemon=True, name="avanza-login-worker")
         self.login_thread = worker

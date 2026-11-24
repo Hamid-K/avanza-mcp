@@ -17,8 +17,9 @@ from avanza_mcp.web.api.mcp import router as mcp_router
 from avanza_mcp.web.api.paper import router as paper_router
 from avanza_mcp.web.api.research import router as research_router
 from avanza_mcp.web.api.trading import router as trading_router
-from avanza_mcp.web.auth import COOKIE_NAME, WebAuth
+from avanza_mcp.web.auth import COOKIE_NAME, REMEMBER_COOKIE_NAME, REMEMBER_SECONDS, WebAuth
 from avanza_mcp.web.runtime import WebRuntime
+from avanza_mcp.web.serializers import mcp_status_web_payload
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -42,14 +43,14 @@ def _import_map_hashes() -> str:
 
 
 def _csp_value(port: int) -> str:
-    # 'unsafe-eval' is required by Vue's runtime template compiler (the
-    # no-build setup compiles template strings with new Function()). Inline
-    # SCRIPT injection remains blocked: only self, the two pinned CDN files,
-    # and the hash-pinned import map may execute.
+    # 'unsafe-eval' is required by Vue's no-build runtime template compiler.
+    # TradingView stays in a separate public iframe, not in app script-src.
     return (
         "default-src 'none'; "
         f"script-src 'self' https://cdn.jsdelivr.net 'unsafe-eval' {_import_map_hashes()}; "
-        "style-src 'self'; "
+        "frame-src https://www.tradingview-widget.com https://s.tradingview.com; "
+        # Pinned Lightweight Charts 4.2.0 injects this static attribution style.
+        "style-src 'self' 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='; "
         "img-src 'self' data:; "
         f"connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} https://cdn.jsdelivr.net; "
         "font-src 'self'; "
@@ -64,6 +65,20 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
     app = FastAPI(title="Avanza-MCP Web", version=APP_VERSION, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.runtime = runtime
     csp = _csp_value(runtime.port)
+
+    # Selection and authentication changes also refresh the account grant view.
+    kernel = runtime.kernel
+    state_changed = getattr(kernel, "on_state_changed", None)
+    if callable(state_changed) and not getattr(kernel, "_web_authorization_status_hook", False):
+
+        def push_state_changed(channel: str, payload=None) -> None:
+            with kernel.state_lock:
+                state_changed(channel, payload)
+                if channel in {"sessions", "accounts", "portfolio"}:
+                    state_changed("mcp_status", mcp_status_web_payload(kernel))
+
+        kernel.on_state_changed = push_state_changed
+        kernel._web_authorization_status_hook = True
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
@@ -98,6 +113,13 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
 
     # ------------------------------------------------------------------ auth
 
+    def set_session_cookie(response: Response, value: str) -> None:
+        response.set_cookie(COOKIE_NAME, value, httponly=True, samesite="strict", path="/")
+
+    def set_remember_cookie(response: Response, value: str) -> None:
+        response.set_cookie(REMEMBER_COOKIE_NAME, value, max_age=REMEMBER_SECONDS,
+                            httponly=True, samesite="strict", path="/api/auth")
+
     @app.post("/api/auth/login")
     async def auth_login(request: Request):
         if not auth._origin_ok(request.headers.get("origin"), request.headers.get("host")):
@@ -106,18 +128,47 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
             body = await request.json()
         except Exception:
             body = {}
+        if not isinstance(body, dict) or not isinstance(body.get("remember", False), bool):
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
         token = str((body or {}).get("token", ""))
         session_value = await asyncio.to_thread(auth.attempt_login, token)
         if session_value is None:
             return JSONResponse({"error": "invalid_token"}, status_code=401)
-        response = JSONResponse({"ok": True, "csrf_token": session_value})
-        response.set_cookie(
-            COOKIE_NAME,
-            session_value,
-            httponly=True,
-            samesite="strict",
-            path="/",
-        )
+        remembered = request.cookies.get(REMEMBER_COOKIE_NAME)
+        try:
+            device = await asyncio.to_thread(auth.remember, session_value, remembered) if body.get("remember") else None
+            if not device:
+                await asyncio.to_thread(auth.forget, remembered)
+        except (OSError, ValueError):
+            auth.logout(session_value)
+            return JSONResponse({"error": "remember_failed", "detail": "Could not update private remembered-browser storage."}, status_code=503)
+        response = JSONResponse({"ok": True, "csrf_token": session_value, "remembered": bool(device)})
+        set_session_cookie(response, session_value)
+        if device:
+            set_remember_cookie(response, device)
+        else:
+            response.delete_cookie(REMEMBER_COOKIE_NAME, path="/api/auth")
+        return response
+
+    @app.post("/api/auth/remember")
+    async def remember_browser(request: Request):
+        try:
+            device = await asyncio.to_thread(auth.remember, request.cookies[COOKIE_NAME],
+                                            request.cookies.get(REMEMBER_COOKIE_NAME))
+        except (OSError, ValueError):
+            return JSONResponse({"error": "remember_failed", "detail": "Could not save private remembered-browser storage."}, status_code=503)
+        response = JSONResponse({"ok": True, "remembered": True})
+        set_remember_cookie(response, device)
+        return response
+
+    @app.delete("/api/auth/remember")
+    async def forget_browser(request: Request):
+        try:
+            await asyncio.to_thread(auth.forget, request.cookies.get(REMEMBER_COOKIE_NAME))
+        except (OSError, ValueError):
+            return JSONResponse({"error": "forget_failed", "detail": "Could not revoke remembered-browser storage."}, status_code=503)
+        response = JSONResponse({"ok": True, "remembered": False})
+        response.delete_cookie(REMEMBER_COOKIE_NAME, path="/api/auth")
         return response
 
     @app.post("/api/auth/logout")
@@ -125,18 +176,36 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
         denial = auth.check_request(request, mutating=True)
         if denial is not None:
             return denial
-        auth.logout()
-        response = JSONResponse({"ok": True})
+        try:
+            await asyncio.to_thread(auth.logout, request.cookies.get(COOKIE_NAME),
+                                    request.cookies.get(REMEMBER_COOKIE_NAME))
+        except (OSError, ValueError):
+            response = JSONResponse({"ok": False, "logged_out": True, "error": "forget_failed",
+                                     "detail": "Web session closed, but persistent browser trust could not be revoked. Repair or remove .avanza_web_devices.json before restarting."}, status_code=503)
+        else:
+            response = JSONResponse({"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/")
+        response.delete_cookie(REMEMBER_COOKIE_NAME, path="/api/auth")
         return response
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request):
-        authenticated = auth.cookie_ok(request.cookies.get(COOKIE_NAME))
-        payload = {"authenticated": authenticated}
+        if not auth._origin_ok(request.headers.get("origin"), request.headers.get("host")):
+            return JSONResponse({"error": "origin_rejected"}, status_code=403)
+        session = request.cookies.get(COOKIE_NAME)
+        remembered = request.cookies.get(REMEMBER_COOKIE_NAME)
+        restored = None
+        if not auth.cookie_ok(session):
+            restored = await asyncio.to_thread(auth.restore, remembered)
+            session = restored
+        authenticated = auth.cookie_ok(session)
+        payload = {"authenticated": authenticated, "remembered": bool(await asyncio.to_thread(auth.trusted.lookup, remembered))}
         if authenticated:
-            payload["csrf_token"] = auth.session_value
-        return payload
+            payload["csrf_token"] = session
+        response = JSONResponse(payload)
+        if restored:
+            set_session_cookie(response, restored)
+        return response
 
     # ------------------------------------------------------------------ meta
 
@@ -168,6 +237,9 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
         try:
             await websocket.send_json({"type": "hello", "seq": 0, "payload": {"app_version": APP_VERSION}})
             while True:
+                if not auth.check_websocket(websocket):
+                    await websocket.close(code=4401)
+                    break
                 sender = asyncio.create_task(queue.get())
                 receiver = asyncio.create_task(websocket.receive_text())
                 done, pending = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
@@ -179,6 +251,9 @@ def create_web_app(runtime: WebRuntime) -> FastAPI:
                     except (WebSocketDisconnect, RuntimeError):
                         break
                 if sender in done:
+                    if not auth.check_websocket(websocket):
+                        await websocket.close(code=4401)
+                        break
                     await websocket.send_json(sender.result())
         except (WebSocketDisconnect, RuntimeError):
             pass

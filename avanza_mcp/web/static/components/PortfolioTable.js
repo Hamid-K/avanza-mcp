@@ -6,7 +6,7 @@ import DataTable from "./DataTable.js";
 export default defineComponent({
   name: "PortfolioTable",
   components: { DataTable },
-  emits: ["trade"],
+  emits: ["trade", "select-asset"],
   setup(_, { emit }) {
     const columns = [
       { key: "Stock", label: "Stock" },
@@ -48,6 +48,10 @@ export default defineComponent({
       </div>
       <div v-if="loading" class="skeleton" style="height: 180px;"></div>
       <DataTable v-else :columns="columns" :rows="rows" rowKey="Order Book ID" emptyText="No positions">
+        <template #cell-Stock="{ row }">
+          <button class="asset-link" @click="emit('select-asset', { orderbook_id: row['Order Book ID'], name: row.Stock })"
+                  :aria-label="'Preview ' + row.Stock">{{ row.Stock }}</button>
+        </template>
         <template #cell-_buy="{ row }">
           <button class="cell-btn buy" @click="emit('trade', { side: 'buy', row })" :aria-label="'Buy ' + row.Stock">B</button>
         </template>

@@ -1,6 +1,36 @@
 // REST hydration + commands. WS keeps the store fresh afterwards.
 import { api } from "./api.js";
-import { store, toast, applySessionAccent, bumpContextRevision } from "./store.js";
+import { watch } from "vue";
+import { store, toast, applySessions, bumpContextRevision, captureMcpContext,
+  isMcpContextCurrent, invalidateMcpStatus, applyMcpStatus } from "./store.js";
+
+let mcpStatusRequest = 0;
+let mcpRefreshQueued = false;
+let contextChanges = 0;
+
+watch(() => store.mcpContextRevision, () => {
+  if (mcpRefreshQueued) return;
+  mcpRefreshQueued = true;
+  Promise.resolve().then(() => {
+    mcpRefreshQueued = false;
+    if (store.auth.authenticated && !store.mcpContextPending && !store.mcpBusy) {
+      hydrateMcp(false).catch(() => {});
+    }
+  });
+}, { flush: "sync" });
+
+async function changeContext(action) {
+  contextChanges += 1;
+  store.mcpContextPending = true;
+  invalidateMcpStatus();
+  try {
+    return await action();
+  } finally {
+    contextChanges -= 1;
+    store.mcpContextPending = contextChanges > 0;
+    if (!store.mcpContextPending) await hydrateMcp(false).catch(() => {});
+  }
+}
 
 export async function hydrateAll() {
   store.meta = await api.get("/api/meta");
@@ -12,20 +42,43 @@ export async function hydrateAll() {
   await Promise.all(tasks);
 }
 
-export async function hydrateMcp() {
-  store.mcp = await api.get("/api/mcp/status");
-  store.mcpLog = (await api.get("/api/mcp/log")).entries || [];
+export async function hydrateMcp(includeLog = true) {
+  if (store.mcpContextPending || store.mcpBusy) return false;
+  const context = captureMcpContext();
+  const request = ++mcpStatusRequest;
+  store.mcpPending = true;
+  try {
+    const payload = await api.get("/api/mcp/status");
+    if (!isMcpContextCurrent(context)) return false;
+    const currentRequest = request === mcpStatusRequest;
+    const applied = currentRequest && applyMcpStatus(payload, context);
+    if (currentRequest && !applied) store.mcpError = "Authorization status is unavailable for this account.";
+    if (includeLog) {
+      const log = await api.get("/api/mcp/log");
+      if (isMcpContextCurrent(context)) store.mcpLog = log.entries || [];
+    }
+    return applied;
+  } catch (exc) {
+    if (request === mcpStatusRequest && isMcpContextCurrent(context)) {
+      store.mcpPending = true;
+      store.mcpError = exc.payload?.detail || exc.message;
+    }
+    throw exc;
+  }
 }
 
 export async function hydrateSessions() {
+  const context = captureMcpContext();
   const payload = await api.get("/api/sessions");
-  store.sessions = payload.sessions;
-  store.activeSessionId = payload.active_session_id;
-  applySessionAccent();
+  if (!isMcpContextCurrent(context)) return;
+  applySessions(payload);
+  invalidateMcpStatus();
 }
 
 export async function hydratePortfolio() {
-  store.portfolio = await api.get("/api/portfolio");
+  const context = captureMcpContext();
+  const payload = await api.get("/api/portfolio");
+  if (isMcpContextCurrent(context)) store.portfolio = payload;
 }
 
 export async function hydrateOrders() {
@@ -38,44 +91,73 @@ export async function hydrateStoplosses() {
   store.paperStoplosses = payload.paper_items || [];
 }
 
+function boundedLogin(promise, milliseconds) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Sign-in request timed out. Refresh sessions before retrying.")), milliseconds);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export async function addSession(body) {
-  const result = await api.post("/api/sessions", body);
-  store.sessions = result.sessions;
-  store.activeSessionId = result.active_session_id;
-  applySessionAccent();
-  await hydrateAll();
-  bumpContextRevision();
-  return result;
+  return changeContext(async () => {
+    const result = await boundedLogin(api.post("/api/sessions", body), 310000);
+    applySessions(result);
+    await boundedLogin(hydrateAll(), 30000);
+    bumpContextRevision();
+    return result;
+  });
+}
+
+export async function addSavedSessions(profiles) {
+  return changeContext(async () => {
+    const result = await boundedLogin(api.post("/api/sessions/batch", { profiles }), profiles.length * 300000 + 10000);
+    applySessions(result);
+    try {
+      await boundedLogin(hydrateAll(), 30000);
+    } catch (exc) {
+      result.hydration_error = exc.message;
+    }
+    bumpContextRevision();
+    return result;
+  });
 }
 
 export async function activateSession(sessionId) {
-  const result = await api.post(`/api/sessions/${encodeURIComponent(sessionId)}/activate`);
-  store.sessions = result.sessions;
-  store.activeSessionId = result.active_session_id;
-  applySessionAccent();
-  await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
-  bumpContextRevision();
+  return changeContext(async () => {
+    const result = await api.post(`/api/sessions/${encodeURIComponent(sessionId)}/activate`);
+    applySessions(result);
+    await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
+    bumpContextRevision();
+  });
 }
 
 export async function logoutSession(sessionId) {
-  const result = await api.del(`/api/sessions/${encodeURIComponent(sessionId)}`);
-  store.sessions = result.sessions;
-  store.activeSessionId = result.active_session_id;
-  applySessionAccent();
-  if (store.sessions.length) {
-    await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
-  } else {
-    store.portfolio = null;
-    store.openOrders = [];
-    store.stoplosses = [];
-  }
-  bumpContextRevision();
+  return changeContext(async () => {
+    const result = await api.del(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    applySessions(result);
+    if (store.sessions.length) {
+      await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
+    } else {
+      store.portfolio = null;
+      store.openOrders = [];
+      store.stoplosses = [];
+    }
+    bumpContextRevision();
+  });
 }
 
 export async function selectAccount(accountId) {
-  await api.post(`/api/accounts/${encodeURIComponent(accountId)}/select`);
-  await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
-  bumpContextRevision();
+  return changeContext(async () => {
+    const tenantSessionId = store.activeSessionId;
+    const result = await api.post(`/api/accounts/${encodeURIComponent(accountId)}/select`);
+    if (store.activeSessionId !== tenantSessionId) return;
+    store.selectedAccountId = result.selected_account_id || accountId;
+    const active = store.sessions.find((session) => session.session_id === store.activeSessionId);
+    if (active) active.selected_account_id = store.selectedAccountId;
+    await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
+    bumpContextRevision();
+  });
 }
 
 export async function manualRefresh() {

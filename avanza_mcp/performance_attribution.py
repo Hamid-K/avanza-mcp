@@ -69,7 +69,8 @@ def _monthly_summaries(daily_rows: list[dict[str, Any]]) -> list[dict[str, Any]]
         state["zero_commission_fx_index"] *= 1.0 + float(row["zero_commission_fx_daily_return"])
         state["commission_sek"] += float(row["commission_sek"])
         state["modeled_fx_sek"] += float(row["modeled_fx_sek"])
-        state["days"] += 1
+        if not row.get("cost_only"):
+            state["days"] += 1
 
     result: list[dict[str, Any]] = []
     for month, state in sorted(grouped.items()):
@@ -188,8 +189,11 @@ def build_account_cost_attribution(
             raise ValueError(f"Non-positive prior account value on {previous['date']}.")
 
         current_date = str(current["date"])
-        commission = daily_commission[current_date]
-        modeled_fx = daily_modeled_fx[current_date]
+        # A same-date duplicate performance point is still an interval, but
+        # first-date trades have no preceding day against which to add costs back.
+        is_first_date = current_date == first_date
+        commission = 0.0 if is_first_date else daily_commission[current_date]
+        modeled_fx = 0.0 if is_first_date else daily_modeled_fx[current_date]
         zero_commission_daily_return = actual_daily_return + commission / prior_capital
         zero_commission_fx_daily_return = actual_daily_return + (commission + modeled_fx) / prior_capital
 
@@ -203,10 +207,29 @@ def build_account_cost_attribution(
                 "actual_daily_return": actual_daily_return,
                 "zero_commission_daily_return": zero_commission_daily_return,
                 "zero_commission_fx_daily_return": zero_commission_fx_daily_return,
-                "turnover_sek": daily_turnover[current_date],
+                "turnover_sek": 0.0 if is_first_date else daily_turnover[current_date],
                 "commission_sek": commission,
                 "modeled_fx_sek": modeled_fx,
             }
+        )
+
+    # The first performance point has no preceding capital value for a return
+    # interval. Its trades still belong to the inclusive cost window.
+    cost_rows = list(daily_rows)
+    if any((daily_turnover[first_date], daily_commission[first_date], daily_modeled_fx[first_date])):
+        cost_rows.insert(
+            0,
+            {
+                "date": first_date,
+                "account_value_sek": float(usable_points[0]["account_value"]["value"]),
+                "actual_daily_return": 0.0,
+                "zero_commission_daily_return": 0.0,
+                "zero_commission_fx_daily_return": 0.0,
+                "turnover_sek": daily_turnover[first_date],
+                "commission_sek": daily_commission[first_date],
+                "modeled_fx_sek": daily_modeled_fx[first_date],
+                "cost_only": True,
+            },
         )
 
     actual_return = (actual_index - 1.0) * 100.0
@@ -217,7 +240,7 @@ def build_account_cost_attribution(
     negative_actual = abs(actual_return) if actual_return < 0 else None
 
     cost_days = sorted(
-        daily_rows,
+        cost_rows,
         key=lambda row: float(row["commission_sek"]) + float(row["modeled_fx_sek"]),
         reverse=True,
     )[:top_cost_days]
@@ -232,8 +255,8 @@ def build_account_cost_attribution(
         },
         "method": {
             "actual_path": "Avanza cash-flow-adjusted cumulative relative series",
-            "commission_path": "Exact posted commission added back on trade date against prior account value",
-            "fx_path": "Commission path plus modeled FX rate on non-SE ISIN turnover",
+            "commission_path": "Posted commission after the first performance date added back against prior account value; first-date costs included in totals only",
+            "fx_path": "Commission path plus modeled FX on non-SE ISIN turnover after the first performance date; first-date FX included in totals only",
             "fx_fee_rate": fx_fee_rate,
             "deduplication": "Exact normalized transaction-row fingerprint",
             "trade_authority": "NONE_READ_ONLY_ATTRIBUTION",
@@ -254,15 +277,15 @@ def build_account_cost_attribution(
         "costs": {
             "raw_transaction_rows": len(transaction_rows),
             "deduplicated_transaction_rows": len(deduplicated_transactions),
-            "turnover_sek": sum(float(row["turnover_sek"]) for row in daily_rows),
-            "posted_commission_sek": sum(float(row["commission_sek"]) for row in daily_rows),
-            "modeled_fx_sek": sum(float(row["modeled_fx_sek"]) for row in daily_rows),
+            "turnover_sek": sum(float(row["turnover_sek"]) for row in cost_rows),
+            "posted_commission_sek": sum(float(row["commission_sek"]) for row in cost_rows),
+            "modeled_fx_sek": sum(float(row["modeled_fx_sek"]) for row in cost_rows),
             "missing_commission_rows": missing_commission_rows,
             "missing_commission_notional_sek": missing_commission_notional,
             "unaligned_transaction_rows": unaligned_rows,
         },
         "cash_events": summarize_cash_events(cash_event_rows),
-        "monthly": _monthly_summaries(daily_rows),
+        "monthly": _monthly_summaries(cost_rows),
         "top_cost_days": cost_days,
         "limitations": [
             "Posted commission is a lower bound where recent rows have no commission value.",

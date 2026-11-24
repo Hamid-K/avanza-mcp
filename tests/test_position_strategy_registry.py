@@ -1,3 +1,9 @@
+"""Synthetic account scenarios; inline dates, quantities and prices are test data.
+
+Public ticker/orderbook values used by legacy contracts are not account holdings.
+Explicit private-artifact integration cases retain their ignored-file dependencies.
+"""
+
 import json
 import stat
 
@@ -7,6 +13,7 @@ from avanza_mcp.position_strategy_registry import (
     PositionStrategyRegistry,
     build_event_protection_screen,
     build_position_strategy_live_states,
+    position_strategy_live_fingerprint,
 )
 
 
@@ -112,20 +119,339 @@ def candidate(state: dict | None = None) -> dict:
     return reviewed
 
 
+def sale_transition_candidate(
+    registry: PositionStrategyRegistry,
+    prior: dict,
+    current: dict,
+    *,
+    source_id: str = "durable-sale-1",
+    source_antal: float | None = None,
+    tenant: str = "primary",
+) -> dict:
+    sold = prior["holding"] - current["holding"] if source_antal is None else source_antal
+    reviewed = candidate(current)
+    reviewed.update(
+        {
+            "audit_status": "POST_FILL_REPAIR_REQUIRED",
+            "gate": "Resolve the posted sale lot, retained floor and protection choice.",
+            "recommendation": "No new SELL while the campaign review is incomplete.",
+            "stance": "Recorded post-fill holding; protection review remains open.",
+            "next_gate": "Next regular-session review with exact lot and issuer evidence.",
+            "protection_classification": "REPAIR_REQUIRED",
+            "protection_reason": "The prior tactical SELL is gone after a sale; the retained core needs an exact current decision.",
+            "campaign_transition": {
+                "transition_id": f"transition-{source_id}",
+                "source_transaction_id": source_id,
+                "source_transaction_at": "2026-10-16",
+                "source_antal": sold,
+                "pre_fingerprint": position_strategy_live_fingerprint(prior),
+                "post_fingerprint": position_strategy_live_fingerprint(current),
+                "stop_terminal_cause": "UNKNOWN",
+                "evidence_source_ids": [f"native:{source_id}"],
+            },
+            "verified_sell_source": {
+                "transaction_id": source_id,
+                "tenant_session_id": tenant,
+                "account_id": current["account_id"],
+                "orderbook_id": current["orderbook_id"],
+                "executed_at": "2026-10-16",
+                "antal": sold,
+                "durable": True,
+                "chronology_complete": True,
+                "intervening_source_ids": [source_id],
+                "chronology_anchor": registry.lookup(
+                    current["account_id"], current["orderbook_id"]
+                )["updated_at"],
+            },
+        }
+    )
+    reviewed.pop("no_stop_exception_evidence", None)
+    return reviewed
+
+
+def test_v1_campaign_free_decisions_remain_read_only_and_active_sell_is_not_tracked(
+    tmp_path,
+):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    sell_state = live_state()
+    hold_state = live_state(
+        holding=8,
+        active_buy_volume=0,
+        active_buy_count=0,
+        active_sell_volume=0,
+        active_sell_count=0,
+    )
+    hold_state["orderbook_id"] = "ob-2"
+    registry.register_many_existing(
+        [candidate(sell_state), candidate(hold_state)],
+        tenant_session_id="primary",
+        source="unit_test",
+    )
+    for entry in registry._data["accounts"]["acc-1"]["positions"].values():
+        for field in ("campaign", "campaign_status", "campaign_history"):
+            entry.pop(field, None)
+    registry._save_locked()
+    before = path.read_bytes()
+
+    audit = registry.reconcile_account(
+        "acc-1",
+        [
+            {"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 10},
+            {"account_id": "acc-1", "orderbook_id": "ob-2", "volume": 8},
+        ],
+        [
+            {"account_id": "acc-1", "orderbook_id": "ob-1", "status": "ACTIVE", "side": "BUY", "volume": 3},
+            {"account_id": "acc-1", "orderbook_id": "ob-1", "status": "ACTIVE", "side": "SELL", "volume": 2},
+        ],
+        [],
+    )
+
+    assert audit["strict_fingerprint_complete"] is True
+    assert audit["protection_classification_complete"] is True
+    assert audit["campaign_baseline_unset_count"] == 1
+    assert audit["campaign_baseline_unset_orderbook_ids"] == ["ob-1"]
+    assert audit["campaign_not_tracked_active_sell_count"] == 1
+    assert audit["campaign_not_tracked_active_sell_orderbook_ids"] == ["ob-1"]
+    assert audit["campaign_review_complete"] is False
+    assert audit["governance_complete"] is False
+    assert audit["complete"] is False
+    rows = {row["orderbook_id"]: row for row in audit["positions"]}
+    assert rows["ob-1"]["position_strategy"]["campaign_status"] == "NOT_TRACKED"
+    assert rows["ob-2"]["position_strategy"]["campaign_status"] == "NOT_TRACKED"
+    assert rows["ob-2"]["position_protection_status"] == "VALID"
+    sell_only = registry.reconcile_account(
+        "acc-1",
+        [{"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 10}],
+        [
+            {"account_id": "acc-1", "orderbook_id": "ob-1", "status": "ACTIVE", "side": "BUY", "volume": 3},
+            {"account_id": "acc-1", "orderbook_id": "ob-1", "status": "ACTIVE", "side": "SELL", "volume": 2},
+        ],
+        [],
+        orderbook_ids=["ob-1"],
+    )
+    assert sell_only["protection_complete"] is True
+    assert sell_only["campaign_review_complete"] is False
+    assert sell_only["complete"] is False
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("account_id", "orderbook_id", "prior_holding", "sold", "core"),
+    [
+        ("100001", "9007", 20, 5, 15),
+        ("200002", "9008", 17, 4, 13),
+    ],
+)
+def test_post_fill_sale_transition_keeps_pre_sale_fingerprint_and_blocks_unproven_campaign(
+    tmp_path, account_id, orderbook_id, prior_holding, sold, core,
+):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    prior = live_state(
+        holding=prior_holding,
+        active_buy_volume=0,
+        active_sell_volume=sold,
+        active_buy_count=0,
+        active_sell_count=1,
+    )
+    prior.update(account_id=account_id, orderbook_id=orderbook_id)
+    tenant = "primary" if account_id == "100001" else "secondary"
+    registry.register_many_existing(
+        [candidate(prior)], tenant_session_id=tenant, source="unit_test"
+    )
+    before = registry.path.read_bytes()
+    current = {**prior, "holding": core, "active_sell_volume": 0, "active_sell_count": 0}
+    unsafe_rebaseline = candidate(current)
+    unsafe_rebaseline.update(protection_classification="REPAIR_REQUIRED")
+    unsafe_rebaseline.pop("no_stop_exception_evidence", None)
+    with pytest.raises(ValueError, match="requires an explicit verified campaign_transition"):
+        registry.preview_many_existing(
+            [unsafe_rebaseline], tenant_session_id=tenant, source="unit_test"
+        )
+    update = sale_transition_candidate(
+        registry, prior, current, source_id=f"posted-{account_id}-{orderbook_id}", tenant=tenant
+    )
+    preview = registry.preview_many_existing(
+        [update], tenant_session_id=tenant, source="unit_test"
+    )
+    assert registry.path.read_bytes() == before
+    assert preview[0]["campaign_status"] == "BASELINE_UNSET"
+    assert preview[0]["campaign_history"][0]["prior_plan"]["retained_core_antal"] == core
+    registry.register_many_existing(
+        [update], tenant_session_id=tenant, source="unit_test"
+    )
+    restarted = PositionStrategyRegistry(registry.path)
+    stored = restarted.lookup(account_id, orderbook_id)
+    assert stored["holding"] == core
+    assert stored["active_sell_volume"] == 0
+    assert stored["protection_classification"] == "REPAIR_REQUIRED"
+    assert stored["campaign"] is None
+    assert stored["campaign_status"] == "BASELINE_UNSET"
+    assert len(stored["campaign_history"]) == 1
+    transition = stored["campaign_history"][0]
+    assert transition["source_antal"] == sold
+    assert transition["pre_fingerprint"]["holding"] == prior_holding
+    assert transition["post_fingerprint"]["holding"] == core
+    assert transition["prior_plan"]["active_sell_volume"] == sold
+    assert transition["prior_plan"]["protection_target_antal"] == sold
+    assert transition["prior_plan"]["retained_core_antal"] == core
+    audited = restarted.reconcile_account(
+        account_id,
+        [{"account_id": account_id, "orderbook_id": orderbook_id, "stock": "Test Corp", "volume": core}],
+        [], [],
+    )
+    assert audited["campaign_baseline_unset_count"] == 1
+    assert audited["campaign_review_complete"] is False
+    assert audited["protection_repair_required_count"] == 1
+    assert audited["governance_complete"] is False
+    assert audited["complete"] is False
+    assert audited["positions"][0]["position_strategy_status"] == "RECORDED"
+    reviewed_core = candidate(current)
+    restarted.register_many_existing(
+        [reviewed_core], tenant_session_id=tenant, source="unit_test"
+    )
+    still_open = restarted.reconcile_account(
+        account_id,
+        [{"account_id": account_id, "orderbook_id": orderbook_id, "stock": "Test Corp", "volume": core}],
+        [], [],
+    )
+    assert still_open["positions"][0]["position_protection_status"] == "VALID"
+    assert still_open["campaign_baseline_unset_count"] == 1
+    assert still_open["governance_complete"] is False
+    assert restarted.lookup(account_id, orderbook_id)["campaign_history"] == stored["campaign_history"]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "error"),
+    [
+        (lambda row: row["campaign_transition"].update(source_transaction_id="intra-day-17:16"), "durable transaction ID"),
+        (lambda row: row["verified_sell_source"].update(durable=False), "verified SELL source durable mismatch"),
+        (lambda row: row["verified_sell_source"].update(account_id="foreign"), "verified SELL source account_id mismatch"),
+        (lambda row: row["verified_sell_source"].update(chronology_complete=False), "requires complete native transaction chronology"),
+        (lambda row: row["verified_sell_source"].update(intervening_source_ids=["another-sale", "durable-sale-1"]), "sole intervening source"),
+        (lambda row: row["verified_sell_source"].update(chronology_anchor="stale-plan"), "chronology anchor does not match"),
+        (lambda row: row["campaign_transition"].update(source_antal=2), "verified SELL source antal mismatch"),
+        (lambda row: row["campaign_transition"]["pre_fingerprint"].update(holding=99), "pre_fingerprint no longer matches"),
+        (lambda row: row["campaign_transition"]["post_fingerprint"].update(holding=99), "post_fingerprint no longer matches"),
+        (lambda row: row["campaign_transition"].update(stop_terminal_cause="FILLED"), "must remain UNKNOWN"),
+        (lambda row: row.update(protection_classification="CORE_HOLD_EXCEPTION"), "must remain REPAIR_REQUIRED"),
+    ],
+)
+def test_post_fill_transition_rejects_unverified_or_changed_source_without_write(
+    tmp_path, mutation, error,
+):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    prior = live_state(holding=24, active_buy_volume=0, active_sell_volume=6, active_buy_count=0, active_sell_count=1)
+    current = {**prior, "holding": 18, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(prior)], tenant_session_id="primary", source="unit_test")
+    before = registry.path.read_bytes()
+    update = sale_transition_candidate(registry, prior, current)
+    mutation(update)
+    with pytest.raises(ValueError, match=error):
+        registry.preview_many_existing([update], tenant_session_id="primary", source="unit_test")
+    assert registry.path.read_bytes() == before
+
+
+def test_post_fill_transition_rejects_existing_plan_from_another_tenant(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    prior = live_state(holding=24, active_buy_volume=0, active_sell_volume=6, active_buy_count=0, active_sell_count=1)
+    current = {**prior, "holding": 18, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(prior)], tenant_session_id="primary", source="unit_test")
+    before = registry.path.read_bytes()
+    update = sale_transition_candidate(registry, prior, current, tenant="secondary")
+    with pytest.raises(ValueError, match="existing plan tenant_session_id mismatch"):
+        registry.preview_many_existing([update], tenant_session_id="secondary", source="unit_test")
+    assert registry.path.read_bytes() == before
+
+
+def test_post_fill_transition_preserves_approved_campaign_and_rejects_duplicate_source(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    prior = live_state(holding=24, active_buy_volume=0, active_sell_volume=6, active_buy_count=0, active_sell_count=1)
+    current = {**prior, "holding": 18, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(prior)], tenant_session_id="primary", source="unit_test")
+    approved = {
+        "campaign_id": "approved-campaign-1",
+        "approved_baseline_antal": 24,
+        "frozen_core_floor_antal": 18,
+        "cumulative_sale_allowance_antal": 6,
+        "sale_consumed_before_history_antal": 0,
+        "approval_source_id": "approved-baseline-1",
+        "approved_target_antal": 24,
+    }
+    registry._data["accounts"]["acc-1"]["positions"]["ob-1"]["campaign"] = approved
+    registry._save_locked()
+    update = sale_transition_candidate(registry, prior, current)
+    entry = registry.register_many_existing([update], tenant_session_id="primary", source="unit_test")[0]
+    assert entry["campaign"] == approved
+    assert entry["campaign_status"] == "CURRENT"
+    assert entry["campaign_history"][0]["prior_plan"]["campaign"] == approved
+    before = registry.path.read_bytes()
+    untracked_fill = candidate({**current, "holding": 19})
+    untracked_fill.update(protection_classification="REPAIR_REQUIRED")
+    untracked_fill.pop("no_stop_exception_evidence", None)
+    with pytest.raises(ValueError, match="requires an explicit verified transition"):
+        registry.preview_many_existing([untracked_fill], tenant_session_id="primary", source="unit_test")
+    with pytest.raises(ValueError, match="already allocated"):
+        registry.register_many_existing([update], tenant_session_id="primary", source="unit_test")
+    assert registry.path.read_bytes() == before
+    changed = candidate(current)
+    changed.update(protection_classification="REPAIR_REQUIRED", campaign={**approved, "frozen_core_floor_antal": 10})
+    changed.pop("no_stop_exception_evidence", None)
+    with pytest.raises(ValueError, match="immutable campaign constants"):
+        registry.preview_many_existing([changed], tenant_session_id="primary", source="unit_test")
+    assert registry.path.read_bytes() == before
+    pruned = registry.reconcile_account("acc-1", [], [], [], prune_stale=True)
+    assert pruned["pruned_count"] == 0
+    assert pruned["stale_plan_orderbook_ids"] == ["ob-1"]
+    assert registry.lookup("acc-1", "ob-1") is not None
+
+
+@pytest.mark.parametrize(
+    ("baseline", "floor", "allowance", "error"),
+    [
+        (24, 19, 5, "cumulative sale allowance"),
+        (25, 19, 6, "frozen core floor"),
+    ],
+)
+def test_post_fill_transition_cannot_lower_approved_floor_or_reset_allowance(
+    tmp_path, baseline, floor, allowance, error,
+):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    prior = live_state(holding=24, active_buy_volume=0, active_sell_volume=6, active_buy_count=0, active_sell_count=1)
+    current = {**prior, "holding": 18, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(prior)], tenant_session_id="primary", source="unit_test")
+    registry._data["accounts"]["acc-1"]["positions"]["ob-1"]["campaign"] = {
+        "campaign_id": "approved-campaign-1",
+        "approved_baseline_antal": baseline,
+        "frozen_core_floor_antal": floor,
+        "cumulative_sale_allowance_antal": allowance,
+        "sale_consumed_before_history_antal": 0,
+        "approval_source_id": "approved-baseline-1",
+    }
+    registry._save_locked()
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match=error):
+        registry.preview_many_existing(
+            [sale_transition_candidate(registry, prior, current)],
+            tenant_session_id="primary", source="unit_test",
+        )
+    assert registry.path.read_bytes() == before
+
+
 def test_event_protection_screen_flags_profitable_event_shock_without_authority():
     positions = [
         {
-            "stock": "Fastly A",
-            "orderbook_id": "956885",
-            "volume": 79,
-            "Day %": "-12.64%",
-            "Profit %": "+7.41%",
+            "stock": "Synthetic Network Co",
+            "orderbook_id": "9002",
+            "volume": 20,
+            "Day %": "-12%",
+            "Profit %": "+8%",
         }
     ]
     strategy_positions = [
         {
-            "account_id": "5227886",
-            "orderbook_id": "956885",
+            "account_id": "100001",
+            "orderbook_id": "9002",
             "active_sell_volume": 0,
             "active_sell_count": 0,
             "position_strategy": {
@@ -161,7 +487,7 @@ def test_event_protection_screen_keeps_normal_core_out_of_triage():
     ]
     strategy_positions = [
         {
-            "account_id": "5227886",
+            "account_id": "100001",
             "orderbook_id": "1",
             "active_sell_volume": 0,
             "active_sell_count": 0,
@@ -184,17 +510,17 @@ def test_event_protection_screen_keeps_normal_core_out_of_triage():
 def test_event_protection_screen_surfaces_event_gated_core_material_move():
     positions = [
         {
-            "stock": "Sandisk",
-            "orderbook_id": "1968764",
-            "volume": 4,
-            "Day %": "-5.02%",
-            "Profit %": "+7.67%",
+            "stock": "Synthetic Storage Co",
+            "orderbook_id": "9009",
+            "volume": 8,
+            "Day %": "-6%",
+            "Profit %": "+9%",
         }
     ]
     strategy_positions = [
         {
-            "account_id": "5227886",
-            "orderbook_id": "1968764",
+            "account_id": "100001",
+            "orderbook_id": "9009",
             "active_sell_volume": 0,
             "active_sell_count": 0,
             "position_strategy": {
@@ -222,7 +548,7 @@ def test_position_registry_persists_and_detects_holding_and_order_drift(tmp_path
     registry = PositionStrategyRegistry(path)
     registry.register_many_existing(
         [candidate()],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -251,7 +577,7 @@ def test_position_registry_requires_explicit_protection_metadata(tmp_path):
     with pytest.raises(ValueError, match="protection_classification is required"):
         registry.register_many_existing(
             [reviewed],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
 
@@ -302,7 +628,7 @@ def test_position_registry_rejects_protection_contradictions(
     with pytest.raises(ValueError, match=message):
         registry.register_many_existing(
             [reviewed],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
 
@@ -321,7 +647,7 @@ def test_repair_required_is_recorded_but_blocks_governance_completion(tmp_path):
     reviewed.pop("no_stop_exception_evidence", None)
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -350,7 +676,7 @@ def test_material_no_stop_exception_is_valid_but_broker_unprotected(tmp_path):
     )
     registry.register_many_existing(
         [candidate(state)],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -440,7 +766,7 @@ def test_partial_two_sell_rows_preserve_exact_antal_without_cross_sum(tmp_path):
     state = live_state(active_sell_volume=5, active_sell_count=2)
     registry.register_many_existing(
         [candidate(state)],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -490,7 +816,9 @@ def test_partial_two_sell_rows_preserve_exact_antal_without_cross_sum(tmp_path):
     assert audit["broker_sell_presence_complete"] is True
     assert audit["broker_sell_protection_complete"] is False
     assert audit["protection_complete"] is True
-    assert audit["complete"] is True
+    assert audit["complete"] is False
+    assert audit["campaign_not_tracked_active_sell_count"] == 1
+    assert audit["campaign_review_complete"] is False
     assert audit["zero_sell_material_positions"] == []
     metrics = audit["broker_sell_protection"]
     assert metrics["assessment_status"] == "ASSESSED"
@@ -513,6 +841,7 @@ def test_partial_two_sell_rows_preserve_exact_antal_without_cross_sum(tmp_path):
                 "active_sell_antal": 5.0,
                 "protection_target_antal": 5.0,
                 "retained_core_antal": 5.0,
+                    "campaign_status": "NOT_TRACKED",
                 "strategy_target_coverage_status": "MATCHED",
                 "active_sell_rows": [
                 {"stop_loss_id": "sl-three", "antal": 3.0},
@@ -578,7 +907,7 @@ def test_canonical_broker_statuses_cover_full_and_not_applicable(tmp_path):
     )
     full_registry.register_many_existing(
         [candidate(full_state)],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     full_audit = full_registry.reconcile_account(
@@ -623,7 +952,7 @@ def test_canonical_broker_statuses_cover_full_and_not_applicable(tmp_path):
     marker.pop("no_stop_exception_evidence", None)
     marker_registry.register_many_existing(
         [marker],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     marker_audit = marker_registry.reconcile_account(
@@ -690,7 +1019,7 @@ def test_h1_and_non_stop_rows_are_excluded_but_named_hgt1_is_not(tmp_path):
 
     registry.register_many_existing(
         [marker, fund, named],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     audit = registry.reconcile_account(
@@ -736,7 +1065,7 @@ def test_no_stop_free_text_cannot_satisfy_typed_evidence_without_schema(
     reviewed = candidate(state)
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -803,7 +1132,7 @@ def test_intentional_holding_drift_is_acknowledged_but_remains_incomplete(tmp_pa
     }
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -859,7 +1188,7 @@ def test_exception_preserving_semantic_update_keeps_reviewed_fingerprint(tmp_pat
     reviewed["audit_exception"] = audit_exception
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
 
@@ -890,7 +1219,7 @@ def test_exception_preserving_semantic_update_keeps_reviewed_fingerprint(tmp_pat
     before_preview = path.read_bytes()
     preview = registry.preview_many_existing(
         [update],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
     assert path.read_bytes() == before_preview
@@ -900,7 +1229,7 @@ def test_exception_preserving_semantic_update_keeps_reviewed_fingerprint(tmp_pat
 
     registry.register_many_existing(
         [update],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
     enriched = registry.enrich(live_after_exit)
@@ -935,7 +1264,7 @@ def test_exception_preserving_update_refuses_missing_or_changed_exception(tmp_pa
     registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
     registry.register_many_existing(
         [candidate(live_state(holding=9))],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
     update = candidate(live_state(holding=1))
@@ -943,7 +1272,7 @@ def test_exception_preserving_update_refuses_missing_or_changed_exception(tmp_pa
     with pytest.raises(ValueError, match="holding-only audit_exception"):
         registry.preview_many_existing(
             [update],
-            tenant_session_id="darkcell",
+            tenant_session_id="secondary",
             source="unit_test",
         )
 
@@ -959,7 +1288,7 @@ def test_exception_preserving_update_refuses_missing_or_changed_exception(tmp_pa
     }
     reviewed_registry.register_many_existing(
         [reviewed],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
     changed = candidate(live_state(holding=1))
@@ -971,7 +1300,7 @@ def test_exception_preserving_update_refuses_missing_or_changed_exception(tmp_pa
     with pytest.raises(ValueError, match="cannot change"):
         reviewed_registry.preview_many_existing(
             [changed],
-            tenant_session_id="darkcell",
+            tenant_session_id="secondary",
             source="unit_test",
         )
 
@@ -994,7 +1323,7 @@ def test_exception_preserving_update_refuses_non_holding_drift(tmp_path):
     }
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
 
@@ -1009,7 +1338,7 @@ def test_exception_preserving_update_refuses_non_holding_drift(tmp_path):
     with pytest.raises(ValueError, match="holding-only live drift"):
         registry.preview_many_existing(
             [update],
-            tenant_session_id="darkcell",
+            tenant_session_id="secondary",
             source="unit_test",
         )
 
@@ -1024,7 +1353,7 @@ def test_exception_preserving_update_refuses_non_holding_drift(tmp_path):
     with pytest.raises(ValueError, match="found: none"):
         registry.preview_many_existing(
             [unchanged],
-            tenant_session_id="darkcell",
+            tenant_session_id="secondary",
             source="unit_test",
         )
 
@@ -1050,7 +1379,7 @@ def test_holding_exception_never_acknowledges_order_drift(tmp_path):
     }
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="darkcell",
+        tenant_session_id="secondary",
         source="unit_test",
     )
 
@@ -1135,7 +1464,7 @@ def test_position_registry_batch_is_atomic(tmp_path):
     with pytest.raises(ValueError, match="priority"):
         registry.register_many_existing(
             [candidate(), bad],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
 
@@ -1148,7 +1477,7 @@ def test_reconcile_is_fail_closed_and_prunes_only_explicit_stale_plan(tmp_path):
     stale = candidate({**live_state(), "orderbook_id": "ob-stale"})
     registry.register_many_existing(
         [candidate(), stale],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     positions = [
@@ -1189,9 +1518,12 @@ def test_reconcile_is_fail_closed_and_prunes_only_explicit_stale_plan(tmp_path):
         [],
         prune_stale=True,
     )
-    assert after["complete"] is True
+    assert after["strict_fingerprint_complete"] is True
+    assert after["complete"] is False
+    assert after["campaign_not_tracked_active_sell_orderbook_ids"] == ["ob-1"]
     assert after["pruned_orderbook_ids"] == ["ob-stale"]
     assert registry.lookup("acc-1", "ob-stale") is None
+    assert after["registry"]["entry_count"] == 1
 
 
 def test_corrupt_position_registry_remains_read_only(tmp_path):
@@ -1218,7 +1550,7 @@ def test_corrupt_position_registry_remains_read_only(tmp_path):
     with pytest.raises(RuntimeError, match="refusing to overwrite"):
         registry.register_many_existing(
             [candidate()],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
     assert path.read_text(encoding="utf-8") == "{not-json"
@@ -1229,7 +1561,7 @@ def test_position_registry_json_is_versioned_and_account_scoped(tmp_path):
     registry = PositionStrategyRegistry(path)
     registry.register_many_existing(
         [candidate()],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -1316,7 +1648,7 @@ def test_no_stop_evidence_rejects_invalid_or_noncurrent_payloads(
     with pytest.raises(ValueError, match=message):
         registry.register_many_existing(
             [reviewed],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
 
@@ -1342,7 +1674,7 @@ def test_protective_no_stop_choice_requires_broker_action_and_stays_incomplete(
     )
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -1380,7 +1712,7 @@ def test_calibrated_target_round_trip_and_live_under_overcoverage(tmp_path):
 
     preview = registry.preview_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     assert not path.exists()
@@ -1389,7 +1721,7 @@ def test_calibrated_target_round_trip_and_live_under_overcoverage(tmp_path):
 
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     restarted = PositionStrategyRegistry(path)
@@ -1450,7 +1782,7 @@ def test_expired_non_stop_evidence_no_longer_excludes_position(tmp_path):
     reviewed["non_stop_eligible_evidence"] = non_stop_eligible_evidence()
     registry.register_many_existing(
         [reviewed],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -1516,7 +1848,7 @@ def test_non_stop_capability_evidence_rejects_non_string_values(
     with pytest.raises(ValueError, match=message):
         registry.register_many_existing(
             [reviewed],
-            tenant_session_id="personal",
+            tenant_session_id="primary",
             source="unit_test",
         )
 
@@ -1535,7 +1867,7 @@ def test_legacy_named_exception_with_token_sell_cannot_fabricate_completion(
     )
     registry.register_many_existing(
         [candidate(state)],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -1583,7 +1915,7 @@ def test_position_registry_preserves_unavailable_non_equity_identity_fields(tmp_
 
     registry.register_many_existing(
         [non_equity],
-        tenant_session_id="personal",
+        tenant_session_id="primary",
         source="unit_test",
     )
 
@@ -1591,3 +1923,258 @@ def test_position_registry_preserves_unavailable_non_equity_identity_fields(tmp_
     assert recorded["position_strategy_status"] == "RECORDED"
     assert recorded["position_strategy"]["ticker"] is None
     assert recorded["position_strategy"]["venue"] is None
+
+
+def scoped_live_rows(orderbook_id="ob-1"):
+    positions = [
+        {"account_id": "acc-1", "orderbook_id": orderbook_id, "stock": "Test Corp", "volume": 10}
+    ]
+    stops = [
+        {"account_id": "acc-1", "orderbook_id": orderbook_id, "status": "ACTIVE", "side": "BUY", "volume": 3},
+        {"account_id": "acc-1", "orderbook_id": orderbook_id, "status": "ACTIVE", "side": "SELL", "stop_loss_id": "sell-1", "volume": 2},
+    ]
+    return positions, stops, []
+
+
+def test_scoped_position_audit_excludes_unrelated_live_and_closed_plans(tmp_path):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    registry.register_many_existing(
+        [
+            candidate(),
+            candidate({**live_state(), "orderbook_id": "ob-other"}),
+            candidate({**live_state(), "orderbook_id": "ob-closed"}),
+        ],
+        tenant_session_id="tenant-test",
+        source="unit_test",
+    )
+    positions, stops, orders = scoped_live_rows()
+    positions.append({"account_id": "acc-1", "orderbook_id": "ob-other", "volume": 11})
+    positions.append({"account_id": "foreign-account", "orderbook_id": "ob-1", "volume": 999})
+    before = path.read_bytes()
+    full = registry.reconcile_account("acc-1", positions, stops, orders)
+    scoped = registry.reconcile_account("acc-1", positions, stops, orders, orderbook_ids=["ob-1"])
+
+    assert full["complete"] is False
+    assert full["stale_plan_orderbook_ids"] == ["ob-closed"]
+    assert scoped["complete"] is False
+    assert scoped["scoped_complete"] is False
+    assert scoped["strict_fingerprint_complete"] is True
+    assert scoped["campaign_not_tracked_active_sell_orderbook_ids"] == ["ob-1"]
+    assert scoped["account_complete"] is None
+    assert scoped["account_governance_complete"] is None
+    assert scoped["governance_review_eligible"] is False
+    assert scoped["scoped_governance_complete"] is False
+    assert scoped["planned_count"] == scoped["row_count"] == 1
+    assert scoped["stale_plan_orderbook_ids"] == []
+    assert [row["orderbook_id"] for row in scoped["positions"]] == ["ob-1"]
+    assert scoped["positions"][0] == full["positions"][0]
+    assert path.read_bytes() == before
+    assert registry.reconcile_account("acc-1", positions, stops, orders, orderbook_ids=None) == full
+
+    closed = registry.reconcile_account("acc-1", positions, stops, orders, orderbook_ids=["ob-closed"])
+    assert closed["complete"] is False
+    assert closed["stale_plan_orderbook_ids"] == ["ob-closed"]
+    assert closed["not_found_orderbook_ids"] == []
+    assert closed["planned_count"] == 1
+    assert registry.lookup("acc-1", "ob-other") is not None
+    assert registry.lookup("acc-1", "ob-closed") is not None
+    assert path.read_bytes() == before
+
+
+def test_scoped_position_audit_unknown_is_explicit_and_account_isolated(tmp_path):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    foreign = candidate({**live_state(), "account_id": "foreign-account"})
+    registry.register_many_existing([foreign], tenant_session_id="foreign", source="unit_test")
+    before = path.read_bytes()
+    audit = registry.reconcile_account(
+        "acc-1",
+        [{"account_id": "foreign-account", "orderbook_id": "ob-1", "volume": 10}],
+        [], [], orderbook_ids=["ob-1"],
+    )
+    assert audit["complete"] is False
+    assert audit["review_required"] is True
+    assert audit["not_found_count"] == 1
+    assert audit["not_found_orderbook_ids"] == ["ob-1"]
+    assert audit["row_count"] == audit["planned_count"] == 0
+    assert audit["governance_review_eligible"] is False
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("scope", [None, ["ob-1"]])
+def test_position_registry_unavailable_empty_audit_never_passes(tmp_path, scope):
+    path = tmp_path / "position-strategies.json"
+    path.write_text("{not-json", encoding="utf-8")
+    registry = PositionStrategyRegistry(path)
+    before = path.read_bytes()
+    audit = registry.reconcile_account("acc-1", [], [], [], orderbook_ids=scope)
+    assert audit["row_count"] == 0
+    assert audit["registry"]["available"] is False
+    for field in (
+        "complete", "strict_fingerprint_complete", "protection_complete",
+        "protection_classification_complete", "governance_complete", "governance_review_eligible",
+        "broker_sell_presence_complete", "broker_sell_protection_complete", "strategy_target_coverage_complete",
+    ):
+        assert audit[field] is False
+    assert audit["broker_sell_protection"]["assessment_status"] == "REGISTRY_UNAVAILABLE"
+    assert audit["not_found_orderbook_ids"] == []
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("scope", [[], [""], ["   "], "ob-1", {"ob-1": True}, [None], [1]])
+def test_scoped_position_audit_rejects_empty_or_malformed_scope(tmp_path, scope):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    with pytest.raises(ValueError, match="orderbook_ids"):
+        registry.reconcile_account("acc-1", [], [], [], orderbook_ids=scope)
+
+
+def test_scoped_position_audit_rejects_pruning_without_changing_bytes(tmp_path):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    registry.register_many_existing([candidate()], tenant_session_id="test", source="unit_test")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="cannot prune"):
+        registry.reconcile_account("acc-1", [], [], [], orderbook_ids=["ob-1"], prune_stale=True)
+    assert path.read_bytes() == before
+
+
+def test_scoped_position_audit_keeps_stop_and_regular_order_only_exposure(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    audit = registry.reconcile_account(
+        "acc-1", [],
+        [
+            {"account_id": "acc-1", "orderbook_id": "buy-only", "status": "ACTIVE", "side": "BUY", "volume": 2},
+            {"account_id": "acc-1", "orderbook_id": "sell-only", "status": "ACTIVE", "side": "SELL", "stop_loss_id": "sl-orphan", "volume": 3},
+            {"account_id": "acc-1", "orderbook_id": "unselected", "status": "ACTIVE", "side": "BUY", "volume": 9},
+        ],
+        [
+            {"account_id": "acc-1", "order_book_id": "order-only", "status": "OPEN", "side": "BUY", "Volume": 4},
+            {"account_id": "acc-1", "order_book_id": "terminal", "status": "CANCELLED", "side": "BUY", "Volume": 5},
+        ],
+        orderbook_ids=(value for value in ["buy-only", "sell-only", "order-only", "terminal"]),
+    )
+    rows = {row["orderbook_id"]: row for row in audit["positions"]}
+    assert set(rows) == {"buy-only", "sell-only", "order-only"}
+    assert all(row["holding"] == 0 for row in rows.values())
+    assert rows["buy-only"]["active_buy_volume"] == 2
+    assert rows["buy-only"]["active_buy_count"] == 1
+    assert rows["sell-only"]["active_sell_volume"] == 3
+    assert rows["sell-only"]["active_sell_rows"] == [{"stop_loss_id": "sl-orphan", "antal": 3}]
+    assert rows["order-only"]["open_buy_volume"] == 4
+    assert rows["order-only"]["open_buy_count"] == 1
+    assert audit["not_found_orderbook_ids"] == ["terminal"]
+    assert audit["complete"] is False
+
+
+@pytest.mark.parametrize("drift", ["holding", "buy_stop", "sell_under", "sell_over", "regular_order"])
+def test_scoped_position_audit_preserves_selected_gate_findings(tmp_path, drift):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    registry.register_many_existing([candidate()], tenant_session_id="test", source="unit_test")
+    positions, stops, orders = scoped_live_rows()
+    if drift == "holding":
+        positions[0]["volume"] = 11
+    elif drift == "buy_stop":
+        stops[0]["volume"] = 4
+    elif drift == "sell_under":
+        stops[1]["volume"] = 1
+    elif drift == "sell_over":
+        stops[1]["volume"] = 3
+    else:
+        orders.append({"account_id": "acc-1", "orderbook_id": "ob-1", "side": "BUY", "status": "OPEN", "volume": 1})
+    before = path.read_bytes()
+    full = registry.reconcile_account("acc-1", positions, stops, orders)
+    scoped = registry.reconcile_account("acc-1", positions, stops, orders, orderbook_ids=["ob-1"])
+    assert scoped["positions"] == full["positions"]
+    assert scoped["complete"] == full["complete"] is False
+    assert scoped["strict_fingerprint_complete"] is False
+    assert scoped["unresolved_mismatch_count"] == 1
+    if drift in {"sell_under", "sell_over"}:
+        assert scoped["strategy_target_coverage_mismatch_count"] == 1
+        assert scoped["broker_sell_protection"]["per_instrument"][0]["strategy_target_coverage_status"] == (
+            "UNDERCOVERED" if drift == "sell_under" else "OVERCOVERED"
+        )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("evidence_kind", ["no_stop", "non_stop"])
+def test_scoped_position_audit_keeps_expired_evidence_fail_closed(tmp_path, evidence_kind):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    state = live_state(active_buy_volume=0, active_buy_count=0, active_sell_volume=0, active_sell_count=0)
+    reviewed = candidate(state)
+    field = "no_stop_exception_evidence"
+    if evidence_kind == "non_stop":
+        reviewed.pop(field)
+        field = "non_stop_eligible_evidence"
+        reviewed["protection_classification"] = "NON_STOP_ELIGIBLE"
+        reviewed[field] = non_stop_eligible_evidence()
+    registry.register_many_existing([reviewed], tenant_session_id="test", source="unit_test")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["accounts"]["acc-1"]["positions"]["ob-1"][field]["valid_until"] = "2026-01-02T00:00:00+00:00"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    registry = PositionStrategyRegistry(path)
+    before = path.read_bytes()
+    positions = [{"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 10}]
+    full = registry.reconcile_account("acc-1", positions, [], [])
+    scoped = registry.reconcile_account("acc-1", positions, [], [], orderbook_ids=["ob-1"])
+    assert scoped["positions"] == full["positions"]
+    assert scoped["complete"] == full["complete"] is False
+    assert scoped["protection_invalid_count"] == 1
+    assert path.read_bytes() == before
+
+
+def test_core_position_strategy_summary_forwards_instrument_scope(tmp_path):
+    from avanza_mcp.core.position_strategy import CorePositionStrategyMixin
+
+    core = CorePositionStrategyMixin()
+    core.position_strategy_registry = PositionStrategyRegistry(tmp_path / "position-strategies.json")
+    positions, stops, orders = scoped_live_rows()
+    audit = core.position_strategy_summary("acc-1", positions, stops, orders, orderbook_ids=["ob-1"])
+    assert audit["audit_scope"] == "INSTRUMENT"
+    assert audit["requested_orderbook_ids"] == ["ob-1"]
+
+
+@pytest.mark.parametrize("account", [None, {}, {"positions": []}, {"positions": {"ob-1": "invalid"}}])
+def test_malformed_position_registry_structure_never_passes_empty_audit(tmp_path, account):
+    path = tmp_path / "position-strategies.json"
+    path.write_text(json.dumps({"version": 1, "accounts": {"acc-1": account}}), encoding="utf-8")
+    before = path.read_bytes()
+    registry = PositionStrategyRegistry(path)
+    for scope in (None, ["ob-1"]):
+        audit = registry.reconcile_account("acc-1", [], [], [], orderbook_ids=scope)
+        assert audit["registry"]["available"] is False
+        assert audit["complete"] is False
+        assert audit["governance_review_eligible"] is False
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("extra_exposure", [False, True])
+def test_scoped_position_audit_keeps_holding_only_exception_limits(tmp_path, extra_exposure):
+    path = tmp_path / "position-strategies.json"
+    registry = PositionStrategyRegistry(path)
+    state = live_state(active_buy_volume=0, active_buy_count=0, active_sell_volume=0, active_sell_count=0)
+    reviewed = candidate(state)
+    reviewed["audit_exception"] = {
+        "kind": "USER_CONTROLLED_ALLOCATION",
+        "reason": "The user controls this allocation outside mechanical stop logic.",
+        "owner": "user",
+        "review_due": "MONTHLY_OR_ON_USER_INSTRUCTION",
+        "allowed_mismatches": ["holding"],
+    }
+    registry.register_many_existing([reviewed], tenant_session_id="test", source="unit_test")
+    positions = [{"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 11}]
+    orders = (
+        [{"account_id": "acc-1", "orderbook_id": "ob-1", "side": "BUY", "status": "OPEN", "volume": 1}]
+        if extra_exposure else []
+    )
+    before = path.read_bytes()
+    full = registry.reconcile_account("acc-1", positions, [], orders)
+    scoped = registry.reconcile_account("acc-1", positions, [], orders, orderbook_ids=["ob-1"])
+    assert scoped["positions"] == full["positions"]
+    assert scoped["complete"] == full["complete"] is False
+    assert scoped["acknowledged_mismatch_count"] == (0 if extra_exposure else 1)
+    assert scoped["unresolved_mismatch_count"] == (1 if extra_exposure else 0)
+    assert scoped["positions"][0]["position_strategy"]["audit_exception"]["rebaseline_authorized"] is False
+    assert path.read_bytes() == before

@@ -110,8 +110,8 @@ class TradingKernel(
         self.mcp_thread: threading.Thread | None = None
         self.mcp_token: str | None = None
         self.mcp_write_enabled = False
-        self.live_trading_authorized_session_ids: set[str] = set()
-        self.live_trading_allowed_for_session = False
+        self.live_trading_authorized_accounts: set[tuple[str, str]] = set()
+        self.live_authorization_revision = 0
         self.paper_mode_enabled = True
         self.paper_session_path = config.PAPER_SESSION_FILE
         self.paper_session = load_paper_session(self.paper_session_path)
@@ -195,32 +195,125 @@ class TradingKernel(
 
     @property
     def live_trading_allowed_for_session(self) -> bool:
-        """True when the ACTIVE tenant session has been explicitly armed for live trading.
-
-        Authorization is per session id; entering ``temporary_tenant_scope``
-        switches the active session, so MCP mutations scoped to another
-        tenant are gated on that tenant's own authorization, never on a
-        process-global flag.
-        """
-        active = str(self.active_session_id or "")
-        return bool(active) and active in self.live_trading_authorized_session_ids
+        """Whether the selected account in the active login is authorized."""
+        if not self.selected_account_id:
+            return False
+        return self.account_live_trading_authorized(self.selected_account_id)
 
     @live_trading_allowed_for_session.setter
     def live_trading_allowed_for_session(self, value: bool) -> None:
-        authorized = getattr(self, "live_trading_authorized_session_ids", None)
-        if authorized is None:
-            authorized = set()
-            self.live_trading_authorized_session_ids = authorized
-        if value:
-            active = str(self.active_session_id or "")
-            if active:
-                authorized.add(active)
-            else:
-                self.write_log("[yellow]Live-trading authorization ignored: no active session.[/yellow]")
+        self.set_account_live_authorization(value)
+
+    def live_authorization_account_key(
+        self,
+        account_id: str | None = None,
+        *,
+        tenant_session_id: str | None = None,
+        require_authenticated: bool = True,
+    ) -> tuple[str, str]:
+        session_id = str(tenant_session_id or self.active_session_id or "").strip()
+        context = self.tenant_sessions.get(session_id)
+        if context is None:
+            raise ValueError("Select a logged-in session before authorizing an account.")
+        token = str((context.selected_account_id if account_id is None else account_id) or "").strip()
+        if not token or not any(str(account.get("id") or "") == token for account in context.accounts):
+            raise ValueError("Account does not belong to the requested login session.")
+        if require_authenticated and (
+            not context.auth_valid or context.avanza is None
+            or session_id in self.live_refresh_auth_blocked_sessions
+        ):
+            raise PermissionError("Refresh the expired login session before authorizing live trading.")
+        return session_id, token
+
+    def account_live_trading_authorized(
+        self, account_id: str | None = None, *, tenant_session_id: str | None = None,
+    ) -> bool:
+        try:
+            key = self.live_authorization_account_key(account_id, tenant_session_id=tenant_session_id)
+        except (ValueError, PermissionError):
+            return False
+        return key in self.live_trading_authorized_accounts
+
+    def set_account_live_authorization(
+        self, enabled: bool, *, account_id: str | None = None, tenant_session_id: str | None = None,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+        key = self.live_authorization_account_key(
+            account_id, tenant_session_id=tenant_session_id, require_authenticated=enabled,
+        )
+        if enabled and not self.mcp_write_enabled:
+            raise PermissionError("Enable MCP R/W before authorizing live trading.")
+        before = set(self.live_trading_authorized_accounts)
+        if enabled:
+            self.live_trading_authorized_accounts.add(key)
         else:
-            # Revoke is deliberately global: turning authorization off (or
-            # disabling R/W) disarms every session, never just the active one.
-            authorized.clear()
+            self.live_trading_authorized_accounts.discard(key)
+        if before != self.live_trading_authorized_accounts:
+            self.live_authorization_revision += 1
+
+    def authorize_all_live_accounts(self) -> None:
+        if not self.mcp_write_enabled:
+            raise PermissionError("Enable MCP R/W before authorizing live trading.")
+        eligible = self.live_authorization_status()["eligible_accounts"]
+        if not eligible:
+            raise ValueError("No authenticated accounts are available to authorize.")
+        before = set(self.live_trading_authorized_accounts)
+        self.live_trading_authorized_accounts.update(
+            (row["tenant_session_id"], row["account_id"]) for row in eligible
+        )
+        if before != self.live_trading_authorized_accounts:
+            self.live_authorization_revision += 1
+
+    def revoke_all_live_authorizations(self) -> None:
+        if self.live_trading_authorized_accounts:
+            self.live_trading_authorized_accounts.clear()
+            self.live_authorization_revision += 1
+
+    def revoke_session_live_authorizations(self, session_id: str) -> None:
+        revoked = {key for key in self.live_trading_authorized_accounts if key[0] == session_id}
+        if revoked:
+            self.live_trading_authorized_accounts.difference_update(revoked)
+            self.live_authorization_revision += 1
+
+    def prune_session_live_authorizations(self, session_id: str) -> None:
+        context = self.tenant_sessions.get(session_id)
+        account_ids = {str(account.get("id") or "") for account in context.accounts} if context else set()
+        removed = {key for key in self.live_trading_authorized_accounts
+                   if key[0] == session_id and key[1] not in account_ids}
+        if removed:
+            self.live_trading_authorized_accounts.difference_update(removed)
+            self.live_authorization_revision += 1
+
+    def live_authorization_status(self) -> dict[str, Any]:
+        eligible = []
+        for session_id, context in self.tenant_sessions.items():
+            if not context.auth_valid or context.avanza is None or session_id in self.live_refresh_auth_blocked_sessions:
+                continue
+            seen = set()
+            for account in context.accounts:
+                account_id = str(account.get("id") or "").strip()
+                if not account_id or account_id in seen:
+                    continue
+                seen.add(account_id)
+                eligible.append({
+                    "tenant_session_id": session_id, "account_id": account_id,
+                    "account_name": account_display_name(account), "session_label": context.label,
+                })
+        authorized = [row for row in eligible if (row["tenant_session_id"], row["account_id"]) in self.live_trading_authorized_accounts]
+        all_authorized = bool(eligible) and len(eligible) == len(authorized)
+        return {
+            "authorization_scope": "ACCOUNT",
+            "active_session_id": self.active_session_id,
+            "selected_account_id": self.selected_account_id,
+            "selected_account_name": account_display_name(self.account_by_id(self.selected_account_id or "") or {}),
+            "live_trading": self.live_trading_allowed_for_session,
+            "eligible_account_count": len(eligible), "authorized_account_count": len(authorized),
+            "all_accounts_authorized": all_authorized,
+            "authorization_state": "ALL" if all_authorized else "PARTIAL" if authorized else "NONE",
+            "authorization_revision": self.live_authorization_revision,
+            "eligible_accounts": eligible, "authorized_accounts": authorized,
+        }
 
     def live_mutations_allowed(self) -> bool:
         return (
@@ -242,6 +335,7 @@ class TradingKernel(
         self.sync_active_state_to_tenant()
         self.position_row_cache = {}
         self.on_state_changed("portfolio")
+        self.on_state_changed("mcp_status")
 
     def activate_tenant_session(self, session_id: str) -> None:
         self.activate_tenant_session_state(session_id)

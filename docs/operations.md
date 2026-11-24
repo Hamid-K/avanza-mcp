@@ -194,8 +194,10 @@ an exact account scope as account-specific audit evidence.
 
 `python avanza_cli.py web` serves the browser trading console on
 `127.0.0.1:8787` (`--port` to change, `--no-browser` to skip auto-open).
-Paste the access token printed at startup (also in
-`.avanza_web_session.json`) into the login form, then add Avanza sessions
+Pair a new browser using the access token printed at startup (also in
+`.avanza_web_session.json`). Remembered browsers skip that prompt across restarts
+on the same port for 30 days. `Forget Browser` revokes trust; hashes only are stored
+in ignored `.avanza_web_devices.json` with owner-only permissions. Then add Avanza sessions
 from the browser. The Web UI and the TUI are mutually exclusive per
 checkout — `.avanza_ui.lock` enforces one at a time. Both manage the same
 MCP bridge and `.avanza_mcp_session.json` contract, so MCP clients work
@@ -213,7 +215,90 @@ Transactions. It lists configured live and paper stop-losses with account,
 stock, trigger, order, validity, edit, and guarded cancellation actions. The
 login modal can remember 1Password CLI profiles for primary and extra-session
 logins; it stores only the 1Password item name, optional vault, and display
-label in browser local storage, never the Avanza password or TOTP.
+label in browser local storage, never the Avanza password or TOTP. `All Saved`
+is the default 1Password saved-profile choice and logs in profiles sequentially,
+with separate results and no visible account switching. A single profile or exact
+expired session can still be logged in independently. Browser trust is separate
+from broker login and never persists live trading authorization.
+
+### Asset preview and chart bundles
+
+The Web UI `Asset preview` and MCP `avanza_instrument_chart_bundle` share a
+read-only instrument view. Inspect native Avanza OHLC prices with available
+date markers, review the separate event timeline, or choose the optional
+TradingView embedded view. Click the TradingView symbol or full-chart link
+to open the corresponding external page. Neither surface creates, edits, or
+cancels broker or paper orders, or grants trading authority.
+
+The bundle accepts:
+
+| Input | Default / meaning |
+|---|---|
+| `orderbook_id` | Optional Avanza order-book ID; supply this or `tv_symbol`. |
+| `tv_symbol` | Optional exchange-qualified TradingView symbol, for example `NASDAQ:AAPL`; supply this or `orderbook_id`. |
+| `period` | `ONE_MONTH`, using the supported chart period choices. |
+| `resolution` | `DAY`, using the supported chart resolution choices. |
+| `include_private_markers` | `false`; opt in only with explicit valid account/tenant scope. |
+| `account_id` | Optional for the instrument-only view; exact account scope for requested private markers. |
+| `tenant_session_id` | Optional explicit authenticated-tenant routing; must match the account when supplied. |
+
+Example instrument-only MCP arguments:
+
+```json
+{
+  "tv_symbol": "NASDAQ:AAPL",
+  "period": "ONE_MONTH",
+  "resolution": "DAY",
+  "include_private_markers": false
+}
+```
+
+The response separates `instrument`, `chart`, `events`, `levels`, `sources`,
+`coverage`, and `warnings`. Instrument metadata includes TradingView symbol
+and full-chart URLs when an exchange-qualified symbol is available. `chart`
+contains native Avanza OHLC history when a verified Avanza order book is
+available; `events` retains event dates, provenance, and confirmed/estimated
+status; `levels` holds available absolute stop levels. Source failures,
+missing mappings, partial history, and unavailable event coverage remain
+visible in `sources`, `coverage`, and `warnings`, not implied complete data.
+
+`chart.resolution` is the effective provider interval, while
+`chart.requested_resolution` preserves the request and
+`chart.available_resolutions` lists canonical provider choices (empty when
+unknown). A provider fallback is reported rather than presenting daily bars
+as intraday data. The Web UI keeps period/interval and layout sizes locally,
+provides graph-width/height resizing and maximize/restore, and places bounded
+Activity/MCP logs below the graphs.
+
+Private overlays are opt-in and require an explicit valid exact-account scope
+within the authenticated tenant and a verified Avanza instrument identity.
+Executed BUY/SELL markers are fills, not pending orders. Dividend-payment
+markers are posted account cash events, not an inferred ex-dividend date or
+future entitlement. Absolute stop levels are read-only configured prices,
+not guaranteed execution prices; percent-only trailing triggers do not become
+absolute levels without an authoritative price. Never mix another account's
+events or borrow a selected account to complete an unspecified scope.
+
+Public event coverage is best effort, not a complete earnings, dividend, or
+corporate-action calendar. The public fetch currently supplies TradingView's
+last and next earnings dates when available. An estimated date remains estimated; a sourced
+date does not by itself prove issuer confirmation. Future events appear on
+the separate timeline instead of fabricated future price bars. Price change
+is not account P&L or dividend-inclusive total return.
+
+Native chart bars use Avanza data; local event markers retain their own source
+provenance. The optional TradingView widget is a separate provider view: it
+uses TradingView data, not Avanza OHLC or private account overlays.
+The embed requires a browser supporting credentialless iframes; other browsers
+retain the native chart and external TradingView links rather than passing cookies.
+TradingView-only symbols may embed without an
+Avanza map; no cross-mapping is fabricated from ticker similarity. Widget
+availability and delays depend on TradingView's supported symbols and data
+permissions. A paid plan does not upgrade widget entitlements or provide a
+paid market-data API. See TradingView's [data FAQ](https://www.tradingview.com/widget-docs/faq/data/).
+Private custom Pine indicators and saved personal layouts are not inherited
+by the widget; the full-chart link opens the separate TradingView site with
+its own browser session. See the [widget FAQ](https://www.tradingview.com/widget-docs/faq/general/).
 
 
 ## MCP Mode
@@ -244,31 +329,76 @@ uv run --project /ABSOLUTE/PATH/TO/avanza-mcp \
 python avanza_cli.py mcp
 ```
 
-The MCP proxy exposes account, portfolio, regular buy/sell order, stop-loss, paper-trading, and stock-search tools. MCP starts read-only. To allow live order or stop-loss placement/deletion, enable the TUI `Live R/W` tick box and require the MCP tool call to include `confirm: true`. Monetary stop-losses require an explicit broker-derived currency with `currency_verified=true`; market/country inference remains review-only. Dry-run previews do not require R/W mode. MCP tool activity is logged in the lower-right TUI console.
+The MCP proxy exposes account, portfolio, regular buy/sell order, stop-loss,
+paper-trading, and stock-search tools. MCP starts read-only. Live mutations
+require MCP `R/W`, paper mode off, authorization for the request's exact
+`(tenant_session_id, account_id)` pair, and `confirm: true` on each call.
+Monetary stop-losses require an explicit broker-derived currency with
+`currency_verified=true`; market/country inference remains review-only.
+Dry-run previews do not require R/W or a live grant. MCP tool activity is logged
+in the UI's MCP console.
 
 Multi-session MCP behavior:
 - `avanza_sessions` lists loaded tenant sessions.
 - `avanza_select_session` switches active tenant context.
 - Account/session-context `avanza_*` tools accept optional `tenant_session_id` for explicit tenant routing.
-- `account_id` routing still works and auto-routes to the matching tenant session.
+- `account_id` auto-routes only when one tenant session owns that account. If an account ID appears in multiple sessions, provide `tenant_session_id` explicitly; an ambiguous target is rejected.
 - Paper-ledger tools reserve `session_id` for paper strategy sessions; use `tenant_session_id` there for explicit tenant scoping.
+
+### Account-scoped live authorization
+
+Live grants are keyed by `(tenant_session_id, account_id)` and held only in
+memory. The selected-account control enables or disables only that pair, not
+every account owned by the tenant. The Web enable-all control enables all
+currently authenticated logged-in accounts across loaded sessions. It does
+not authorize future sessions, newly discovered accounts, or expired logins.
+The UI shows friendly account names, enabled/total counts, and mixed status
+when only some accounts have grants.
+
+Web enable requires R/W and explicit `acknowledge: true`, with no UI popup.
+Successful Web enable turns paper mode off atomically with granting permission;
+failed validation changes neither. The MCP authorize tool does not change
+paper mode. `avanza_live_session_authorize` and `avanza_live_session_revoke`
+retain their tool names but operate on one account.
+Their optional `account_id` defaults to the selected account. Supply exact
+tenant/account IDs for unattended calls, especially when duplicate account IDs
+exist across sessions. Authorization is checked against the actual request
+target even if a different account is selected in the UI.
+
+Revoking one account leaves other grants intact. The Web revoke-all control
+and MCP R/W off clear all grants globally. Re-authentication or expiry clears
+all grants belonging to the affected session; logout removes them, and restart
+starts blocked. Selection changes, saved profiles and browser trust cannot
+inherit or restore a grant. Read `avanza_status` or `avanza_capabilities` for
+the exact account before and after changing its permission.
+
+The Web `POST /api/mcp/live-trading` request uses `scope: "account"`, explicit
+`tenant_session_id` and `account_id`, boolean `enabled`, and
+`acknowledge: true` to enable. `scope: "all"` with boolean `enabled` enables the
+current authenticated set or revokes all; enabling also requires
+`acknowledge: true`. See [Web endpoint examples](web.md#endpoint-overview).
+These toggles govern MCP mutations only. Manual UI live placement retains
+typed `PLACE` and its existing review flow; the account-grant toggle does not
+replace or govern that path.
 
 ### Available MCP tools
 
 | Tool | Purpose |
 |---|---|
-| `avanza_status` | Show TUI MCP bridge status, selected account, and current safety mode. |
-| `avanza_capabilities` | Return consolidated MCP safety/capability status for automation loops (paper/live guards, account context, and tool availability). |
-| `avanza_live_session_authorize` | Explicitly enable live mutation permission for this active MCP or TUI session. |
-| `avanza_live_session_revoke` | Disable live mutation permission for this MCP or TUI session and force paper-only mode. |
+| `avanza_status` | Show UI-managed MCP bridge status, selected account, account-scoped live grants/counts, and current safety mode. |
+| `avanza_capabilities` | Return consolidated MCP safety/capability status for automation loops (paper/live guards, exact account context and grants, and tool availability). |
+| `avanza_live_session_authorize` | Grant live MCP permission for one tenant/account pair; `account_id` defaults to the selected account. Requires R/W and `acknowledge: true`; live mutations still require paper mode off and `confirm: true`. |
+| `avanza_live_session_revoke` | Revoke only one tenant/account pair's live MCP grant; `account_id` defaults to the selected account. Other account grants remain unchanged; use the Web revoke-all control or R/W off for global revocation. |
 | `avanza_accounts` | List Avanza accounts currently visible to the authenticated TUI session. |
 | `avanza_sessions` | List loaded authenticated Avanza tenant sessions in the running TUI. |
 | `avanza_select_session` | Switch active MCP/TUI tenant session context. |
 | `avanza_select_account` | Safely switch MCP or TUI selected account context. |
 | `avanza_courtage_class_get` | Read the logged-in account holder's current courtage class and available choices for an explicit account. |
 | `avanza_courtage_class_set` | Preview or explicitly confirm an account-holder-wide courtage-class change, with post-change readback. |
+| `avanza_venue_state` | Read-only U.S. venue-state evidence for one exact account, instrument and side, with separate calendar, broker and halt findings, provenance and a fail-closed regular-order readiness result. |
 | `avanza_account_performance` | Read Avanza account performance/development for the selected or supplied account_id over a chosen period. |
 | `avanza_instrument_chart` | Read authenticated daily or intraday Avanza OHLC history for one order book; read-only analysis input. |
+| `avanza_instrument_chart_bundle` | Read-only asset-preview bundle: native Avanza OHLC, available dated events, coverage/warnings, TradingView symbol/chart URLs, and opt-in exact-account execution/dividend markers and absolute stop levels. |
 | `avanza_account_cost_attribution` | Replay cash-flow-adjusted account return with posted commission and modeled FX removed; read-only and fail-closed on truncated history. |
 | `avanza_frozen_holdings_attribution` | Reconstruct a frozen starting-holdings path from authenticated daily prices and account history; read-only and fail-closed on missing identity, prices, cash events, or truncated history. |
 | `tv_scrape_symbol_analytics` | Fetch TradingView symbol analytics and technical recommendation barometers from public scanner data. |
@@ -297,8 +427,8 @@ Multi-session MCP behavior:
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
-| `avanza_position_strategy_audit` | Refresh exact holdings plus aggregate active-stop/open-order exposure, return the read-only `event_protection_screen`, and fail closed when a reviewed per-position plan is missing, stale, or mismatched. |
-| `avanza_position_strategy_register_batch` | Dry-run or atomically register reviewed per-position plans against exact live account state, including closed no-stop/capability evidence and exact calibrated SELL target/retained-core Antal; changes only the local registry, never Avanza. |
+| `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
+| `avanza_position_strategy_register_batch` | Dry-run or atomically register reviewed per-position plans against exact live account state, including closed no-stop/capability evidence and exact calibrated SELL target/retained-core Antal. An opt-in post-fill `campaign_transition` appends verified sale-source history while preserving the prior campaign. Changes only the local registry, never Avanza. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
@@ -361,8 +491,9 @@ not eligible for the mutation tool.
 `avanza_courtage_class_set` requires `account_id` and `target_class` (use a
 `code` returned by the read tool). Without `confirm: true` it only previews the
 holder-wide change. A confirmed request requires MCP R/W, live authorization
-for the selected tenant, and paper mode off. Leaving Start also requires
-`acknowledge_start_exit: true`; Avanza says Start cannot be reselected after
+for the requested tenant/account pair, and paper mode off. The authorization
+grant is account-scoped even though the broker setting is holder-wide. Leaving
+Start also requires `acknowledge_start_exit: true`; Avanza says Start cannot be reselected after
 leaving it. The tool posts once, then reads the class back; if the response or
 readback is ambiguous, do **not** blindly retry. Avanza can block changes when
 there is a pending derivative order or a derivative fill that day. Changes
@@ -455,6 +586,67 @@ the code, verify capability discovery reports the new contract revision before
 using the fields operationally; an older running TUI remains authoritative
 until the operator reloads it.
 
+### Post-fill campaign transitions
+
+A SELL fill can leave a saved position plan's prior holding and active-SELL
+fingerprint in honest contradiction with the broker. Use the opt-in
+`campaign_transition` on `avanza_position_strategy_register_batch` only after
+the exact same-account transaction has a durable raw broker source ID and the
+live holding, stop and open-order state has been refreshed. The request binds
+`transition_id`, `source_transaction_id`, `source_transaction_at`,
+`source_antal`, `pre_fingerprint`, `post_fingerprint`,
+`stop_terminal_cause`, and `evidence_source_ids`. A broker date in
+`YYYY-MM-DD` form is a date, not a fabricated execution time; a timestamp
+must include its timezone. Dry-run verifies the source and both fingerprints
+before any private metadata write.
+
+The bridge obtains the source itself from a full, nontruncated raw transaction
+history for the exact authenticated tenant, account and orderbook. The
+existing reviewed plan must belong to that tenant and have a system-recorded
+`updated_at` anchor; an earlier `source_snapshot_at` can widen the scan but
+cannot narrow it. For legacy plans the scan also includes at least the full
+preceding Stockholm date to cover a capture/write midnight crossing. The
+supported transition has exactly one intervening
+durable SELL after the anchor date, with confirmed execution economics and
+the same source ID, date and Antal as the request. It rejects any intervening
+BUY, second SELL, or same-book nontrade event, missing source identity,
+rejected or cancelled rows, or a date-only sale on the recorded review day
+whose sequence cannot be proved. More complex
+chronology requires separate review; it is not collapsed into one sale fill.
+The bridge-only verified proof binds `chronology_complete`, the exact
+`chronology_anchor`, and `intervening_source_ids` to that sole SELL. The
+caller cannot supply those proof fields.
+
+After a confirmed local registry write, the bridge fetches the same exact
+native chronology again from the saved prior anchor. A new or changed source,
+or an unavailable readback, returns `registry_write_committed=true` with
+`campaign_transition_readback_confirmed=false` and `ok=false` even when the
+net holding still matches. Resolve the committed state and broker chronology
+before any retry; a second submission must not assume the first was rolled back.
+
+The confirmed transition appends the previous plan and both full fingerprints
+to `campaign_history`. It carries forward the same immutable campaign ID,
+approved baseline, absolute core floor and cumulative tactical-sale allowance;
+a fill never lowers the floor or resets spent allowance. Approved exposure
+targets already stored with the campaign are carried forward; a missing target
+is neither inferred nor approved by this transition. The tool
+rejects provisional `intra-day-` IDs, duplicate transitions or sale sources,
+wrong account/instrument/quantity, a stale pre- or post-state, mismatched
+holding delta, changed frozen terms, and attempts to prune history. When the
+prior campaign baseline was never approved, `campaign_status=BASELINE_UNSET`
+remains explicit rather than assigning a new one. A `REPAIR_REQUIRED` plan
+remains governance-blocking after a structurally valid transition.
+The current MCP transition requires `stop_terminal_cause=UNKNOWN`: the exact
+sale and a vanished stop row do not prove which parent generated the sale.
+Provisional sales remain blocked from this path
+until durable broker posting and exact intervening chronology are available.
+
+This is a local strategy-registry repair. It neither changes broker orders or
+positions nor settles a sale lot, restores economic exposure, refreshes an
+expired decision, or grants trading authority. Independently reconcile the
+sale's durable lot and any later BUY fill in the buy-back ledger before
+claiming recovery.
+
 ### Economic exposure and net-exposure drift
 
 Apply [Strategy Governance](strategy-governance.md), version
@@ -512,6 +704,32 @@ Stockholm-local windows: pre-market `11:00-15:30`, regular
 `15:30-22:00`, and after-hours `22:00-22:30`. Always verify current MCP
 venue state, calendar exceptions, and Sweden/U.S. DST alignment; do not label
 the entire interval regular.
+
+Use `avanza_venue_state` as a separate read-only check with exact tenant,
+account, orderbook and BUY/SELL side. Inspect `calendar_state`,
+`exchange_session`, `broker_state`, `halt_state`, `provenance`, `blockers`, and
+`ready_for_regular_order` independently. A scheduled U.S. session, a changing
+quote, a prior fill or silence from a public halt feed does not establish that
+the exact instrument is currently tradable. A public Nasdaq RSS no-hit is not
+an affirmative, complete `CLEAR` halt record. Missing broker trading status,
+unresolved halt evidence, stale source time or contradictory fields remain
+`UNKNOWN` and keep readiness false; record the reason and next check. The
+encoded 2026 exchange calendar also needs current official source evidence;
+an unsupported year fails closed. This tool provides review evidence only. It
+fetches allowlisted official 2026 calendar pages and both Nasdaq Trader symbol
+directories, recording exact listing identity and source digests. The Nasdaq
+halt RSS covers halts initiated today and cannot exclude an older active halt;
+`HALT_EVIDENCE_MISSING` therefore remains a blocker even when the RSS has no
+matching item. A missing
+broker `trading_status` or unproved side eligibility is an additional
+independent blocker. The bridge resolves exact-book symbol and market through
+the authenticated market guide on a cold cache; a returned orderbook identity
+conflict remains unverified. Missing market identity and a non-U.S. market are
+reported separately from an unsupported calendar year. The tool
+does not select extended hours, preflight an order, grant live authorization,
+or change broker state. A live ticket still needs the current exact execution
+session and all separate account, fee, capacity, strategy, authorization and
+post-readback gates.
 
 Pre-market orders that remain unfilled roll into regular trading. Unfilled
 after-hours orders are cancelled at `22:30`. Stop-loss and Limit-on-Close are
@@ -601,7 +819,10 @@ Paper trading tools are available even while MCP is read-only:
 
 Paper tools never call Avanza mutation endpoints. State is stored in `.avanza_paper_session.json`, which is ignored by git.
 
-Regular live order tools are `avanza_order_set` and `avanza_order_delete`. They follow the same safety model as stop-losses: dry-run by default, and live mutation only with TUI R/W mode plus `confirm: true`.
+Regular live order tools are `avanza_order_set` and `avanza_order_delete`. They
+follow the same safety model as stop-losses: dry-run by default, and live
+mutation only with MCP R/W, paper mode off, authorization for the actual
+tenant/account target, and `confirm: true`.
 
 ## Logs
 
@@ -612,3 +833,32 @@ Every TUI run creates a timestamped JSONL session log under `avanza-cli/logs/`. 
 - `trading.jsonl` for live and paper stop-loss/order changes.
 
 The lower-right MCP console also shows timestamped MCP activity while the TUI is running.
+
+## Instrumented Browser Launch Safety
+
+TradingView instrumented login and authenticated watchlist scraping share one
+exclusive profile lock across threads and processes. A concurrent login/refresh
+returns a busy diagnostic without starting another browser. The lock contains no
+credentials and stays in the existing local TradingView profile directory.
+Normal login and its interactive/2FA wait remain available from a permitted
+terminal; broker sessions and trading authorization are unaffected.
+
+Known restricted Codex macOS execution is rejected before driver startup.
+Chrome's macOS application-registration code requires LaunchServices even in
+headless mode; a denied lookup can abort Chrome. Do not repeatedly retry under
+that restriction. Use an approved external execution instead; no system
+permission changes or sandbox-disabling flags are needed.
+
+Chromium launch is bounded to 30 seconds. A launch failure activates a
+five-minute process-local/profile-scoped cooldown, allowing existing data
+fallbacks without new launches. A recorded LaunchServices/application-ASN
+startup failure blocks all further instrumented launches in that process until
+it is restarted in a permitted environment. This is not a general detector for
+every possible third-party sandbox. No browser is launched to probe permissions.
+
+TradingView Lists coalesces overlapping updates and does not display stale
+results after context/selection changes or panel closure. It retains previously
+loaded rows on refresh errors. The public heatmap fallback remains available;
+a fallback is not an authenticated custom-watchlist snapshot. Watchlist
+navigation/extraction retains its existing operation limits, separate from the
+startup timeout and interactive login budget.

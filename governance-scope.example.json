@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "accounts": {
+    "primary": {
+      "tenant_session_id": "primary",
+      "account_id": "100001",
+      "display_name": "Account A"
+    },
+    "secondary": {
+      "tenant_session_id": "secondary",
+      "account_id": "200002",
+      "display_name": "Account B"
+    }
+  },
+  "expectations": {
+    "manual_exits": [
+      {
+        "account": "primary",
+        "ticker": "SYNTH_A",
+        "quantity": 3
+      },
+      {
+        "account": "secondary",
+        "ticker": "SYNTH_B",
+        "quantity": 7
+      }
+    ],
+    "staged_rebuilds": [
+      {
+        "account": "primary",
+        "ticker": "SYNTH_A",
+        "volumes": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "account": "secondary",
+        "ticker": "SYNTH_B",
+        "volumes": [
+          2,
+          2,
+          3
+        ]
+      }
+    ],
+    "legacy_buyback": {
+      "stale_template_count": 2,
+      "active_buy_rows": 4,
+      "recovery_refresh_keys": [
+        "__SECONDARY_TENANT___synthetic_a",
+        "__SECONDARY_TENANT___synthetic_b"
+      ],
+      "stop_audits": {
+        "__PRIMARY_TENANT__": "2/2 recorded",
+        "__SECONDARY_TENANT__": "3/3 recorded"
+      },
+      "manual_classifications": {
+        "SYNTH_A": "DORMANT_STAGED_REBUILD_NOT_VALIDATED_LADDER",
+        "SYNTH_B": "REVIEW_SCAFFOLD_NOT_LADDER"
+      },
+      "stage_price_markers": [
+        "$10.00 / 100.00 SEK",
+        "$20.00 / 200.00 SEK"
+      ],
+      "daily_table_markers": [
+        [
+          "Synthetic A (`SYNTH_A`)"
+        ],
+        [
+          "Synthetic B (`SYNTH_B`)",
+          "Manual exit-1"
+        ]
+      ],
+      "repair_needed_count": 2
+    },
+    "daily_coverage": {
+      "candidate_rows": 6,
+      "primary_rows": 2,
+      "secondary_rows": 4,
+      "one_share_rows": 3,
+      "low_sek_rows": 5,
+      "without_active_buy_rows": 2,
+      "ladder_dormant": 2,
+      "ledger_only": 1,
+      "ladder_gaps": 0,
+      "repair_required": 2,
+      "named_exceptions": 1
+    },
+    "portfolio_controls": {
+      "pending_order_counts": {
+        "active_rows": 5,
+        "buy_rows": 4,
+        "sell_rows": 1
+      },
+      "displacement_rows": 2,
+      "buy_governance_counts": {
+        "active_buy_rows": 4,
+        "active_sell_rows": 1,
+        "fixed_monetary_buy_rows": 2,
+        "relative_buy_rows": 2
+      },
+      "relative_child_cap_defects": 2,
+      "live_reconciliation_counts": {
+        "active_rows": 8,
+        "buy_rows": 6,
+        "sell_rows": 2
+      },
+      "count_delta_live_minus_pending": {
+        "active_rows": 3,
+        "buy_rows": 2,
+        "sell_rows": 1
+      },
+      "canonical_approval_c_rows": 4
+    },
+    "source_transition_receipts": {
+      "replacement_artifact": "SYNTHETIC_REPLACEMENT_RECEIPT_PRIVATE",
+      "durable_fill_artifact": "SYNTHETIC_DURABLE_FILL_RECEIPT_PRIVATE",
+      "replacement_rows": 2,
+      "durable_fill_rows": 3
+    }
+  }
+}

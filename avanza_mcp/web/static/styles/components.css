@@ -8,7 +8,7 @@
     var(--bg);
 }
 .login-card {
-  width: 380px;
+  width: min(380px, calc(100vw - 32px));
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -76,7 +76,7 @@
   white-space: nowrap; overflow: hidden;
 }
 .topbar-main, .topbar-tools {
-  display: flex; align-items: center; gap: 14px; min-width: 0;
+  display: flex; align-items: center; gap: 8px 14px; min-width: 0; flex-wrap: wrap;
 }
 .brand { display: flex; align-items: center; gap: 8px; font-size: var(--fs-title); }
 .switchers { display: flex; align-items: center; gap: 10px; }
@@ -93,25 +93,70 @@
 .tabs button.active { background: var(--accent); color: #fff; }
 .topbar-right { display: flex; align-items: center; gap: 10px; }
 .clock { font-size: var(--fs-tiny); }
-.toolbar-group { display: flex; align-items: center; gap: 6px; }
+.toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .trade-toolbar { margin-left: auto; }
 .icon-btn { width: 30px; padding-left: 0; padding-right: 0; text-align: center; }
 
 .dashboard-grid {
   display: grid;
   grid-template-columns: minmax(520px, 1fr) 8px minmax(280px, var(--side-pane-width, 360px));
-  gap: 0; padding: 10px; min-height: 0; overflow: hidden;
+  grid-auto-rows: max-content; align-content: start;
+  gap: 0; padding: 10px; min-height: 0; overflow: auto;
 }
 .col-main, .col-side { display: grid; gap: 10px; min-width: 0; min-height: 0; }
 .dashboard-stack {
+  min-height: calc(var(--portfolio-pane-height, 420px) + var(--ongoing-pane-height, 210px) + 46px);
   grid-template-rows:
     minmax(220px, var(--portfolio-pane-height, 420px))
     8px
     minmax(120px, var(--ongoing-pane-height, 210px))
-    8px
-    minmax(150px, 1fr);
+    8px;
 }
-.col-side { grid-template-rows: minmax(260px, 1fr) minmax(200px, 0.7fr); padding-left: 10px; }
+.col-side { grid-template-rows: minmax(260px, 1fr); padding-left: 10px; }
+.dashboard-charts {
+  grid-column: 1 / -1; display: grid;
+  grid-template-columns: minmax(260px, min(var(--performance-chart-width, 33%), calc(100% - 388px))) 8px minmax(0, 1fr);
+  gap: 10px; margin-top: 10px; min-width: 0;
+}
+.dashboard-charts > :only-child { grid-column: 1 / -1; }
+.dashboard-chart-pane { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; gap: 6px; }
+.performance-chart-pane > .panel { display: flex; flex-direction: column; overflow: auto; }
+.performance-chart-pane .panel-title, .performance-chart-pane .chart-legend { flex: none; }
+.performance-chart-pane .panel-title, .performance-chart-pane .pill-row { flex-wrap: wrap; }
+.performance-chart-pane .chart-host { min-height: 140px; height: auto; flex: 1 1 140px; }
+.chart-size-controls { display: flex; justify-content: flex-end; align-items: center; gap: 5px; min-height: 25px; font-size: var(--fs-tiny); }
+.chart-size-controls .icon-btn { width: 25px; height: 25px; padding: 0; }
+.chart-size-controls label, .chart-height-control { display: inline-flex; align-items: center; gap: 4px; }
+.chart-size-controls input, .chart-height-control input, .log-height-control input { width: 62px; height: 25px; padding: 2px 4px; font-size: var(--fs-tiny); }
+.dashboard-grid .dashboard-chart-pane.is-maximized,
+.dashboard-grid .panel.asset-chart.is-maximized {
+  position: fixed; inset: 12px; z-index: 75; width: auto; height: auto; min-height: 0; max-height: none;
+  margin: 0; background: var(--panel); resize: none; box-shadow: var(--shadow-pop);
+}
+.dashboard-chart-pane.is-maximized { padding: 8px; border: 1px solid var(--border); }
+.chart-splitter { align-self: stretch; }
+.chart-splitter::after { top: 20%; bottom: 20%; }
+.asset-link { border: 0; padding: 0; background: none; color: var(--text); text-align: left; cursor: pointer; }
+.asset-link:hover { color: var(--accent); text-decoration: underline; }
+@media (max-width: 900px) {
+  .topbar { grid-template-rows: auto auto; padding: 8px 10px; white-space: normal; }
+  .topbar-main, .topbar-tools { gap: 7px 10px; }
+  .brand { flex-wrap: wrap; gap: 5px; }
+  .brand .mono { font-size: var(--fs-tiny); }
+  .switchers { flex-wrap: wrap; gap: 5px 10px; max-width: 100%; }
+  .switcher select { max-width: 150px; }
+  .metrics { margin-left: 0; flex-wrap: wrap; gap: 5px 10px; }
+  .topbar-right { margin-left: auto; gap: 6px; }
+  .topbar-tools .toolbar-group { gap: 5px; }
+  .trade-toolbar { margin-left: 0; }
+  .topbar-tools button { padding: 3px 7px; font-size: var(--fs-tiny); }
+  .topbar-tools .tabs button { padding: 3px 9px; }
+  .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
+  .dashboard-grid > .resize-bar.vertical { display: none; }
+  .col-side { padding-left: 0; margin-top: 10px; }
+  .dashboard-charts { grid-template-columns: minmax(0, 1fr); }
+  .dashboard-charts > .chart-splitter { display: none; }
+}
 .single-panel { padding: 10px; overflow: auto; }
 .first-session { display: grid; place-items: center; }
 
@@ -121,8 +166,7 @@
   display: grid; gap: 8px; align-content: start; min-height: 0;
 }
 .dashboard-grid > .col-main > .panel,
-.dashboard-grid > .col-side > .panel,
-.dashboard-grid .log-panel {
+.dashboard-grid > .col-side > .panel {
   grid-template-rows: auto minmax(0, 1fr);
   align-content: stretch;
   overflow: hidden;
@@ -140,7 +184,12 @@
 .chart-host { min-height: 200px; }
 .chart-host.dim { opacity: 0.5; }
 
-.log-panel { min-height: 0; }
+.dashboard-grid .log-panel {
+  grid-column: 1 / -1; height: 260px; min-height: 180px; max-height: 800px; margin-top: 10px;
+  grid-template-rows: minmax(0, 1fr) 8px; align-content: stretch; overflow: hidden; resize: vertical;
+}
+.log-height-control { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-tiny); color: var(--muted); }
+.log-height-resizer::after { left: calc(50% - 32px); right: calc(50% - 32px); height: 3px; }
 .log-scroll {
   overflow: auto; min-height: 0; max-height: none;
   font-size: var(--fs-tiny); overscroll-behavior: contain;
@@ -372,7 +421,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 /* ---------- Dual console (Activity | MCP Live) ---------- */
 .console-row {
   display: grid;
-  grid-template-columns: minmax(180px, var(--activity-log-width, 50%)) 8px minmax(180px, 1fr);
+  grid-template-columns: minmax(0, calc(var(--activity-log-width, 50%) - 14px)) 8px minmax(0, 1fr);
   gap: 10px; min-width: 0; min-height: 0; height: 100%;
 }
 .console-pane {
@@ -381,20 +430,39 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 }
 .console-pane.mcp-pane { border-left: 2px solid var(--warn); padding-left: 10px; }
 .console-splitter { margin: 0 -5px; }
+@media (max-width: 900px) {
+  .console-row { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); height: auto; }
+  .console-splitter { display: none; }
+  .console-pane.mcp-pane { border-left: 0; border-top: 2px solid var(--warn); padding-left: 0; padding-top: 6px; }
+}
 
 /* ---------- Live-trading authorization ---------- */
 .live-auth-strip {
-  border: 2px dotted var(--warn);
+  border: 2px dotted var(--down);
   border-radius: var(--radius);
   padding: 8px 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
   background: color-mix(in srgb, var(--down) 6%, transparent);
 }
 .live-auth-strip.inactive { opacity: 0.55; }
 .live-auth-strip.armed { border-color: var(--up); background: color-mix(in srgb, var(--up) 8%, transparent); }
+.live-auth-strip.mixed { border-color: var(--warn); }
+.live-auth-heading, .live-auth-account, .live-auth-global {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0;
+  font-size: var(--fs-small);
+}
+.live-auth-heading strong { flex: 1 1 150px; }
+.live-auth-count { white-space: nowrap; }
+.live-auth-label { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.live-auth-state { font-size: var(--fs-tiny); }
+.live-auth-global { border-top: 1px solid var(--down-dim); padding-top: 6px; }
+.live-auth-global .live-auth-state { flex: 1 1 100px; }
+.live-auth-strip button.compact { min-height: 30px; max-width: 100%; }
+@media (max-width: 700px) {
+  .mcp-authorization { grid-template-columns: minmax(0, 1fr); }
+}
 button.compact { width: max-content; white-space: nowrap; padding: 4px 10px; }
 
 /* ---------- Log syntax highlighting ---------- */

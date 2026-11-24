@@ -31,11 +31,13 @@ class CoreStopLossStrategyMixin:
         rows: Iterable[dict[str, Any]],
         *,
         prune_missing: bool = False,
+        orderbook_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         return self.stoploss_strategy_registry.reconcile_account(
             account_id,
             rows,
             prune_missing=prune_missing,
+            orderbook_ids=orderbook_ids,
         )
 
     def persist_stoploss_strategy_from_preview(

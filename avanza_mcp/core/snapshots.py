@@ -4,10 +4,12 @@ import math
 import os
 import re
 import time
+from copy import deepcopy
 from datetime import date
 
 from avanza.constants import TransactionsDetailsType
 from avanza_mcp import avanza_ext, utils
+from avanza_mcp.asset_chart import build_asset_chart_bundle, tradingview_links
 from avanza_mcp.frozen_holdings_attribution import (
     build_frozen_holdings_attribution,
     suppress_frozen_benchmark,
@@ -65,6 +67,7 @@ from avanza_mcp.records import (
     position_mcp_dict,
     position_volume,
     stop_loss_matches_filters,
+    stop_loss_account_id,
     stop_loss_order_book_id,
     stop_loss_side,
     stop_loss_stock_name,
@@ -84,10 +87,13 @@ from avanza_mcp.records import (
 )
 from avanza_mcp.rendering import (
     fund_order_items,
+    account_id_for_item,
     account_rows_from_overview,
     first_known_realtime_status,
     lookup_realtime_status,
     matches_account,
+    looks_like_open_order,
+    open_order_account_id,
     open_order_items,
     open_order_mcp_dict,
     open_order_order_book_id,
@@ -314,6 +320,191 @@ class CoreSnapshotsMixin:
             period=period_label,
             resolution=resolution_label,
         )
+
+    def instrument_chart_bundle_snapshot(
+        self,
+        *,
+        orderbook_id: Any = None,
+        tv_symbol: str | None = None,
+        period: Any = "ONE_MONTH",
+        resolution: Any = "DAY",
+        include_private_markers: bool = False,
+        account_id: str | None = None,
+        tenant_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Join public price/calendar data with explicitly scoped optional overlays."""
+        orderbook_id = str(orderbook_id or "").strip() or None
+        tv_symbol = str(tv_symbol or "").strip().upper() or None
+        if not orderbook_id and not tv_symbol:
+            raise ValueError("Supply orderbook_id or an exchange-qualified tv_symbol.")
+        if orderbook_id and not orderbook_id.isdecimal():
+            raise ValueError("orderbook_id must be a numeric Avanza order book ID.")
+        if tv_symbol and not tradingview_links(tv_symbol).get("tradingview_chart_url"):
+            raise ValueError("tv_symbol must be an exchange-qualified TradingView symbol.")
+        period_label, _ = map_account_performance_period(period)
+        resolution_label, _ = map_instrument_chart_resolution(resolution)
+        if include_private_markers:
+            if not tenant_session_id or not account_id or not orderbook_id:
+                raise ValueError("Private markers require orderbook_id, account_id, and tenant_session_id.")
+            context = self.tenant_session_by_id(tenant_session_id)
+            if str(tenant_session_id) != str(self.active_session_id):
+                raise ValueError("Private chart markers must execute in the requested tenant scope.")
+            if not any(str(account.get("id")) == str(account_id) for account in context.accounts):
+                raise ValueError("Account does not belong to the requested tenant session.")
+
+        # Bounded short-lived cache; never reuse one tenant's private overlay elsewhere.
+        cache = getattr(self, "_asset_chart_read_cache", None)
+        if cache is None:
+            cache = self._asset_chart_read_cache = {}
+
+        def cached(key, ttl, fetch):
+            now = time.monotonic()
+            entry = cache.get(key)
+            if entry and now - entry[0] < ttl:
+                return deepcopy(entry[1])
+            value = fetch()
+            if len(cache) >= 64:
+                cache.pop(next(iter(cache)))
+            cache[key] = (now, deepcopy(value))
+            return value
+
+        warnings: list[str] = []
+        chart_payload = {"period": period_label, "resolution": resolution_label, "points": []}
+        metadata: dict[str, Any] = {}
+
+        def fetch_prices():
+            payload = self.instrument_chart_snapshot(self.avanza, orderbook_id, period_label, resolution_label)
+            payload["as_of"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            return payload
+
+        if orderbook_id and self.avanza is not None:
+            try:
+                metadata = self.orderbook_metadata_for_quote(orderbook_id, {}, allow_remote_lookup=True)
+            except Exception:
+                warnings.append("Instrument metadata unavailable; TradingView mapping may be incomplete.")
+            metadata_ids = {str(metadata.get(key)) for key in ("orderbook_id", "order_book_id", "orderBookId", "orderbookId")
+                            if metadata.get(key) is not None and metadata.get(key) != ""}
+            for path in (("orderbook", "id"), ("instrument", "orderbook", "id")):
+                value = nested_value(metadata, *path)
+                if value is not None and value != "":
+                    metadata_ids.add(str(value))
+            identity_conflict = any(
+                isinstance(conflict, dict) and conflict.get("type") == "ORDERBOOK_ID_MISMATCH"
+                for conflict in metadata.get("currency_conflicts", [])
+            )
+            if identity_conflict or any(value != orderbook_id for value in metadata_ids):
+                metadata = {}
+                warnings.append("Instrument metadata identity mismatch; name and TradingView mapping omitted.")
+            exchange = str(metadata.get("exchange") or tradingview_exchange_from_market(metadata.get("market")))
+            ticker = str(metadata.get("ticker") or metadata.get("display_symbol") or "")
+            tv_ticker = ticker.replace(" ", "_") if exchange == "OMXSTO" else ticker
+            mapped_symbol = normalize_tv_symbol(tv_ticker, exchange) if ticker and exchange else None
+            if mapped_symbol and tv_symbol and mapped_symbol != tv_symbol:
+                raise ValueError("tv_symbol does not match the Avanza instrument metadata.")
+            tv_symbol = tv_symbol or mapped_symbol
+            metadata["exchange"] = exchange or None
+            try:
+                chart_payload = cached(
+                    ("prices", id(self.avanza), orderbook_id, period_label, resolution_label),
+                    8,
+                    fetch_prices,
+                )
+            except Exception as exc:
+                if utils.is_unauthorized_http_error(exc):
+                    self.mark_tenant_session_auth_expired_if_confirmed(self.active_session_id, exc)
+                warnings.append("Avanza price history unavailable; use the TradingView view or retry after reconnecting.")
+        elif orderbook_id:
+            warnings.append("Avanza price history requires a connected Avanza session.")
+
+        def fetch_calendar():
+            market = tv_data.tradingview_symbol_attempts(tv_symbol, exchange="", market="america")[0][1]
+            scan, unsupported = tv_data.tradingview_scan_with_field_fallback(
+                symbols=[tv_symbol],
+                fields=["name", "description", "currency", "earnings_release_date",
+                        "earnings_release_next_date", "earnings_release_next_time"],
+                market=market,
+            )
+            rows = scan.get("rows", [])
+            matching = [row for row in rows if isinstance(row, dict)
+                        and (row.get("ticker") or row.get("symbol"))
+                        and all(tradingview_links(row.get(key)).get("tradingview_symbol") == tv_symbol
+                                for key in ("ticker", "symbol") if row.get(key))]
+            return {"row": matching[0] if matching else {}, "unsupported": unsupported,
+                    "available": bool(matching), "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+        calendar_data: dict[str, Any] = {}
+        if tv_symbol:
+            try:
+                calendar_data = cached(("calendar", tv_symbol), 300, fetch_calendar)
+            except Exception:
+                # Cache failures briefly too, so 10-second polling cannot hammer an unavailable provider.
+                if len(cache) >= 64 and ("calendar", tv_symbol) not in cache:
+                    cache.pop(next(iter(cache)))
+                cache[("calendar", tv_symbol)] = (time.monotonic() - 240, {"row": {}, "available": False})
+            if not calendar_data.get("available"):
+                warnings.append("TradingView earnings calendar unavailable for this symbol.")
+        analytics = calendar_data.get("row", {})
+        metadata["name"] = metadata.get("name") or analytics.get("description")
+        metadata["currency"] = metadata.get("currency") or analytics.get("currency")
+        transactions = None
+        stoploss_rows = None
+        if include_private_markers:
+            public_bundle = build_asset_chart_bundle(chart_payload=chart_payload)
+            public_chart = public_bundle.get("chart", {})
+            first_day = public_chart.get("from")
+            if isinstance(first_day, (int, float)) and public_chart.get("points"):
+                first_day = public_chart["points"][0]["date"]
+            try:
+                from_day = date.fromisoformat(str(first_day)[:10])
+            except (ValueError, TypeError):
+                from_day = date.today() - timedelta(days=31)
+                warnings.append("Native range unavailable; private transaction markers are limited to the past 31 days.")
+            try:
+                snapshot = cached(
+                    ("transactions", tenant_session_id, account_id, orderbook_id, from_day.isoformat()),
+                    8,
+                    lambda: self.transactions_snapshot(
+                        self.require_connection(), str(account_id), orderbook_id=orderbook_id,
+                        transactions_from=from_day, transactions_to=date.today(),
+                        types=["BUY", "SELL", "DIVIDEND"], executed_only=False, include_raw=True,
+                    ),
+                )
+                raw_payload = snapshot.get("raw_payload")
+                if not isinstance(raw_payload, (dict, list)) or (isinstance(raw_payload, dict)
+                        and not any(isinstance(raw_payload.get(key), list) for key in ("transactions", "items"))):
+                    raise ValueError("Raw transaction history unavailable.")
+                raw_items, _ = transactions_items(raw_payload)
+                transactions = {"transactions": [dict(item, tenant_session_id=tenant_session_id) for item in raw_items
+                                                 if transaction_account_id(item) == str(account_id)
+                                                 and transaction_order_book_id(item) == orderbook_id],
+                                "truncation_risk": snapshot.get("truncation_risk", False),
+                                "complete": snapshot.get("complete", True)}
+                if snapshot.get("truncation_risk"):
+                    warnings.append("Trade marker history may be truncated at 1000 transactions.")
+            except Exception:
+                transactions = {"transactions": [], "complete": False}
+                warnings.append("Account transaction markers unavailable; private coverage is incomplete.")
+            try:
+                snapshot = self.stoploss_snapshot(self.require_connection(), str(account_id),
+                                                 orderbook_id=orderbook_id, status="ACTIVE", compact=True)
+                stoploss_rows = [dict(row, tenant_session_id=tenant_session_id) for row in snapshot.get("stoplosses", [])]
+            except Exception:
+                stoploss_rows = {"stoplosses": [], "complete": False}
+                warnings.append("Account stop levels unavailable; private coverage is incomplete.")
+        bundle = build_asset_chart_bundle(
+            chart_payload=chart_payload, metadata=metadata, orderbook_id=orderbook_id,
+            tv_symbol=tv_symbol,
+            tv_analytics={"symbol": tv_symbol, "analytics": analytics, "as_of": calendar_data.get("as_of")} if tv_symbol else None,
+            transactions=transactions,
+            stoploss_rows=stoploss_rows, account_id=account_id if include_private_markers else None,
+            tenant_session_id=tenant_session_id if include_private_markers else None,
+            warnings=warnings,
+        )
+        bundle["coverage"]["private_markers_requested"] = include_private_markers
+        bundle["coverage"]["calendar_complete"] = False
+        bundle["coverage"]["calendar_unsupported_fields"] = calendar_data.get("unsupported", [])
+        bundle["coverage"]["calendar_note"] = "Provider earnings dates only; not a complete corporate-action calendar."
+        return bundle
 
     def account_cost_attribution_snapshot(
         self,
@@ -1221,22 +1412,38 @@ class CoreSnapshotsMixin:
 
     def cached_portfolio_data(self, avanza: Any, account_id: str, *, refresh: bool = False) -> dict[str, Any]:
         snapshot, context = self.account_snapshot_for_cache(account_id)
-        cached_has_positions = False
-        if isinstance(snapshot.portfolio_data, dict):
-            cached_has_positions = any(
-                isinstance(snapshot.portfolio_data.get(section), list) and bool(snapshot.portfolio_data.get(section))
-                for section in ("withOrderbook", "withoutOrderbook")
-            )
         if (
             not refresh
             and isinstance(snapshot.portfolio_data, dict)
+            and any(isinstance(snapshot.portfolio_data.get(section), list)
+                    for section in ("withOrderbook", "withoutOrderbook"))
+            and all(section not in snapshot.portfolio_data
+                    or isinstance(snapshot.portfolio_data[section], list)
+                    and all(isinstance(row, dict) and account_id_for_item(row)
+                            and (section != "withOrderbook" or nested_value(row, "instrument", "orderbook", "id"))
+                            for row in snapshot.portfolio_data[section])
+                    for section in ("withOrderbook", "withoutOrderbook"))
+            and not (snapshot.portfolio_data.get("error") or snapshot.portfolio_data.get("errors"))
             and self.cached_at_is_fresh(snapshot.portfolio_refreshed_at)
-            and cached_has_positions
         ):
             return snapshot.portfolio_data
-        data = avanza.get_accounts_positions()
-        if not isinstance(data, dict):
-            raise RuntimeError(f"Unexpected portfolio response type: {type(data).__name__}")
+        try:
+            data = avanza.get_accounts_positions()
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Unexpected portfolio response type: {type(data).__name__}")
+            sections = ("withOrderbook", "withoutOrderbook")
+            if data.get("error") or data.get("errors") or not any(key in data for key in sections):
+                raise RuntimeError("Portfolio response has no valid position collections.")
+            for key in sections:
+                if key in data and (not isinstance(data[key], list)
+                                    or any(not isinstance(row, dict) for row in data[key])):
+                    raise RuntimeError("Portfolio collections must be lists of objects.")
+                for row in data.get(key, []):
+                    if not account_id_for_item(row) or key == "withOrderbook" and not nested_value(row, "instrument", "orderbook", "id"):
+                        raise RuntimeError("Portfolio row is missing its account or orderbook identity.")
+        except Exception:
+            snapshot.portfolio_refreshed_at = None
+            raise
         if context is not None:
             self.update_tenant_account_snapshot(context, account_id, portfolio_data=data)
         else:
@@ -1249,12 +1456,24 @@ class CoreSnapshotsMixin:
 
     def cached_stoploss_items(self, avanza: Any, account_id: str, *, refresh: bool = False) -> list[dict[str, Any]]:
         snapshot, context = self.account_snapshot_for_cache(account_id)
-        if not refresh and self.cached_at_is_fresh(snapshot.stoploss_refreshed_at):
+        if (not refresh and self.cached_at_is_fresh(snapshot.stoploss_refreshed_at)
+                and all(isinstance(item, dict) and stop_loss_account_id(item)
+                        and stop_loss_order_book_id(item) and str(item.get("status") or "").strip()
+                        for item in snapshot.stoploss_items)):
             return list(snapshot.stoploss_items)
-        data = avanza.get_all_stop_losses()
-        if not isinstance(data, list):
-            raise RuntimeError(f"Unexpected stop-loss response type: {type(data).__name__}")
-        items = [item for item in data if isinstance(item, dict)]
+        try:
+            data = avanza.get_all_stop_losses()
+            if not isinstance(data, list):
+                raise RuntimeError(f"Unexpected stop-loss response type: {type(data).__name__}")
+            if any(not isinstance(item, dict) for item in data):
+                raise RuntimeError("Stop-loss rows must be objects.")
+            if any(not stop_loss_account_id(item) or not stop_loss_order_book_id(item)
+                   or not str(item.get("status") or "").strip() for item in data):
+                raise RuntimeError("Stop-loss row is missing account, orderbook or status identity.")
+        except Exception:
+            snapshot.stoploss_refreshed_at = None
+            raise
+        items = data
         if context is not None:
             self.update_tenant_account_snapshot(context, account_id, stoploss_items=items)
             snapshot = context.account_snapshots.get(str(account_id or "").strip(), snapshot)
@@ -1286,9 +1505,43 @@ class CoreSnapshotsMixin:
             return snapshot.open_orders_payload if require_raw else None, list(snapshot.open_order_items)
         try:
             data = avanza.get_orders()
+            if not isinstance(data, (dict, list)):
+                raise RuntimeError(f"Unexpected open-order response type: {type(data).__name__}")
+            buckets = ("orders", "items", "openOrders", "buyOrders", "sellOrders", "fundOrders", "fund_orders")
+            if isinstance(data, list):
+                if any(not looks_like_open_order(item) for item in data):
+                    raise RuntimeError("Open-order rows must be objects.")
+            else:
+                if data.get("error") or data.get("errors"):
+                    raise RuntimeError("Open-order response reported a provider error.")
+                if not any(key in data for key in (*buckets, "accounts")):
+                    raise RuntimeError("Open-order response has no supported order collection.")
+                containers = [data]
+                if "accounts" in data:
+                    if not isinstance(data["accounts"], list) or any(not isinstance(row, dict) for row in data["accounts"]):
+                        raise RuntimeError("Open-order account collections are invalid.")
+                    for row in data["accounts"]:
+                        if row.get("error") or row.get("errors") or not any(key in row for key in buckets):
+                            raise RuntimeError("Open-order account has no valid order collection.")
+                    containers.extend(data["accounts"])
+                for container in containers:
+                    for key in buckets:
+                        if key in container and (not isinstance(container[key], list)
+                                                or any(not isinstance(row, dict) for row in container[key])):
+                            raise RuntimeError("Open-order collections must be lists of objects.")
+                        if key not in ("fundOrders", "fund_orders") and any(
+                            not looks_like_open_order(row) for row in container.get(key, [])
+                        ):
+                            raise RuntimeError("Open-order row has no supported order fields.")
+            items = open_order_items(data)
+            if any(not open_order_account_id(item) for item in items):
+                raise RuntimeError("Open-order row is missing its account identity.")
         except Exception:
-            return [], []
-        items = [item for item in open_order_items(data) if isinstance(item, dict)]
+            # An unavailable read is not evidence of zero exposure, even if a
+            # previous response is still inside the monitoring cache window.
+            snapshot.open_orders_refreshed_at = None
+            snapshot.open_orders_payload = None
+            raise
         if context is not None:
             self.update_tenant_account_snapshot(context, account_id, open_orders=items)
             snapshot = context.account_snapshots.get(str(account_id or "").strip(), snapshot)

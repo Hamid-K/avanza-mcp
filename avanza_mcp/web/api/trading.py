@@ -267,21 +267,32 @@ async def cancel(request: Request):
 @router.post("/api/paper/mode")
 async def paper_mode(request: Request):
     kernel = _kernel(request)
-    body = await request.json()
-    enabled = bool(body.get("enabled", True))
-    if not enabled and not bool(body.get("acknowledge", False)):
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if (not isinstance(body, dict) or type(body.get("enabled")) is not bool
+            or type(body.get("acknowledge", False)) is not bool):
+        return JSONResponse({"error": "invalid_request", "detail": "Supply boolean enabled and acknowledge."}, status_code=400)
+    enabled = body["enabled"]
+    if not enabled and body.get("acknowledge") is not True:
         # Leaving paper mode arms LIVE ticket submissions; require an explicit,
         # server-verified acknowledgement so it cannot happen by accident.
         return JSONResponse(
             {"error": "acknowledge_required", "detail": "Confirm that ticket submissions become LIVE orders."},
             status_code=403,
         )
-    kernel.paper_mode_enabled = enabled
-    kernel.record_event(
-        "trading",
-        "paper_mode_toggled_from_web",
-        {"paper_mode": enabled, "acknowledged": not enabled},
-    )
-    kernel.write_log(f"Paper trading mode {'enabled' if enabled else 'DISABLED — live trading ticket'} (web).")
-    kernel.on_state_changed("mcp_status")
-    return {"ok": True, "paper_mode": kernel.paper_mode_enabled}
+    def work():
+        with kernel.state_lock:
+            if kernel.paper_mode_enabled != enabled:
+                kernel.live_authorization_revision += 1
+            kernel.paper_mode_enabled = enabled
+            kernel.record_event(
+                "trading", "paper_mode_toggled_from_web",
+                {"paper_mode": enabled, "acknowledged": not enabled},
+            )
+            kernel.write_log(f"Paper trading mode {'enabled' if enabled else 'DISABLED - live trading ticket'} (web).")
+            kernel.on_state_changed("mcp_status")
+            return {"ok": True, "paper_mode": kernel.paper_mode_enabled}
+
+    return await asyncio.to_thread(work)

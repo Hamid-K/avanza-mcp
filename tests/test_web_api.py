@@ -102,7 +102,7 @@ def test_auth_me_restores_csrf_for_authenticated_reload(client, runtime):
     client.headers.pop("X-Avanza-Web-Token", None)
 
     me = client.get("/api/auth/me").json()
-    assert me == {"authenticated": True, "csrf_token": original}
+    assert me == {"authenticated": True, "csrf_token": original, "remembered": False}
 
     client.headers["X-Avanza-Web-Token"] = me["csrf_token"]
     response = client.post("/api/paper/mode", json={"enabled": True})
@@ -157,6 +157,37 @@ def test_accounts_and_select(with_session, runtime):
     assert runtime.kernel.selected_account_id == "acc-2"
     response = with_session.post("/api/accounts/nope/select")
     assert response.status_code == 404
+
+
+def test_asset_chart_api_delegates_read_only_bundle(authed, runtime, monkeypatch):
+    calls = []
+
+    def bundle(tool, arguments):
+        calls.append((tool, arguments))
+        return {"instrument": {"tradingview_symbol": "NASDAQ:EXAMPLE"}, "chart": {"available": False}, "events": []}
+
+    monkeypatch.setattr(runtime.kernel, "execute_mcp_tool", bundle)
+    response = authed.get("/api/asset-chart?tv_symbol=NASDAQ%3AEXAMPLE&period=ONE_YEAR&resolution=HOUR")
+    assert response.status_code == 200
+    assert calls[0][0] == "avanza_instrument_chart_bundle"
+    assert calls[0][1]["period"] == "ONE_YEAR"
+    assert calls[0][1]["resolution"] == "HOUR"
+    assert calls[0][1]["include_private_markers"] is False
+
+
+def test_asset_chart_private_scope_is_required_and_account_validated(with_session, runtime, monkeypatch):
+    monkeypatch.setattr(runtime.kernel, "orderbook_metadata_for_quote", lambda *a, **kw: {})
+    response = with_session.get("/api/asset-chart?orderbook_id=1234&include_private_markers=true")
+    assert response.status_code == 400
+    session_id = runtime.kernel.active_session_id
+    response = with_session.get(f"/api/asset-chart?orderbook_id=1234&include_private_markers=true&account_id=other&tenant_session_id={session_id}")
+    assert response.status_code == 400
+    assert "does not belong" in response.json()["detail"]
+    assert runtime.kernel.active_session_id == session_id
+
+
+def test_asset_chart_is_authenticated(client):
+    assert client.get("/api/asset-chart?tv_symbol=NASDAQ%3AEXAMPLE").status_code == 401
 
 
 def test_orders_and_stoplosses_empty(with_session):
@@ -222,11 +253,12 @@ def test_live_refresh_pushes_orders_and_stoplosses(with_session, runtime):
             runtime.kernel.active_session_id,
         )
         frame_types = set()
-        for _ in range(8):
+        # Cache and auth updates now also push session/account authorization status.
+        for _ in range(12):
             frame_types.add(ws.receive_json()["type"])
-            if {"portfolio", "orders", "stoplosses"}.issubset(frame_types):
+            if {"portfolio", "orders", "stoplosses", "mcp_status"}.issubset(frame_types):
                 break
-        assert {"portfolio", "orders", "stoplosses"}.issubset(frame_types)
+        assert {"portfolio", "orders", "stoplosses", "mcp_status"}.issubset(frame_types)
 
 
 def test_market_status(with_session):
@@ -455,25 +487,49 @@ def test_mcp_bridge_start_stop_writes_session_file(with_session, runtime, monkey
 def test_mcp_read_write_toggle_revokes_live(with_session, runtime, monkeypatch, tmp_path):
     monkeypatch.setattr("avanza_mcp.config.MCP_SESSION_FILE", tmp_path / "mcp-session.json")
     with_session.post("/api/mcp/read-write", json={"enabled": True})
-    response = with_session.post("/api/mcp/live-trading", json={"enabled": True, "acknowledge": True})
+    session_id = runtime.kernel.active_session_id
+    response = with_session.post("/api/mcp/live-trading", json={
+        "scope": "account", "tenant_session_id": session_id, "account_id": "acc-1",
+        "enabled": True, "acknowledge": True,
+    })
+    assert response.status_code == 200, response.text
     assert response.json()["live_trading"] is True
-    assert runtime.kernel.live_mutations_allowed() is False  # paper mode still on
-    runtime.kernel.paper_mode_enabled = False
+    assert response.json()["paper_mode"] is False
+    assert runtime.kernel.paper_mode_enabled is False
     assert runtime.kernel.live_mutations_allowed() is True
+    assert runtime.kernel.live_trading_authorized_accounts == {(session_id, "acc-1")}
+
+    assert with_session.post("/api/accounts/acc-2/select").status_code == 200
+    response = with_session.post("/api/mcp/live-trading", json={
+        "scope": "account", "tenant_session_id": session_id, "account_id": "acc-2",
+        "enabled": True, "acknowledge": True,
+    })
+    assert response.status_code == 200, response.text
+    assert runtime.kernel.live_trading_authorized_accounts == {(session_id, "acc-1"), (session_id, "acc-2")}
     runtime.kernel.paper_mode_enabled = True
 
     response = with_session.post("/api/mcp/read-write", json={"enabled": False})
     payload = response.json()
     assert payload["read_write"] is False
     assert payload["live_trading"] is False  # auto-revoked
+    assert runtime.kernel.live_trading_authorized_accounts == set()
+    assert runtime.kernel.paper_mode_enabled is True
 
 
-def test_mcp_live_trading_requires_rw_and_acknowledge(with_session):
-    response = with_session.post("/api/mcp/live-trading", json={"enabled": True, "acknowledge": True})
+def test_mcp_live_trading_requires_rw_and_acknowledge(with_session, runtime):
+    scope = {
+        "scope": "account", "tenant_session_id": runtime.kernel.active_session_id,
+        "account_id": runtime.kernel.selected_account_id,
+    }
+    response = with_session.post("/api/mcp/live-trading", json={**scope, "enabled": True, "acknowledge": True})
     assert response.status_code == 409  # R/W off
+    assert runtime.kernel.paper_mode_enabled is True
+    assert runtime.kernel.live_trading_authorized_accounts == set()
     with_session.post("/api/mcp/read-write", json={"enabled": True})
-    response = with_session.post("/api/mcp/live-trading", json={"enabled": True})
+    response = with_session.post("/api/mcp/live-trading", json={**scope, "enabled": True})
     assert response.status_code == 403  # server-side acknowledgement missing
+    assert runtime.kernel.paper_mode_enabled is True
+    assert runtime.kernel.live_trading_authorized_accounts == set()
     with_session.post("/api/mcp/read-write", json={"enabled": False})
 
 

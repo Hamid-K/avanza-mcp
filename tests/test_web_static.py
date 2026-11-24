@@ -86,6 +86,38 @@ def test_vendor_fallbacks_committed():
     assert (vendor / "lightweight-charts.standalone.production.js").stat().st_size > 100_000
 
 
+def test_asset_preview_selection_bundle_and_links_are_wired():
+    shell = (STATIC_DIR / "components" / "AppShell.js").read_text()
+    chart = (STATIC_DIR / "components" / "AssetChart.js").read_text()
+    assert "dashboard-charts" in shell
+    assert '<AssetChart :asset="selectedAsset"' in shell
+    assert "select-asset" in shell
+    for name in ("PortfolioTable", "TvListsOverlay", "RecommendationsOverlay"):
+        assert "select-asset" in (STATIC_DIR / "components" / f"{name}.js").read_text()
+    assert "/api/asset-chart?" in chart
+    assert "tradingview_symbol_url" in chart
+    assert "tradingview_chart_url" in chart
+    assert "noopener noreferrer" in chart
+    assert "AbortController" in chart
+    assert "generation" in chart
+    assert "IntersectionObserver" in chart
+
+
+def test_tradingview_embed_has_narrow_frame_allowlist(client):
+    csp = client.get("/").headers["content-security-policy"]
+    assert "frame-src https://www.tradingview-widget.com https://s.tradingview.com;" in csp
+    script_policy = next(part for part in csp.split(";") if part.strip().startswith("script-src"))
+    assert "tradingview" not in script_policy
+    assert "unsafe-inline" not in csp
+
+
+def test_chart_attribution_style_has_exact_csp_allowance(client):
+    csp = client.get("/").headers["content-security-policy"]
+    style_policy = next(part.strip() for part in csp.split(";") if part.strip().startswith("style-src"))
+    assert style_policy == "style-src 'self' 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='"
+    assert "unsafe-inline" not in style_policy
+
+
 def test_api_responses_not_cached(client):
     response = client.get("/api/auth/me")
     assert response.headers["cache-control"] == "no-store"
@@ -272,7 +304,11 @@ def test_paper_toggle_has_no_browser_confirm_and_live_auth_is_single_action():
     assert "armAcknowledged" not in mcp_panel
     assert "arm-live-check" not in mcp_panel
     assert "live-auth-strip" in mcp_panel
-    assert 'api.post("/api/paper/mode", { enabled: false, acknowledge: true })' in mcp_panel
+    assert '"/api/paper/mode"' not in mcp_panel
+    assert 'return call("/api/mcp/live-trading", body)' in mcp_panel
+    assert 'scope: "account", tenant_session_id: store.activeSessionId, account_id: store.selectedAccountId' in mcp_panel
+    assert 'scope: "all", enabled' in mcp_panel
+    assert 'body.acknowledge = true' in mcp_panel
     assert ".live-auth-strip" in css
 
 

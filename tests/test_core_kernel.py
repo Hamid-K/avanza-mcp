@@ -58,7 +58,11 @@ def test_kernel_state_matches_tui_state(monkeypatch, tmp_path):
 
 def test_live_mutations_allowed_truth_table():
     kernel = make_kernel()
-    kernel.active_session_id = "s1"
+    session = kernel.register_tenant_session(
+        object(), {"accounts": [{"id": "a1", "name": "Synthetic"}]},
+        None, [], [], label="One",
+    )
+    kernel.load_active_state_from_tenant(session)
     cases = [
         # (paper_mode, rw, live_auth) -> allowed
         (True, True, True, False),
@@ -68,8 +72,9 @@ def test_live_mutations_allowed_truth_table():
     ]
     for paper, rw, live_auth, expected in cases:
         kernel.paper_mode_enabled = paper
-        kernel.mcp_write_enabled = rw
+        kernel.mcp_write_enabled = True
         kernel.live_trading_allowed_for_session = live_auth
+        kernel.mcp_write_enabled = rw
         assert kernel.live_mutations_allowed() is expected, (paper, rw, live_auth)
 
 
@@ -95,17 +100,18 @@ def test_live_authorization_is_scoped_to_the_armed_session():
     assert kernel.live_mutations_allowed() is True
 
     # arming with no active session is refused
-    kernel.live_trading_authorized_session_ids.clear()
+    kernel.revoke_all_live_authorizations()
     kernel.active_session_id = None
-    kernel.live_trading_allowed_for_session = True
-    assert kernel.live_trading_authorized_session_ids == set()
+    with pytest.raises(ValueError, match="logged-in session"):
+        kernel.live_trading_allowed_for_session = True
+    assert kernel.live_trading_authorized_accounts == set()
 
     # logout drops authorization
     kernel.load_active_state_from_tenant(first)
     kernel.live_trading_allowed_for_session = True
-    assert first.session_id in kernel.live_trading_authorized_session_ids
+    assert (first.session_id, "a1") in kernel.live_trading_authorized_accounts
     kernel.logout_session_state(first.session_id)
-    assert first.session_id not in kernel.live_trading_authorized_session_ids
+    assert not any(key[0] == first.session_id for key in kernel.live_trading_authorized_accounts)
 
 
 def test_temporary_tenant_scope_restores_state_and_depth():

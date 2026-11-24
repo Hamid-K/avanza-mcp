@@ -1,8 +1,8 @@
 // Single reactive store. WS frames land here; components read from here.
-import { reactive } from "vue";
+import { reactive, watch } from "vue";
 
 export const store = reactive({
-  auth: { authenticated: false, checking: true },
+  auth: { authenticated: false, checking: true, remembered: false },
   meta: { app_version: "", paper_mode: true, update: {}, has_session: false },
   wsState: "disconnected", // disconnected | connecting | connected
   sessions: [],
@@ -18,6 +18,11 @@ export const store = reactive({
   activityLog: [],
   paper: null,
   mcp: { running: false, read_write: false, live_trading: false, url: "", proxy_command: "" },
+  mcpContextRevision: 0,
+  mcpContextPending: false,
+  mcpPending: true,
+  mcpBusy: false,
+  mcpError: "",
   mcpLog: [],
   toasts: [],
   loginProgress: null, // { message, index }
@@ -53,6 +58,57 @@ export function bumpHistoryRevision() {
   store.historyRevision += 1;
 }
 
+const scopeId = (value) => value == null || value === "" ? null : String(value);
+
+export function captureMcpContext() {
+  return {
+    revision: store.mcpContextRevision,
+    sessionId: scopeId(store.activeSessionId),
+    accountId: scopeId(store.selectedAccountId),
+  };
+}
+
+export function isMcpContextCurrent(context) {
+  return context.revision === store.mcpContextRevision
+    && context.sessionId === scopeId(store.activeSessionId)
+    && context.accountId === scopeId(store.selectedAccountId);
+}
+
+export function invalidateMcpStatus() {
+  store.mcpPending = true;
+  store.mcpError = "";
+  store.mcp = { ...store.mcp, live_trading: false, authorization_state: "NONE",
+    authorized_account_count: 0, eligible_account_count: 0, all_accounts_authorized: false,
+    authorized_accounts: [], eligible_accounts: [] };
+  store.mcpContextRevision += 1;
+}
+
+export function applyMcpStatus(payload, context = captureMcpContext()) {
+  if (!payload || !isMcpContextCurrent(context) || store.mcpContextPending) return false;
+  if (payload.authorization_scope !== "ACCOUNT"
+      || scopeId(payload.active_session_id) !== context.sessionId
+      || scopeId(payload.selected_account_id) !== context.accountId
+      || !Number.isInteger(payload.authorization_revision)
+      || payload.authorization_revision < (store.mcp.authorization_revision ?? -1)) return false;
+  store.mcp = payload;
+  store.mcpPending = false;
+  store.mcpError = "";
+  if (typeof payload.paper_mode === "boolean") store.meta.paper_mode = payload.paper_mode;
+  return true;
+}
+
+export function applySessions(payload) {
+  store.sessions = payload.sessions || [];
+  store.activeSessionId = payload.active_session_id || null;
+  const active = store.sessions.find((session) => session.session_id === store.activeSessionId);
+  store.accounts = active?.accounts || [];
+  store.selectedAccountId = active?.selected_account_id || null;
+  applySessionAccent();
+}
+
+watch(() => [store.activeSessionId, store.selectedAccountId, store.auth.authenticated],
+  invalidateMcpStatus, { flush: "sync" });
+
 const MCP_LOG_LIMIT = 500;
 
 export function handleWsFrame(frame) {
@@ -64,9 +120,8 @@ export function handleWsFrame(frame) {
       break;
     case "sessions":
       if (payload && payload.sessions) {
-        store.sessions = payload.sessions;
-        store.activeSessionId = payload.active_session_id;
-        applySessionAccent();
+        applySessions(payload);
+        invalidateMcpStatus();
       }
       break;
     case "orders":
@@ -84,7 +139,7 @@ export function handleWsFrame(frame) {
       if (payload) store.paper = payload;
       break;
     case "mcp_status":
-      if (payload) store.mcp = { ...store.mcp, ...payload };
+      if (!store.mcpBusy) applyMcpStatus(payload);
       break;
     case "mcp_log":
       store.mcpLog.push(payload);

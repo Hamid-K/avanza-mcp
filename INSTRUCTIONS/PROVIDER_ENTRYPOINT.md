@@ -114,7 +114,14 @@ substituting its template.
 - Keep implementation, tests, public templates, docs, and versioning aligned.
 - Run the repository verification described in `docs/development.md` before a
   commit or handoff, and record any tests that could not be run.
-- The verification suite includes read-only structural validation of the
+- `scripts/verify.sh` is the deterministic public code-release gate used by
+  Git hooks and CI, with required browser coverage. It must not certify private
+  account freshness or rewrite trading evidence.
+- `scripts/verify_governance.sh` is the separate private trading-evidence gate.
+  Its failures still block account-evidence and objective-completion claims,
+  but not publication of independently verified code. Private scope configuration
+  must be explicit; synthetic examples are never production defaults.
+- The private governance suite includes structural validation of the
   strategy master's row-derived identity contract, the full-history
   source/lineage/sale-lot canonical and dynamic mirror, the buy-back freshness
   contract, authoritative portfolio-control overlays, and the

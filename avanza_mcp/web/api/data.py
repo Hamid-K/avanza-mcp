@@ -69,6 +69,29 @@ async def accounts(request: Request):
     }
 
 
+@router.get("/api/asset-chart")
+async def asset_chart(
+    request: Request, orderbook_id: str | None = None, tv_symbol: str | None = None,
+    period: str = "ONE_MONTH", resolution: str = "DAY", include_private_markers: bool = False,
+    account_id: str | None = None, tenant_session_id: str | None = None,
+):
+    kernel = _kernel(request)
+    arguments = {
+        "orderbook_id": orderbook_id, "tv_symbol": tv_symbol, "period": period,
+        "resolution": resolution, "include_private_markers": include_private_markers,
+        "account_id": account_id, "tenant_session_id": tenant_session_id,
+    }
+    try:
+        return await _run(kernel, kernel.execute_mcp_tool, "avanza_instrument_chart_bundle", arguments)
+    except ValueError as exc:
+        return JSONResponse({"error": "invalid_chart_request", "detail": str(exc)}, status_code=400)
+    except Exception as exc:
+        expired = _auth_expired_response(kernel, exc)
+        if expired is not None:
+            return expired
+        return JSONResponse({"error": "chart_unavailable", "detail": "Asset preview unavailable; retry after reconnecting."}, status_code=502)
+
+
 @router.post("/api/accounts/{account_id}/select")
 async def select_account(account_id: str, request: Request):
     kernel = _kernel(request)

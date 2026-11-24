@@ -164,6 +164,7 @@ class SessionsMixin:
 
     def logout_all_sessions(self) -> None:
         self.stop_mcp_bridge(announce=False)
+        self.revoke_all_live_authorizations()
         self.tenant_sessions.clear()
         self.active_session_id = None
         self.avanza = None
@@ -206,6 +207,7 @@ class SessionsMixin:
             raise ValueError(f"Unknown session_id: {session_id}")
         was_active = session_id == self.active_session_id
         self.tenant_sessions.pop(session_id, None)
+        self.revoke_session_live_authorizations(session_id)
         self.live_refresh_auth_blocked_sessions.discard(session_id)
         self.live_refresh_auth_last_notice_at.pop(session_id, None)
         if self.mcp_scope_original_session_id == session_id:

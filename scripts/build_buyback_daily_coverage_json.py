@@ -8,6 +8,13 @@ import re
 from collections import Counter
 from pathlib import Path
 
+try:
+    from scripts.governance_scope import get_governance_scope, pin_governance_scope, render_scope_text
+except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
+    from governance_scope import get_governance_scope, pin_governance_scope, render_scope_text
+
+pin_governance_scope()
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "output" / "PORTFOLIO_BUYBACK_DAILY_COVERAGE_20260806.md"
@@ -91,7 +98,7 @@ EVIDENCE_CONTRACTS: dict[str, tuple[str, str]] = {
         "Keep ledger-only on a thesis/guidance break, failed support/reclaim, or uneconomic second stage.",
     ),
     "IONQ": (
-        "A verified roadmap/catalyst, regular-session higher low and VWAP reclaim, followed by exact risk, capacity and full-friction review; DarkCell also requires the bridge contract and exact approval gate.",
+        render_scope_text("A verified roadmap/catalyst, regular-session higher low and VWAP reclaim, followed by exact risk, capacity and full-friction review; __SECONDARY_LABEL__ also requires the bridge contract and exact approval gate."),
         "Reject extra stages on a roadmap/thesis break, failed reclaim, risk or friction failure, or missing required bridge/approval evidence.",
     ),
     "MRVL": (
@@ -127,7 +134,7 @@ EVIDENCE_CONTRACTS: dict[str, tuple[str, str]] = {
         "Reject every generic ladder or automatic repair when fresh exact SpaceX approval is absent, regardless of the quoted drawdown.",
     ),
     "TER": (
-        "A post-earnings breakout hold followed by regular-session reversal/higher-low evidence, stale sizing recalculation, and risk/full-friction checks; DarkCell also requires displacement review.",
+        render_scope_text("A post-earnings breakout hold followed by regular-session reversal/higher-low evidence, stale sizing recalculation, and risk/full-friction checks; __SECONDARY_LABEL__ also requires displacement review."),
         "Reject on failed breakout hold, failed reversal, stale sizing, capacity/displacement failure, or failed full-friction hurdle.",
     ),
     "VRT": (
@@ -135,8 +142,8 @@ EVIDENCE_CONTRACTS: dict[str, tuple[str, str]] = {
         "Reject participation after a failed opening rebound, support breakdown, factor-capacity breach, or failed full-friction hurdle.",
     ),
     "AKAM": (
-        "The official August 6 results/guidance must show no material thesis break, followed by a regular-session higher low/reclaim and DarkCell capacity/risk/full-friction checks.",
-        "Reject on a material guide cut, failed post-event support/reclaim, or DarkCell capacity/risk/friction failure.",
+        render_scope_text("The official August 6 results/guidance must show no material thesis break, followed by a regular-session higher low/reclaim and __SECONDARY_LABEL__ capacity/risk/full-friction checks."),
+        render_scope_text("Reject on a material guide cut, failed post-event support/reclaim, or __SECONDARY_LABEL__ capacity/risk/friction failure."),
     ),
     "ABAT": (
         "Only a material verified thesis/event change plus a regular-session higher low and quantity clearing full friction can promote the marker to a plan.",
@@ -155,16 +162,16 @@ EVIDENCE_CONTRACTS: dict[str, tuple[str, str]] = {
         "Reject on a material event deterioration, failed support/reclaim, poor liquidity/spread, or failed full-friction hurdle.",
     ),
     "GMED": (
-        "The official August 6 results/guidance must remain intact, followed by a regular-session higher low/reclaim and DarkCell capacity, risk and full-friction checks.",
-        "Reject on a material guide cut, failed post-event technical confirmation, or DarkCell capacity/risk/friction failure.",
+        render_scope_text("The official August 6 results/guidance must remain intact, followed by a regular-session higher low/reclaim and __SECONDARY_LABEL__ capacity, risk and full-friction checks."),
+        render_scope_text("Reject on a material guide cut, failed post-event technical confirmation, or __SECONDARY_LABEL__ capacity/risk/friction failure."),
     ),
     "NE": (
         "Only a fresh explicit thesis-reset approval, regular-session higher low/reclaim, and capacity/risk/full-friction clearance can promote re-entry.",
         "Keep risk-off marker-only when no thesis reset and exact approval exist; historical loss is not a re-entry signal.",
     ),
     "PANW": (
-        "Core-rebuild evidence must show an intact thesis, regular-session higher low/reclaim, DarkCell capacity clearance and full-friction economics.",
-        "Reject on thesis/guidance deterioration, failed reclaim, DarkCell capacity breach, or failed full-friction hurdle.",
+        render_scope_text("Core-rebuild evidence must show an intact thesis, regular-session higher low/reclaim, __SECONDARY_LABEL__ capacity clearance and full-friction economics."),
+        render_scope_text("Reject on thesis/guidance deterioration, failed reclaim, __SECONDARY_LABEL__ capacity breach, or failed full-friction hurdle."),
     ),
     "SHOP": (
         "The official call review must remain intact, followed by multi-session post-gap stabilization, a higher low/reclaim, and full event, capacity, risk, churn, spread and friction checks.",
@@ -185,13 +192,20 @@ EVIDENCE_CONTRACTS: dict[str, tuple[str, str]] = {
 }
 
 
+def _require_scope(row: dict[str, object]) -> None:
+    pair = (str(row.get("tenant_session_id") or ""), str(row.get("account_id") or ""))
+    if pair not in get_governance_scope().account_pairs:
+        raise ValueError("candidate row is outside trusted governance scope")
+
+
 def evidence_contract(row: dict[str, object]) -> tuple[str, str]:
+    _require_scope(row)
     ticker = str(row["ticker"])
     if ticker not in EVIDENCE_CONTRACTS:
         raise ValueError(f"missing buyback evidence contract for {ticker}")
     promotion, rejection = EVIDENCE_CONTRACTS[ticker]
-    if ticker == "TER" and str(row["account_id"]) == "7616265":
-        promotion += " Exact DarkCell displacement must be named before any proposal."
+    if ticker == "TER" and str(row["account_id"]) == render_scope_text("__SECONDARY_ACCOUNT__"):
+        promotion += render_scope_text(" Exact __SECONDARY_LABEL__ displacement must be named before any proposal.")
     return promotion, rejection
 
 
@@ -202,7 +216,7 @@ def parse_value(value: str) -> float:
 def parse_rows(text: str) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for line in text.splitlines():
-        if not (line.startswith("| Personal | ") or line.startswith("| DarkCell | ")):
+        if not (line.startswith(render_scope_text("| __PRIMARY_LABEL__ | ")) or line.startswith(render_scope_text("| __SECONDARY_LABEL__ | "))):
             continue
         fields = [field.strip() for field in line.strip().strip("|").split("|")]
         if len(fields) != 7:
@@ -215,8 +229,8 @@ def parse_rows(text: str) -> list[dict[str, object]]:
             raise ValueError(f"missing stock mapping for {stock_name!r}")
         rows.append(
             {
-                "account_id": "5227886" if account_label == "Personal" else "7616265",
-                "tenant_session_id": "personal" if account_label == "Personal" else "darkcell",
+                "account_id": render_scope_text("__PRIMARY_ACCOUNT__") if account_label == render_scope_text("__PRIMARY_LABEL__") else render_scope_text("__SECONDARY_ACCOUNT__"),
+                "tenant_session_id": render_scope_text("__PRIMARY_TENANT__") if account_label == render_scope_text("__PRIMARY_LABEL__") else render_scope_text("__SECONDARY_TENANT__"),
                 "account_label": account_label,
                 "instrument": stock_name,
                 "ticker": ticker,
@@ -235,12 +249,14 @@ def parse_rows(text: str) -> list[dict[str, object]]:
 
 
 def candidate_metrics(rows: list[dict[str, object]]) -> dict[str, object]:
+    for row in rows:
+        _require_scope(row)
     account_counts = Counter(str(row["account_id"]) for row in rows)
     return {
         "count": len(rows),
         "account_rows": {
-            "personal_5227886": account_counts.get("5227886", 0),
-            "darkcell_7616265": account_counts.get("7616265", 0),
+            render_scope_text("__PRIMARY_TENANT_____PRIMARY_ACCOUNT__"): account_counts.get(render_scope_text("__PRIMARY_ACCOUNT__"), 0),
+            render_scope_text("__SECONDARY_TENANT_____SECONDARY_ACCOUNT__"): account_counts.get(render_scope_text("__SECONDARY_ACCOUNT__"), 0),
         },
         "one_share_rows": sum(int(row["holding"]) == 1 for row in rows),
         "low_sek_rows": sum(float(row["value_sek"]) <= 5000 for row in rows),
@@ -261,8 +277,8 @@ def freshness_metadata(as_of: str, *, current_live: bool = False) -> dict[str, o
             "live_refresh_verified": True,
             "requires_new_scoped_live_refresh_before_action": False,
             "statement": (
-                "This ledger is derived from an exact Personal and DarkCell refresh. "
-                "It remains review evidence only and never authorizes a mutation."
+                render_scope_text("This ledger is derived from an exact __PRIMARY_LABEL__ and __SECONDARY_LABEL__ refresh. "
+                "It remains review evidence only and never authorizes a mutation.")
             ),
         }
     return {
@@ -358,10 +374,10 @@ def main() -> None:
         ],
         "rows": rows,
         "live_controls": {
-            "regular_open_orders": {"personal": 0, "darkcell": 0},
-            "raw_failed_orders": {"personal": 0, "darkcell": 0},
-            "protection_gaps": {"personal": 0, "darkcell": 0},
-            "live_authorization": {"personal": False, "darkcell": False},
+            "regular_open_orders": {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0},
+            "raw_failed_orders": {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0},
+            "protection_gaps": {render_scope_text("__PRIMARY_TENANT__"): 0, render_scope_text("__SECONDARY_TENANT__"): 0},
+            "live_authorization": {render_scope_text("__PRIMARY_TENANT__"): False, render_scope_text("__SECONDARY_TENANT__"): False},
         },
     }
     OUTPUT.write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")

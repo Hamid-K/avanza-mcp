@@ -151,12 +151,16 @@ class CoreSessionsMixin:
             return
         if isinstance(overview, dict):
             accounts = account_rows_from_overview(overview)
-            if accounts:
+            if accounts or isinstance(overview.get("accounts"), list):
                 context.accounts = accounts
+                self.prune_session_live_authorizations(context.session_id)
                 selected = str(context.selected_account_id or "").strip()
                 if not selected or not any(str(item.get("id", "")) == selected for item in accounts):
                     default = default_account(accounts)
                     context.selected_account_id = str(default.get("id", "")) if default else None
+                if context.session_id == self.active_session_id:
+                    self.accounts = list(context.accounts)
+                    self.selected_account_id = context.selected_account_id
         stoploss_items = [item for item in stoplosses if isinstance(item, dict)] if isinstance(stoplosses, list) else []
         open_orders = [item for item in open_order_items(orders) if isinstance(item, dict)]
         refreshed_at = datetime.now(timezone.utc)
@@ -285,6 +289,7 @@ class CoreSessionsMixin:
             latest_open_order_items=[item for item in open_order_items(orders) if isinstance(item, dict)],
         )
         self.tenant_sessions[session_id] = context
+        self.revoke_session_live_authorizations(session_id)
         self.update_tenant_session_data_cache(
             session_id,
             overview,
@@ -342,6 +347,8 @@ class CoreSessionsMixin:
         if context is not None:
             context.auth_valid = False
             context.auth_error = str(exc)
+            self.revoke_session_live_authorizations(token)
+            self.on_state_changed("mcp_status")
         now = time.monotonic()
         last_notice = self.live_refresh_auth_last_notice_at.get(token, 0.0)
         if now - last_notice >= AUTH_ERROR_LOG_THROTTLE_SECONDS:
@@ -434,11 +441,18 @@ class CoreSessionsMixin:
         if context is None:
             return
         context.accounts = list(accounts)
+        self.prune_session_live_authorizations(token)
         selected = str(context.selected_account_id or "").strip()
-        if selected and any(str(item.get("id", "")) == selected for item in context.accounts):
+        selection_unchanged = bool(selected and any(str(item.get("id", "")) == selected for item in context.accounts))
+        if not selection_unchanged:
+            default = default_account(context.accounts)
+            context.selected_account_id = str(default.get("id", "")) if default else None
+        if token == self.active_session_id:
+            self.accounts = list(context.accounts)
+            self.selected_account_id = context.selected_account_id
+        self.on_state_changed("sessions")
+        if selection_unchanged:
             return
-        default = default_account(context.accounts)
-        context.selected_account_id = str(default.get("id", "")) if default else None
         self.refresh_session_select_options()
         self.update_session_auth_badge()
 
@@ -463,7 +477,7 @@ class CoreSessionsMixin:
         self.order_search_labels_by_order_book = {}
         self.live_refresh_auth_blocked_sessions.clear()
         self.live_refresh_auth_last_notice_at.clear()
-        self.live_trading_authorized_session_ids.clear()
+        self.revoke_all_live_authorizations()
         self.record_event("app", "tenant_sessions_cleared", {})
 
     def logout_session_state(self, session_id: str) -> None:
@@ -475,7 +489,7 @@ class CoreSessionsMixin:
         self.tenant_sessions.pop(session_id, None)
         self.live_refresh_auth_blocked_sessions.discard(session_id)
         self.live_refresh_auth_last_notice_at.pop(session_id, None)
-        self.live_trading_authorized_session_ids.discard(session_id)
+        self.revoke_session_live_authorizations(session_id)
         if self.mcp_scope_original_session_id == session_id:
             self.mcp_scope_original_session_id = None
         self.record_event(

@@ -67,6 +67,23 @@ def _normalized_number(value: Any) -> float | None:
     return round(float(parsed), 8)
 
 
+def _validated_orderbook_scope(
+    orderbook_ids: Iterable[str] | None,
+) -> frozenset[str] | None:
+    if orderbook_ids is None:
+        return None
+    if isinstance(orderbook_ids, (str, bytes, dict)):
+        raise ValueError("orderbook_ids must be a nonempty iterable of strings.")
+    tokens: set[str] = set()
+    for value in orderbook_ids:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("orderbook_ids must contain only nonblank strings.")
+        tokens.add(value.strip())
+    if not tokens:
+        raise ValueError("orderbook_ids must not be empty.")
+    return frozenset(tokens)
+
+
 def stoploss_strategy_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
     """Build the stable broker-row identity used to validate local metadata."""
 
@@ -190,6 +207,16 @@ class StopLossStrategyRegistry:
             accounts = payload.get("accounts")
             if not isinstance(accounts, dict):
                 raise ValueError("registry accounts must be an object")
+            for account in accounts.values():
+                if not isinstance(account, dict) or not isinstance(
+                    account.get("stops"), dict
+                ):
+                    raise ValueError("registry account stops must be an object")
+                if any(
+                    not isinstance(entry, dict)
+                    for entry in account["stops"].values()
+                ):
+                    raise ValueError("registry stop entries must be objects")
             return payload
         except Exception as exc:
             self.load_error = str(exc)
@@ -508,12 +535,43 @@ class StopLossStrategyRegistry:
         rows: Iterable[dict[str, Any]],
         *,
         prune_missing: bool = False,
+        orderbook_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
+        """Reconcile exact stop rows; scoped audits never prune metadata."""
+
+        scope = _validated_orderbook_scope(orderbook_ids)
+        if scope is not None and prune_missing:
+            raise ValueError("Scoped stop-loss audits cannot prune registry metadata.")
+        account_token = str(account_id or "").strip()
+        planned_stops = {}
+        if scope is not None:
+            with self._lock:
+                planned_stops = {
+                    stop_id: entry
+                    for stop_id, entry in self._account_stops_locked(account_token).items()
+                    if str(entry.get("orderbook_id") or "").strip() in scope
+                }
+        # A reassigned live stop ID still belongs in its recorded instrument's audit.
         normalized_rows = [
             self.enrich(row)
             for row in rows
-            if str(row.get("account_id") or "").strip() == str(account_id or "").strip()
+            if str(row.get("account_id") or "").strip() == account_token
+            and (
+                scope is None
+                or str(
+                    row.get("orderbook_id") or row.get("order_book_id") or ""
+                ).strip()
+                in scope
+                or str(row.get("stop_loss_id") or "").strip() in planned_stops
+            )
         ]
+        registry_health = self.health()
+        registry_available = registry_health["available"]
+        live_ids = {
+            str(row.get("stop_loss_id") or "").strip()
+            for row in normalized_rows
+            if row.get("stop_loss_id")
+        }
         recorded = [
             row
             for row in normalized_rows
@@ -539,20 +597,26 @@ class StopLossStrategyRegistry:
         if prune_missing:
             with self._lock:
                 self._ensure_writable()
-                live_ids = {
-                    str(row.get("stop_loss_id") or "").strip()
-                    for row in normalized_rows
-                    if row.get("stop_loss_id")
-                }
                 stops = self._account_stops_locked(account_id)
                 pruned = sorted(stop_loss_id for stop_loss_id in stops if stop_loss_id not in live_ids)
                 for stop_loss_id in pruned:
                     del stops[stop_loss_id]
                 if pruned:
                     self._save_locked()
+            registry_health = self.health()
+        complete = bool(
+            registry_available
+            and not missing
+            and not mismatches
+            and not unavailable
+        )
         return {
-            "account_id": str(account_id or "").strip(),
-            "complete": not missing and not mismatches and not unavailable,
+            "account_id": account_token,
+            "audit_scope": "INSTRUMENT" if scope is not None else "ACCOUNT",
+            "requested_orderbook_ids": sorted(scope) if scope is not None else None,
+            "scoped_complete": complete,
+            "account_complete": complete if scope is None else None,
+            "complete": complete,
             "row_count": len(normalized_rows),
             "recorded_count": len(recorded),
             "missing_count": len(missing),
@@ -564,5 +628,5 @@ class StopLossStrategyRegistry:
             ],
             "pruned_count": len(pruned),
             "pruned_stop_loss_ids": pruned,
-            "registry": self.health(),
+            "registry": registry_health,
         }

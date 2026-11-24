@@ -1,7 +1,7 @@
 // Add an Avanza tenant session (or re-authenticate one) from the web.
 import { defineComponent, ref, computed, watch } from "vue";
 import { store, toast } from "../store.js";
-import { addSession } from "../actions.js";
+import { addSession, addSavedSessions } from "../actions.js";
 
 const PROFILE_STORAGE_KEY = "avanza.web.onePasswordProfiles.v1";
 
@@ -77,18 +77,30 @@ export default defineComponent({
     const savedProfiles = ref(loadProfiles());
     const selectedProfileId = ref("");
     const rememberProfile = ref(true);
+    const batchResults = ref([]);
+    const allSaved = computed(() => mode.value === "1password" && !props.reauthSessionId
+      && selectedProfileId.value === null && savedProfiles.value.length > 0);
 
     const reauthTarget = computed(() =>
       store.sessions.find((s) => s.session_id === props.reauthSessionId));
 
-    watch(() => props.open, (isOpen) => {
+    watch(() => [props.open, props.reauthSessionId], ([isOpen]) => {
       if (isOpen) {
         error.value = ""; password.value = ""; totp.value = "";
-        selectedProfileId.value = "";
+        batchResults.value = [];
+        savedProfiles.value = loadProfiles();
+        mode.value = savedProfiles.value.length ? "1password" : "credentials";
+        selectedProfileId.value = savedProfiles.value.length && !props.reauthSessionId ? null : "";
         if (!props.reauthSessionId) label.value = "";
         opItem.value = ""; opVault.value = "";
       }
-    });
+    }, { immediate: true });
+
+    function chooseMode(next) {
+      mode.value = next;
+      batchResults.value = [];
+      selectedProfileId.value = next === "1password" && savedProfiles.value.length && !props.reauthSessionId ? null : "";
+    }
 
     function persistProfiles() {
       savedProfiles.value = normalizeProfiles(savedProfiles.value);
@@ -100,8 +112,13 @@ export default defineComponent({
     }
 
     function applySelectedProfile() {
+      batchResults.value = [];
       const profile = selectedProfile();
-      if (!profile) return;
+      if (!profile) {
+        opItem.value = ""; opVault.value = "";
+        if (!props.reauthSessionId) label.value = "";
+        return;
+      }
       mode.value = "1password";
       opItem.value = profile.op_item;
       opVault.value = profile.op_vault;
@@ -118,9 +135,11 @@ export default defineComponent({
     }
 
     function forgetSelectedProfile() {
-      if (!selectedProfileId.value) return;
+      if (!selectedProfile()) return;
       savedProfiles.value = savedProfiles.value.filter((item) => item.id !== selectedProfileId.value);
-      selectedProfileId.value = "";
+      selectedProfileId.value = savedProfiles.value.length && !props.reauthSessionId ? null : "";
+      opItem.value = ""; opVault.value = "";
+      batchResults.value = [];
       persistProfiles();
       toast("Saved 1Password profile forgotten", "info");
     }
@@ -156,9 +175,21 @@ export default defineComponent({
       if (busy.value) return;
       busy.value = true;
       error.value = "";
+      batchResults.value = [];
       try {
+        if (allSaved.value) {
+          if (savedProfiles.value.length > 32) throw new Error("All Saved supports at most 32 profiles per batch. Select individual profiles for additional sign-ins.");
+          const profiles = savedProfiles.value.map(({ id, label, op_item, op_vault }) => ({ id, label, op_item, op_vault }));
+          const result = await addSavedSessions(profiles);
+          batchResults.value = result.results || [];
+          error.value = result.failed ? `${result.failed} saved profile(s) could not sign in.` : "";
+          if (result.hydration_error) error.value += ` Refresh failed: ${result.hydration_error}`;
+          toast(`${result.completed} saved profile(s) ready${result.failed ? `, ${result.failed} failed` : ""}`, result.failed ? "error" : "success");
+          emit("done");
+          return;
+        }
         const profile = selectedProfile();
-        const activeMode = profile ? "1password" : mode.value;
+        const activeMode = mode.value;
         const body = { mode: activeMode, label: profile ? profile.label : label.value };
         if (props.reauthSessionId) body.refresh_session_id = props.reauthSessionId;
         if (activeMode === "credentials") {
@@ -168,13 +199,18 @@ export default defineComponent({
           body.op_vault = profile ? profile.op_vault : opVault.value;
         }
         const result = await addSession(body);
-        rememberCurrentProfile(result);
+        try {
+          rememberCurrentProfile(result);
+        } catch {
+          toast("Signed in, but this browser could not save the profile", "error");
+        }
         toast(props.reauthSessionId ? "Session re-authenticated" : "Session added", "success");
         password.value = ""; totp.value = "";
         emit("done"); emit("close");
       } catch (exc) {
         error.value = exc.payload?.detail || exc.message;
       } finally {
+        password.value = ""; totp.value = "";
         busy.value = false;
         store.loginProgress = null;
       }
@@ -184,27 +220,30 @@ export default defineComponent({
       props, emit, mode, username, password, totp, opItem, opVault, label, busy, error,
       savedProfiles, selectedProfileId, rememberProfile, applySelectedProfile,
       detachSelectedProfile, forgetSelectedProfile, submitSelectedProfile, submit, reauthTarget, store,
+      chooseMode, allSaved, batchResults,
     };
   },
   template: `
     <div v-if="props.open" class="modal-backdrop" @click.self="!busy && emit('close')">
-      <div class="modal-card fade-in" role="dialog" aria-modal="true">
+      <div class="modal-card fade-in" role="dialog" aria-modal="true"
+           :style="{ maxHeight: 'calc(100dvh - 40px)', overflowY: 'auto', overflowWrap: 'anywhere' }">
         <h2>{{ reauthTarget ? "Re-authenticate " + reauthTarget.label : "Add Avanza session" }}</h2>
         <div class="tab-row">
-          <button :class="{ active: mode === 'credentials' }" @click="mode = 'credentials'">Credentials</button>
-          <button :class="{ active: mode === '1password' }" @click="mode = '1password'">1Password CLI</button>
+          <button :disabled="busy" :class="{ active: mode === 'credentials' }" @click="chooseMode('credentials')">Credentials</button>
+          <button :disabled="busy" :class="{ active: mode === '1password' }" @click="chooseMode('1password')">1Password CLI</button>
         </div>
-        <div v-if="savedProfiles.length" class="profile-picker">
+        <div v-if="mode === '1password' && savedProfiles.length" class="profile-picker">
           <div class="field">
-            <label>Saved 1Password profile</label>
-            <select v-model="selectedProfileId" @change="applySelectedProfile">
-              <option value="">Select saved profile…</option>
+            <label>Saved profile</label>
+            <select v-model="selectedProfileId" :disabled="busy" @change="applySelectedProfile" aria-label="Saved 1Password profile">
+              <option v-if="!props.reauthSessionId" :value="null">All Saved</option>
+              <option value="">New profile...</option>
               <option v-for="profile in savedProfiles" :key="profile.id" :value="profile.id">
                 {{ profile.label }}
               </option>
             </select>
           </div>
-          <button type="button" class="primary" :disabled="busy || !selectedProfileId" @click="submitSelectedProfile">
+          <button type="button" class="primary" :disabled="busy || (!allSaved && !selectedProfileId)" @click="submitSelectedProfile">
             Sign in saved
           </button>
           <button type="button" class="ghost" :disabled="busy || !selectedProfileId" @click="forgetSelectedProfile">
@@ -213,32 +252,40 @@ export default defineComponent({
         </div>
         <form @submit.prevent="submit">
           <template v-if="mode === 'credentials'">
-            <div class="field"><label>Username</label><input v-model="username" autocomplete="off"></div>
+            <div class="field"><label>Username</label><input v-model="username" :disabled="busy" autocomplete="off"></div>
             <div class="field-row">
-              <div class="field"><label>Password</label><input v-model="password" type="password" autocomplete="off"></div>
-              <div class="field"><label>TOTP</label><input v-model="totp" inputmode="numeric" maxlength="8" autocomplete="off"></div>
+              <div class="field"><label>Password</label><input v-model="password" :disabled="busy" type="password" autocomplete="off"></div>
+              <div class="field"><label>TOTP</label><input v-model="totp" :disabled="busy" inputmode="numeric" maxlength="8" autocomplete="off"></div>
             </div>
           </template>
-          <template v-else>
-            <div class="field"><label>1Password item</label><input v-model="opItem" autocomplete="off" @input="detachSelectedProfile"></div>
-            <div class="field"><label>Vault (optional)</label><input v-model="opVault" autocomplete="off" @input="detachSelectedProfile"></div>
+          <template v-else-if="!allSaved">
+            <div class="field"><label>1Password item</label><input v-model="opItem" :disabled="busy" autocomplete="off" @input="detachSelectedProfile"></div>
+            <div class="field"><label>Vault (optional)</label><input v-model="opVault" :disabled="busy" autocomplete="off" @input="detachSelectedProfile"></div>
             <label class="check-row">
-              <input type="checkbox" v-model="rememberProfile">
+              <input type="checkbox" v-model="rememberProfile" :disabled="busy">
               Remember this 1Password item name on this browser
             </label>
             <div class="form-hint">Only the 1Password item name, vault, and display label are stored locally.</div>
           </template>
-          <div class="field" v-if="!reauthTarget"><label>Session label (optional)</label><input v-model="label" autocomplete="off"></div>
+          <div class="field" v-if="!props.reauthSessionId && !allSaved"><label>Session label (optional)</label><input v-model="label" :disabled="busy" autocomplete="off"></div>
           <div class="progress-line" aria-live="polite">
             <template v-if="busy">
               <span class="spinner"></span>
-              {{ store.loginProgress?.message || "Connecting..." }}
+              <span :style="{ minWidth: '0' }">
+                <template v-if="allSaved && store.loginProgress?.position">{{ store.loginProgress.position }}/{{ store.loginProgress.total }} {{ store.loginProgress.label }}:</template>
+                {{ store.loginProgress?.message || "Connecting..." }}
+              </span>
             </template>
           </div>
           <div class="error" role="alert">{{ error }}</div>
+          <ul v-if="batchResults.length" aria-label="Saved sign-in results" aria-live="polite">
+            <li v-for="result in batchResults" :key="result.profile_id">
+              <strong>{{ result.label || result.profile_id }}</strong>: {{ result.status }}<span v-if="result.detail"> - {{ result.detail }}</span>
+            </li>
+          </ul>
           <div class="modal-actions">
-            <button type="button" class="ghost" :disabled="busy" @click="emit('close')">Cancel</button>
-            <button type="submit" class="primary" :disabled="busy">{{ busy ? "Signing in..." : "Sign in" }}</button>
+            <button type="button" class="ghost" :disabled="busy" @click="emit('close')">{{ batchResults.length ? "Done" : "Cancel" }}</button>
+            <button type="submit" class="primary" :disabled="busy">{{ busy ? "Signing in..." : allSaved ? "Sign in All Saved" : "Sign in" }}</button>
           </div>
         </form>
       </div>

@@ -51,6 +51,99 @@ def test_cost_attribution_reproduces_actual_path_and_adds_back_costs():
     assert len(result["daily"]) == 2
 
 
+def test_first_performance_date_trade_counts_as_cost_without_return_interval():
+    points = [
+        point("2026-01-31", 0.0, 1000.0),
+        point("2026-02-01", -1.0, 990.0),
+        point("2026-02-02", -2.0, 980.0),
+    ]
+    later_trade = {
+        "Trade Date": "2026-02-01",
+        "Type": "SELL",
+        "Amount": "500 SEK",
+        "Commission": "5 SEK",
+        "ISIN": "US0000000001",
+    }
+    arguments = {
+        "account_id": "acc-1",
+        "performance_points": points,
+        "cash_event_rows": [],
+        "start_date": date(2026, 1, 31),
+        "fx_fee_rate": 0.0025,
+        "include_daily": True,
+        "top_cost_days": 2,
+    }
+    comparison = build_account_cost_attribution(transaction_rows=[later_trade], **arguments)
+    result = build_account_cost_attribution(
+        transaction_rows=[
+            {
+                "Trade Date": "2026-01-31",
+                "Type": "BUY",
+                "Amount": "1000 SEK",
+                "Commission": "20 SEK",
+                "ISIN": "US0000000002",
+            },
+            later_trade,
+        ],
+        **arguments,
+    )
+
+    assert result["costs"]["turnover_sek"] == pytest.approx(1500.0)
+    assert result["costs"]["posted_commission_sek"] == pytest.approx(25.0)
+    assert result["costs"]["modeled_fx_sek"] == pytest.approx(3.75)
+    assert len(result["monthly"]) == 2
+    assert result["monthly"][0]["month"] == "2026-01"
+    assert result["monthly"][0]["performance_days"] == 0
+    assert result["monthly"][0]["commission_sek"] == pytest.approx(20.0)
+    assert result["monthly"][0]["modeled_fx_sek"] == pytest.approx(2.5)
+    assert result["monthly"][1]["month"] == "2026-02"
+    assert result["monthly"][1]["performance_days"] == 2
+    assert result["monthly"][1]["commission_sek"] == pytest.approx(5.0)
+    assert result["monthly"][1]["modeled_fx_sek"] == pytest.approx(1.25)
+    assert result["top_cost_days"][0]["date"] == "2026-01-31"
+    assert result["top_cost_days"][0]["cost_only"] is True
+    assert result["daily"] == comparison["daily"]
+    assert result["returns"] == comparison["returns"]
+
+
+def test_first_date_cost_is_not_counted_twice_when_points_share_that_date():
+    arguments = dict(
+        account_id="acc-1",
+        performance_points=[
+            point("2026-01-31", 0.0, 1000.0),
+            point("2026-01-31", 0.0, 1000.0),
+            point("2026-01-31", 0.0, 1000.0),
+            point("2026-02-01", -1.0, 990.0),
+        ],
+        cash_event_rows=[],
+        start_date=date(2026, 1, 31),
+        fx_fee_rate=0.0025,
+        include_daily=True,
+        top_cost_days=2,
+    )
+    comparison = build_account_cost_attribution(transaction_rows=[], **arguments)
+    result = build_account_cost_attribution(
+        transaction_rows=[
+            {
+                "Trade Date": "2026-01-31",
+                "Type": "BUY",
+                "Amount": "1000 SEK",
+                "Commission": "20 SEK",
+                "ISIN": "US0000000002",
+            }
+        ],
+        **arguments,
+    )
+
+    assert result["costs"]["turnover_sek"] == pytest.approx(1000.0)
+    assert result["costs"]["posted_commission_sek"] == pytest.approx(20.0)
+    assert result["costs"]["modeled_fx_sek"] == pytest.approx(2.5)
+    assert result["monthly"][0]["commission_sek"] == pytest.approx(20.0)
+    assert sum(row["commission_sek"] for row in result["top_cost_days"]) == pytest.approx(20.0)
+    assert result["daily"] == comparison["daily"]
+    assert result["returns"] == comparison["returns"]
+
+
 def test_cost_attribution_deduplicates_exact_transaction_rows():
     row = {
         "Trade Date": "2026-05-07",

@@ -1,5 +1,5 @@
 // Authenticated application shell: topbar + dashboard grid + modals.
-import { defineComponent, ref, computed, onMounted, onUnmounted } from "vue";
+import { defineComponent, ref, computed, nextTick, onMounted, onUnmounted } from "vue";
 import { store } from "../store.js";
 import { manualRefresh, logoutSession } from "../actions.js";
 import TopBar from "./TopBar.js";
@@ -8,6 +8,7 @@ import PortfolioTable from "./PortfolioTable.js";
 import OpenOrdersPanel from "./OpenOrdersPanel.js";
 import ActiveTradesPanel from "./ActiveTradesPanel.js";
 import PerformanceChart from "./PerformanceChart.js";
+import AssetChart from "./AssetChart.js";
 import ActivityLog from "./ActivityLog.js";
 import OrderTicket from "./OrderTicket.js";
 import StopLossTicket from "./StopLossTicket.js";
@@ -23,7 +24,7 @@ export default defineComponent({
   name: "AppShell",
   components: {
     TopBar, SessionLoginModal, PortfolioTable, OpenOrdersPanel,
-    ActiveTradesPanel, PerformanceChart, ActivityLog,
+    ActiveTradesPanel, PerformanceChart, AssetChart, ActivityLog,
     OrderTicket, StopLossTicket, CancelDialog, McpPanel,
     PaperView, HistoryOverlay, TvListsOverlay, RecommendationsOverlay, StopLossesOverlay,
   },
@@ -35,7 +36,24 @@ export default defineComponent({
     const sideWidth = ref(loadLayoutNumber("sideWidth", 360));
     const portfolioHeight = ref(loadLayoutNumber("portfolioHeight", 420));
     const ongoingHeight = ref(loadLayoutNumber("ongoingHeight", 210));
+    const performanceHeight = ref(clamp(loadLayoutNumber("performanceChartHeight", 340), 300, 1200));
+    const performanceWidth = ref(clamp(loadLayoutNumber("performanceChartWidth", 33), 20, 70));
+    const chartsHost = ref(null);
+    const maximizedChart = ref("");
     const resizing = ref(null);
+    const selectedAsset = ref(null);
+    let restoreFocus = null;
+
+    function selectAsset(asset) {
+      const symbol = String(asset.tv_symbol || asset.symbol || "").trim();
+      selectedAsset.value = {
+        ...asset,
+        tv_symbol: symbol.includes(":") ? symbol : asset.exchange && symbol ? `${asset.exchange}:${symbol}` : "",
+      };
+      overlay.value = "";
+      tab.value = "dashboard";
+      nextTick(() => document.querySelector(".asset-chart")?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+    }
 
     function loadLayoutNumber(key, fallback) {
       try {
@@ -59,6 +77,39 @@ export default defineComponent({
       "--portfolio-pane-height": `${portfolioHeight.value}px`,
       "--ongoing-pane-height": `${ongoingHeight.value}px`,
     }));
+    const chartsStyle = computed(() => ({ "--performance-chart-width": `${performanceWidth.value}%` }));
+    const performanceStyle = computed(() => maximizedChart.value === "performance" ? {} : { height: `${performanceHeight.value}px` });
+
+    function setPerformanceHeight(value) {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0) return;
+      performanceHeight.value = clamp(parsed, 300, 1200);
+      saveLayoutNumber("performanceChartHeight", performanceHeight.value);
+    }
+
+    function setMaximizedChart(name) {
+      if (maximizedChart.value === name) name = "";
+      if (name && !maximizedChart.value) restoreFocus = document.activeElement;
+      maximizedChart.value = name;
+      nextTick(() => {
+        if (name) document.querySelector(".dashboard-chart-pane.is-maximized, .asset-chart.is-maximized")?.focus();
+        else if (restoreFocus?.isConnected) restoreFocus.focus();
+      });
+    }
+
+    function setChartWidth(value) {
+      const width = chartsHost.value?.clientWidth || 1200;
+      const minimum = Math.max(20, 260 / width * 100);
+      const maximum = Math.min(70, (width - 388) / width * 100);
+      performanceWidth.value = clamp(value, minimum, Math.max(minimum, maximum));
+      saveLayoutNumber("performanceChartWidth", performanceWidth.value);
+    }
+
+    function onChartSplitKey(event) {
+      if (!["ArrowLeft", "ArrowRight", "Home"].includes(event.key)) return;
+      event.preventDefault();
+      setChartWidth(event.key === "Home" ? 33 : performanceWidth.value + (event.key === "ArrowLeft" ? -2 : 2));
+    }
 
     function startResize(kind, event) {
       event.preventDefault();
@@ -69,6 +120,7 @@ export default defineComponent({
         sideWidth: sideWidth.value,
         portfolioHeight: portfolioHeight.value,
         ongoingHeight: ongoingHeight.value,
+        chartBounds: chartsHost.value?.getBoundingClientRect(),
       };
       document.body.classList.add("is-resizing");
       window.addEventListener("pointermove", onResizeMove);
@@ -84,6 +136,8 @@ export default defineComponent({
         portfolioHeight.value = clamp(state.portfolioHeight + (event.clientY - state.startY), 220, 760);
       } else if (state.kind === "ongoing") {
         ongoingHeight.value = clamp(state.ongoingHeight + (event.clientY - state.startY), 120, 520);
+      } else if (state.kind === "charts" && state.chartBounds?.width) {
+        setChartWidth((event.clientX - state.chartBounds.left) / state.chartBounds.width * 100);
       }
     }
 
@@ -96,6 +150,7 @@ export default defineComponent({
       resizing.value = null;
       document.body.classList.remove("is-resizing");
       window.removeEventListener("pointermove", onResizeMove);
+      window.removeEventListener("pointerup", stopResize);
     }
 
     function openAddSession() { reauthSessionId.value = ""; sessionModalOpen.value = true; }
@@ -123,6 +178,24 @@ export default defineComponent({
     function onEditStopLoss(row) { stopLossEditTarget.value = row; stopLossOpen.value = true; }
 
     function onKey(event) {
+      if (event.key === "Escape" && maximizedChart.value) {
+        event.preventDefault();
+        setMaximizedChart("");
+        return;
+      }
+      if (maximizedChart.value) {
+        if (event.key === "Tab") {
+          const pane = document.querySelector(".dashboard-chart-pane.is-maximized, .asset-chart.is-maximized");
+          const controls = [...(pane?.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex='0']") || [])]
+            .filter((control) => control.getClientRects().length);
+          const target = event.shiftKey ? controls.at(-1) : controls[0];
+          if (target && (!pane.contains(document.activeElement) || document.activeElement === pane || document.activeElement === (event.shiftKey ? controls[0] : controls.at(-1)))) {
+            event.preventDefault();
+            target.focus();
+          }
+        }
+        return;
+      }
       if (event.target.matches("input, select, textarea")) return;
       if (event.key === "r") manualRefresh();
       else if (event.key === "o") openOrderTicket();
@@ -148,7 +221,9 @@ export default defineComponent({
       store, tab, sessionModalOpen, reauthSessionId, needsFirstSession,
       openAddSession, openReauth, onTrade, onCancel, onEditStopLoss, logoutSession,
       orderTicketOpen, orderPrefill, stopLossOpen, stopLossEditTarget, cancelTarget,
-      openOrderTicket, openStopLoss, overlay, dashboardStyle, startResize,
+      openOrderTicket, openStopLoss, overlay, dashboardStyle, startResize, selectedAsset, selectAsset,
+      chartsHost, chartsStyle, performanceStyle, performanceHeight, performanceWidth,
+      maximizedChart, setMaximizedChart, setPerformanceHeight, onChartSplitKey,
     };
   },
   template: `
@@ -161,7 +236,7 @@ export default defineComponent({
               @open-stoploss="openStopLoss"
               @open-overlay="overlay = $event" />
 
-      <main v-if="needsFirstSession && tab === 'dashboard'" class="first-session">
+      <main v-if="needsFirstSession && tab === 'dashboard' && !selectedAsset" class="first-session">
         <div class="login-card fade-in">
           <h1>No Avanza session</h1>
           <div class="sub">Sign in to an Avanza account to load your portfolio.</div>
@@ -170,21 +245,41 @@ export default defineComponent({
       </main>
 
       <main v-else-if="tab === 'dashboard'" class="dashboard-grid" :style="dashboardStyle">
-        <div class="col-main dashboard-stack">
-          <PortfolioTable @trade="onTrade" />
+        <div v-if="!needsFirstSession" class="col-main dashboard-stack">
+          <PortfolioTable @trade="onTrade" @select-asset="selectAsset" />
           <div class="resize-bar horizontal" role="separator" aria-label="Resize portfolio pane"
                @pointerdown="startResize('portfolio', $event)"></div>
           <OpenOrdersPanel @cancel="onCancel" />
           <div class="resize-bar horizontal" role="separator" aria-label="Resize ongoing orders pane"
                @pointerdown="startResize('ongoing', $event)"></div>
-          <ActivityLog />
         </div>
-        <div class="resize-bar vertical" role="separator" aria-label="Resize active stop-loss pane"
+        <div v-if="!needsFirstSession" class="resize-bar vertical" role="separator" aria-label="Resize active stop-loss pane"
              @pointerdown="startResize('side', $event)"></div>
-        <div class="col-side">
+        <div v-if="!needsFirstSession" class="col-side">
           <ActiveTradesPanel @cancel="onCancel" @edit="onEditStopLoss" />
-          <PerformanceChart />
         </div>
+        <div ref="chartsHost" class="dashboard-charts" :style="chartsStyle">
+          <div v-if="!needsFirstSession" class="dashboard-chart-pane performance-chart-pane" :class="{ 'is-maximized': maximizedChart === 'performance' }"
+               :style="performanceStyle" tabindex="-1" aria-label="Performance chart">
+            <div class="chart-size-controls">
+              <label>Height <input type="number" aria-label="Performance chart height" :value="performanceHeight" min="300" max="1200" step="40"
+                                  :disabled="maximizedChart === 'performance'" @change="setPerformanceHeight($event.target.value); $event.target.value = performanceHeight"></label>
+              <button type="button" class="icon-btn" aria-label="Decrease performance chart height" title="Decrease height"
+                      :disabled="maximizedChart === 'performance' || performanceHeight <= 300" @click="setPerformanceHeight(performanceHeight - 40)">&#8722;</button>
+              <button type="button" class="icon-btn" aria-label="Increase performance chart height" title="Increase height"
+                      :disabled="maximizedChart === 'performance' || performanceHeight >= 1200" @click="setPerformanceHeight(performanceHeight + 40)">+</button>
+              <button type="button" class="icon-btn" :aria-label="maximizedChart === 'performance' ? 'Restore performance chart' : 'Maximize performance chart'"
+                      :title="maximizedChart === 'performance' ? 'Restore chart' : 'Maximize chart'" :aria-pressed="maximizedChart === 'performance'"
+                      @click="setMaximizedChart('performance')"><span v-if="maximizedChart === 'performance'">&#10064;</span><span v-else>&#9974;</span></button>
+            </div>
+            <PerformanceChart />
+          </div>
+          <div v-if="!needsFirstSession" class="resize-bar vertical chart-splitter" role="separator" aria-label="Resize graph widths"
+               aria-orientation="vertical" tabindex="0" :aria-valuenow="Math.round(performanceWidth)" aria-valuemin="20" aria-valuemax="70"
+               title="Resize graph widths" @pointerdown="startResize('charts', $event)" @keydown="onChartSplitKey"></div>
+          <AssetChart :asset="selectedAsset" :maximized="maximizedChart === 'asset'" @toggle-maximize="setMaximizedChart('asset')" />
+        </div>
+        <ActivityLog v-if="!needsFirstSession" />
       </main>
 
       <main v-else-if="tab === 'paper'" class="single-panel">
@@ -201,8 +296,8 @@ export default defineComponent({
                          @close="overlay = ''"
                          @cancel="onCancel"
                          @edit="onEditStopLoss" />
-      <TvListsOverlay :open="overlay === 'tv'" @close="overlay = ''" />
-      <RecommendationsOverlay :open="overlay === 'recommendations'" @close="overlay = ''" />
+      <TvListsOverlay :open="overlay === 'tv'" @close="overlay = ''" @select-asset="selectAsset" />
+      <RecommendationsOverlay :open="overlay === 'recommendations'" @close="overlay = ''" @select-asset="selectAsset" />
 
       <OrderTicket :open="orderTicketOpen" :prefill="orderPrefill" @close="orderTicketOpen = false" />
       <StopLossTicket :open="stopLossOpen" :editTarget="stopLossEditTarget" @close="stopLossOpen = false" />

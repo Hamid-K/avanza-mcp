@@ -13,7 +13,7 @@ import os
 import tempfile
 import threading
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -703,6 +703,23 @@ def _row_orderbook_id(row: dict[str, Any]) -> str:
     ).strip()
 
 
+def _validated_orderbook_scope(
+    orderbook_ids: Iterable[str] | None,
+) -> frozenset[str] | None:
+    if orderbook_ids is None:
+        return None
+    if isinstance(orderbook_ids, (str, bytes, dict)):
+        raise ValueError("orderbook_ids must be a nonempty iterable of strings.")
+    tokens: set[str] = set()
+    for value in orderbook_ids:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("orderbook_ids must contain only nonblank strings.")
+        tokens.add(value.strip())
+    if not tokens:
+        raise ValueError("orderbook_ids must not be empty.")
+    return frozenset(tokens)
+
+
 def _row_stock(row: dict[str, Any]) -> str:
     return str(
         row.get("stock")
@@ -755,6 +772,204 @@ def position_strategy_live_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
         "open_sell_volume": _normalized_number(row.get("open_sell_volume")),
         "open_buy_count": _normalized_count(row.get("open_buy_count", 0)),
         "open_sell_count": _normalized_count(row.get("open_sell_count", 0)),
+    }
+
+
+_CAMPAIGN_REQUIRED_FIELDS = (
+    "campaign_id",
+    "approved_baseline_antal",
+    "frozen_core_floor_antal",
+    "cumulative_sale_allowance_antal",
+    "sale_consumed_before_history_antal",
+    "approval_source_id",
+)
+
+
+def _validated_existing_campaign(value: Any) -> dict[str, Any] | None:
+    """Keep approved campaign constants immutable across position reviews."""
+
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("Existing campaign must be an object.")
+    missing = [field for field in _CAMPAIGN_REQUIRED_FIELDS if field not in value]
+    if missing:
+        raise ValueError("Existing campaign is incomplete: " + ", ".join(missing))
+    if not str(value["campaign_id"] or "").strip() or not str(
+        value["approval_source_id"] or ""
+    ).strip():
+        raise ValueError("Existing campaign needs stable identity and approval source.")
+    numbers: dict[str, float] = {}
+    for field in _CAMPAIGN_REQUIRED_FIELDS[1:5]:
+        raw = value[field]
+        parsed = scalar_number(raw)
+        if isinstance(raw, bool) or parsed is None or float(parsed) < 0:
+            raise ValueError(f"Existing campaign {field} must be nonnegative Antal.")
+        numbers[field] = float(parsed)
+    baseline = numbers["approved_baseline_antal"]
+    floor = numbers["frozen_core_floor_antal"]
+    allowance = numbers["cumulative_sale_allowance_antal"]
+    consumed = numbers["sale_consumed_before_history_antal"]
+    if baseline <= 0 or floor > baseline or allowance > baseline - floor or consumed > allowance:
+        raise ValueError("Existing campaign baseline, floor, or sale allowance conflicts.")
+    return deepcopy(value)
+
+
+def _campaign_audit_status(entry: dict[str, Any]) -> str:
+    """Derive campaign evidence for legacy v1 rows without changing the registry."""
+
+    campaign = entry.get("campaign")
+    if campaign is not None:
+        try:
+            _validated_existing_campaign(campaign)
+        except ValueError:
+            return "BASELINE_UNSET"
+        return "CURRENT"
+    if entry.get("campaign_history"):
+        return "BASELINE_UNSET"
+    return "NOT_TRACKED"
+
+
+def _validated_campaign_transition(
+    requested: Any,
+    *,
+    verified_source: Any,
+    existing: dict[str, Any] | None,
+    live_fingerprint: dict[str, Any],
+    tenant_session_id: str | None,
+    campaign: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate one exact durable SELL fill before appending its history."""
+
+    if not isinstance(existing, dict):
+        raise ValueError("campaign_transition requires an existing reviewed plan.")
+    if not isinstance(requested, dict) or not isinstance(verified_source, dict):
+        raise ValueError("campaign_transition requires verified native SELL source.")
+    recorded_tenant = str(existing.get("tenant_session_id") or "").strip()
+    current_tenant = str(tenant_session_id or "").strip()
+    if not recorded_tenant or not current_tenant or recorded_tenant != current_tenant:
+        raise ValueError("campaign_transition existing plan tenant_session_id mismatch.")
+    required = (
+        "transition_id",
+        "source_transaction_id",
+        "source_transaction_at",
+        "source_antal",
+        "pre_fingerprint",
+        "post_fingerprint",
+        "stop_terminal_cause",
+        "evidence_source_ids",
+    )
+    missing = [field for field in required if field not in requested]
+    if missing:
+        raise ValueError("campaign_transition is incomplete: " + ", ".join(missing))
+    transition_id = str(requested["transition_id"] or "").strip()
+    source_id = str(requested["source_transaction_id"] or "").strip()
+    if not transition_id or not source_id or source_id.lower().startswith("intra-day-"):
+        raise ValueError("campaign_transition needs a stable ID and durable transaction ID.")
+    source_at = str(requested["source_transaction_at"] or "").strip()
+    source_is_dated = _aware_timestamp(source_at) is not None
+    if not source_is_dated:
+        try:
+            source_is_dated = date.fromisoformat(source_at).isoformat() == source_at
+        except ValueError:
+            source_is_dated = False
+    if not source_is_dated:
+        raise ValueError("campaign_transition source_transaction_at must be an ISO date or aware timestamp.")
+    source_antal = scalar_number(requested["source_antal"])
+    if isinstance(requested["source_antal"], bool) or source_antal is None or float(source_antal) <= 0:
+        raise ValueError("campaign_transition source_antal must be positive.")
+    source_antal = _normalized_number(source_antal)
+    evidence_ids = _normalized_source_ids(requested["evidence_source_ids"])
+    if evidence_ids is None:
+        raise ValueError("campaign_transition evidence_source_ids must be unique and nonempty.")
+    if not any(source_id in evidence_id for evidence_id in evidence_ids):
+        raise ValueError("campaign_transition evidence must identify the exact sale source.")
+    terminal_cause = str(requested["stop_terminal_cause"] or "").strip().upper()
+    if terminal_cause != "UNKNOWN":
+        raise ValueError(
+            "campaign_transition stop_terminal_cause must remain UNKNOWN "
+            "without broker-verified parent lifecycle proof."
+        )
+    expected_source = {
+        "transaction_id": source_id,
+        "tenant_session_id": str(tenant_session_id or "").strip(),
+        "account_id": live_fingerprint["account_id"],
+        "orderbook_id": live_fingerprint["orderbook_id"],
+        "executed_at": source_at,
+        "antal": source_antal,
+        "durable": True,
+    }
+    for field, expected in expected_source.items():
+        actual = verified_source.get(field)
+        if field == "antal":
+            actual = _normalized_number(actual)
+        if actual != expected:
+            raise ValueError(f"campaign_transition verified SELL source {field} mismatch.")
+    if verified_source.get("chronology_complete") is not True:
+        raise ValueError("campaign_transition requires complete native transaction chronology.")
+    if verified_source.get("intervening_source_ids") != [source_id]:
+        raise ValueError("campaign_transition requires the selected SELL as the sole intervening source.")
+    prior_updated_at = str(existing.get("updated_at") or "").strip()
+    if not prior_updated_at or verified_source.get("chronology_anchor") != prior_updated_at:
+        raise ValueError("campaign_transition chronology anchor does not match the prior plan.")
+    prior_fingerprint = position_strategy_live_fingerprint(existing)
+    if not isinstance(requested["pre_fingerprint"], dict) or not isinstance(requested["post_fingerprint"], dict):
+        raise ValueError("campaign_transition needs complete pre/post fingerprints.")
+    if set(requested["pre_fingerprint"]) != set(_LIVE_STATE_FIELDS) or set(requested["post_fingerprint"]) != set(_LIVE_STATE_FIELDS):
+        raise ValueError("campaign_transition pre/post fingerprints must be complete.")
+    if position_strategy_live_fingerprint(requested["pre_fingerprint"]) != prior_fingerprint:
+        raise ValueError("campaign_transition pre_fingerprint no longer matches registry.")
+    if position_strategy_live_fingerprint(requested["post_fingerprint"]) != live_fingerprint:
+        raise ValueError("campaign_transition post_fingerprint no longer matches live state.")
+    changed = {
+        field
+        for field in _LIVE_STATE_FIELDS
+        if prior_fingerprint[field] != live_fingerprint[field]
+    }
+    if "holding" not in changed or not changed.issubset(
+        {"holding", "active_sell_volume", "active_sell_count"}
+    ):
+        raise ValueError("campaign_transition permits exact SELL fill drift only.")
+    if _normalized_number(prior_fingerprint["holding"] - live_fingerprint["holding"]) != source_antal:
+        raise ValueError("campaign_transition sale Antal must equal holding reduction.")
+    if live_fingerprint["active_sell_volume"] > prior_fingerprint["active_sell_volume"] or live_fingerprint["active_sell_count"] > prior_fingerprint["active_sell_count"]:
+        raise ValueError("campaign_transition cannot increase SELL exposure.")
+    history = existing.get("campaign_history") or []
+    if not isinstance(history, list):
+        raise ValueError("Existing campaign_history must be an array.")
+    if any(
+        not isinstance(row, dict)
+        or row.get("transition_id") == transition_id
+        or row.get("source_transaction_id") == source_id
+        for row in history
+    ):
+        raise ValueError("campaign_transition duplicates or corrupts existing history.")
+    if history and position_strategy_live_fingerprint(
+        history[-1].get("post_fingerprint") or {}
+    ) != prior_fingerprint:
+        raise ValueError("campaign_transition existing history does not match the prior plan.")
+    if campaign is not None:
+        sold = float(campaign["sale_consumed_before_history_antal"]) + sum(
+            float(row.get("source_antal") or 0) for row in history
+        ) + float(source_antal)
+        if sold > float(campaign["cumulative_sale_allowance_antal"]):
+            raise ValueError("campaign_transition exceeds cumulative sale allowance.")
+        if live_fingerprint["holding"] < float(campaign["frozen_core_floor_antal"]):
+            raise ValueError("campaign_transition breaches frozen core floor.")
+    return {
+        "transition_id": transition_id,
+        "source_transaction_id": source_id,
+        "source_transaction_at": source_at,
+        "source_antal": source_antal,
+        "pre_fingerprint": prior_fingerprint,
+        "post_fingerprint": deepcopy(live_fingerprint),
+        "stop_terminal_cause": terminal_cause,
+        "evidence_source_ids": evidence_ids,
+        "prior_plan": {
+            key: deepcopy(value)
+            for key, value in existing.items()
+            if key != "campaign_history"
+        },
     }
 
 
@@ -1029,8 +1244,19 @@ class PositionStrategyRegistry:
                 raise ValueError(
                     f"unsupported registry version {payload.get('version')!r}"
                 )
-            if not isinstance(payload.get("accounts"), dict):
+            accounts = payload.get("accounts")
+            if not isinstance(accounts, dict):
                 raise ValueError("registry accounts must be an object")
+            for account in accounts.values():
+                if not isinstance(account, dict) or not isinstance(
+                    account.get("positions"), dict
+                ):
+                    raise ValueError("registry account positions must be an object")
+                if any(
+                    not isinstance(entry, dict)
+                    for entry in account["positions"].values()
+                ):
+                    raise ValueError("registry position entries must be objects")
             return payload
         except Exception as exc:
             self.load_error = str(exc)
@@ -1144,6 +1370,63 @@ class PositionStrategyRegistry:
                 "Cannot register position strategy without "
                 + ", ".join(missing_identity)
                 + "."
+            )
+
+        existing_campaign = _validated_existing_campaign(
+            existing.get("campaign") if isinstance(existing, dict) else None
+        )
+        requested_campaign = candidate.get("campaign")
+        if requested_campaign is not None and requested_campaign != existing_campaign:
+            raise ValueError("Position review cannot create or change immutable campaign constants.")
+        prior_history = (
+            existing.get("campaign_history", []) if isinstance(existing, dict) else []
+        )
+        if not isinstance(prior_history, list) or any(
+            not isinstance(row, dict) for row in prior_history
+        ):
+            raise ValueError("Existing campaign_history must be an array of objects.")
+        campaign_history = deepcopy(prior_history)
+        requested_transition = candidate.get("campaign_transition")
+        if (
+            requested_transition is None
+            and isinstance(existing, dict)
+            and not candidate.get("preserve_audit_exception_fingerprint")
+        ):
+            previous_fingerprint = position_strategy_live_fingerprint(existing)
+            if (
+                previous_fingerprint["holding"] > live_fingerprint["holding"]
+                and previous_fingerprint["active_sell_volume"]
+                > live_fingerprint["active_sell_volume"]
+            ):
+                raise ValueError(
+                    "Post-fill holding and SELL exposure reduction requires "
+                    "an explicit verified campaign_transition."
+                )
+        if (
+            requested_transition is None
+            and isinstance(existing, dict)
+            and (existing_campaign is not None or prior_history)
+            and position_strategy_live_fingerprint(existing) != live_fingerprint
+        ):
+            raise ValueError(
+                "Campaign exposure drift requires an explicit verified transition."
+            )
+        if requested_transition is not None:
+            if candidate.get("preserve_audit_exception_fingerprint"):
+                raise ValueError("campaign_transition cannot preserve a holding-only exception.")
+            if candidate.get("audit_exception") is not None:
+                raise ValueError("campaign_transition cannot acknowledge SELL/stop drift as an exception.")
+            if _normalized_token(candidate.get("protection_classification")) != "REPAIR_REQUIRED":
+                raise ValueError("campaign_transition must remain REPAIR_REQUIRED until independently reviewed.")
+            campaign_history.append(
+                _validated_campaign_transition(
+                    requested_transition,
+                    verified_source=candidate.get("verified_sell_source"),
+                    existing=existing,
+                    live_fingerprint=live_fingerprint,
+                    tenant_session_id=tenant_session_id,
+                    campaign=existing_campaign,
+                )
             )
 
         requested_exception = _normalize_audit_exception(
@@ -1285,6 +1568,13 @@ class PositionStrategyRegistry:
         return {
             **fingerprint,
             **plan,
+            "campaign": existing_campaign,
+            "campaign_status": (
+                "CURRENT"
+                if existing_campaign is not None
+                else "BASELINE_UNSET" if campaign_history else "NOT_TRACKED"
+            ),
+            "campaign_history": campaign_history,
             "broker_instrument": _row_stock(live_state),
             "proposed_correction": (
                 str(candidate.get("proposed_correction")).strip()
@@ -1315,6 +1605,21 @@ class PositionStrategyRegistry:
         self._ensure_writable()
         prepared: list[tuple[str, str, dict[str, Any]]] = []
         seen: set[tuple[str, str]] = set()
+        used_transition_ids: set[str] = set()
+        used_source_ids: set[str] = set()
+        for account in self._data.get("accounts", {}).values():
+            if not isinstance(account, dict):
+                continue
+            for entry in account.get("positions", {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                for transition in entry.get("campaign_history") or []:
+                    if not isinstance(transition, dict):
+                        raise ValueError("Existing campaign_history is invalid.")
+                    if transition.get("transition_id"):
+                        used_transition_ids.add(str(transition["transition_id"]))
+                    if transition.get("source_transaction_id"):
+                        used_source_ids.add(str(transition["source_transaction_id"]))
         for candidate in rows:
             live_state = candidate.get("live_state")
             if not isinstance(live_state, dict):
@@ -1327,6 +1632,14 @@ class PositionStrategyRegistry:
                     f"{key[0]} orderbook {key[1]}."
                 )
             seen.add(key)
+            requested_transition = candidate.get("campaign_transition")
+            if isinstance(requested_transition, dict):
+                transition_id = str(requested_transition.get("transition_id") or "").strip()
+                source_id = str(requested_transition.get("source_transaction_id") or "").strip()
+                if transition_id in used_transition_ids or source_id in used_source_ids:
+                    raise ValueError("campaign_transition ID or source is already allocated.")
+                used_transition_ids.add(transition_id)
+                used_source_ids.add(source_id)
             current = self._account_positions_locked(key[0]).get(key[1])
             entry = self._entry_from_candidate(
                 candidate,
@@ -1435,6 +1748,8 @@ class PositionStrategyRegistry:
                     for field in (
                         *_PLAN_TEXT_FIELDS,
                         *_TYPED_PLAN_FIELDS,
+                        "campaign",
+                        "campaign_status",
                         "proposed_correction",
                         "audit_exception",
                         "source",
@@ -1443,11 +1758,16 @@ class PositionStrategyRegistry:
                         "updated_at",
                     )
                 },
+                "campaign_history_count": len(entry.get("campaign_history") or []),
+                "latest_campaign_transition": deepcopy(
+                    (entry.get("campaign_history") or [None])[-1]
+                ),
                 "recorded_live_state": {
                     field: entry.get(field) for field in _LIVE_STATE_FIELDS
                 },
             }
         )
+        enriched["position_strategy"]["campaign_status"] = _campaign_audit_status(entry)
         exception = entry.get("audit_exception")
         mismatch_fields = set(mismatches)
         allowed_fields = (
@@ -1470,8 +1790,24 @@ class PositionStrategyRegistry:
         open_orders: Iterable[dict[str, Any]],
         *,
         prune_stale: bool = False,
+        orderbook_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
+        """Reconcile live exposure without altering plans in an instrument scope."""
+
+        scope = _validated_orderbook_scope(orderbook_ids)
+        if scope is not None and prune_stale:
+            raise ValueError("Scoped position audits cannot prune registry plans.")
         account_token = str(account_id or "").strip()
+        if scope is not None:
+            positions = (
+                row for row in positions if _row_orderbook_id(row) in scope
+            )
+            stoplosses = (
+                row for row in stoplosses if _row_orderbook_id(row) in scope
+            )
+            open_orders = (
+                row for row in open_orders if _row_orderbook_id(row) in scope
+            )
         states = build_position_strategy_live_states(
             account_token,
             positions,
@@ -1508,6 +1844,15 @@ class PositionStrategyRegistry:
         live_ids = {row["orderbook_id"] for row in states}
         with self._lock:
             planned_ids = set(self._account_positions_locked(account_token))
+        if scope is not None:
+            planned_ids.intersection_update(scope)
+        registry_health = self.health()
+        registry_available = registry_health["available"]
+        not_found_ids = (
+            sorted(scope - live_ids - planned_ids)
+            if scope is not None and registry_available
+            else []
+        )
         stale_ids = sorted(planned_ids - live_ids)
         pruned_ids: list[str] = []
         if prune_stale and stale_ids:
@@ -1515,10 +1860,15 @@ class PositionStrategyRegistry:
                 self._ensure_writable()
                 account_positions = self._account_positions_locked(account_token)
                 for orderbook_id in stale_ids:
+                    entry = account_positions[orderbook_id]
+                    if entry.get("campaign") is not None or entry.get("campaign_history"):
+                        continue
                     del account_positions[orderbook_id]
-                self._save_locked()
-                pruned_ids = stale_ids
-                stale_ids = []
+                    pruned_ids.append(orderbook_id)
+                if pruned_ids:
+                    self._save_locked()
+                stale_ids = sorted(set(stale_ids) - set(pruned_ids))
+            registry_health = self.health()
 
         holding_drift = [
             row
@@ -1576,7 +1926,27 @@ class PositionStrategyRegistry:
             if row.get("position_protection_status")
             == POSITION_PROTECTION_REGISTRY_UNAVAILABLE
         ]
-        protection_classification_complete = not (
+        active_sell_positions = [
+            row
+            for row in enriched
+            if int(row.get("active_sell_count") or 0) > 0
+            or float(row.get("active_sell_volume") or 0.0) > 0
+        ]
+        campaign_not_tracked_active_sell = [
+            row
+            for row in active_sell_positions
+            if (row.get("position_strategy") or {}).get("campaign_status")
+            == "NOT_TRACKED"
+        ]
+        campaign_baseline_unset = [
+            row
+            for row in enriched
+            if (row.get("campaign_history_count", 0) > 0
+                or row in active_sell_positions)
+            and (row.get("position_strategy") or {}).get("campaign_status")
+            != "CURRENT"
+        ]
+        protection_classification_complete = registry_available and not (
             protection_missing
             or protection_invalid
             or protection_contradictions
@@ -1639,12 +2009,6 @@ class PositionStrategyRegistry:
         active_sell_row_count = sum(
             int(row.get("active_sell_count") or 0) for row in enriched
         )
-        active_sell_positions = [
-            row
-            for row in enriched
-            if int(row.get("active_sell_count") or 0) > 0
-            or float(row.get("active_sell_volume") or 0.0) > 0
-        ]
         position_coverage_percent = (
             round(
                 100.0
@@ -1655,12 +2019,19 @@ class PositionStrategyRegistry:
             if material_stop_eligible
             else None
         )
-        broker_sell_presence_complete = not zero_sell_material
-        broker_sell_protection_complete = (
-            len(broker_sell_fully_protected) == len(material_stop_eligible)
+        broker_sell_presence_complete = (
+            registry_available and not zero_sell_material
         )
-        strategy_target_coverage_complete = not strategy_target_mismatches
-        if not material_stop_eligible:
+        broker_sell_protection_complete = (
+            registry_available
+            and len(broker_sell_fully_protected) == len(material_stop_eligible)
+        )
+        strategy_target_coverage_complete = (
+            registry_available and not strategy_target_mismatches
+        )
+        if not registry_available:
+            broker_coverage_status = "REGISTRY_UNAVAILABLE"
+        elif not material_stop_eligible:
             broker_coverage_status = "NOT_APPLICABLE"
         elif zero_sell_material:
             broker_coverage_status = "BROKER_SELL_PROTECTION_ABSENT"
@@ -1670,7 +2041,9 @@ class PositionStrategyRegistry:
             broker_coverage_status = "BROKER_SELL_PROTECTION_PARTIAL"
         broker_review_status = (
             "PROTECTION_REVIEW_REQUIRED"
-            if zero_sell_material or strategy_target_mismatches
+            if not registry_available
+            or zero_sell_material
+            or strategy_target_mismatches
             else "CURRENT"
         )
         protection_complete = bool(
@@ -1679,28 +2052,49 @@ class PositionStrategyRegistry:
             and strategy_target_coverage_complete
         )
         strict_fingerprint_complete = not (
-            missing or mismatches or unavailable or stale_ids
+            missing
+            or mismatches
+            or unavailable
+            or stale_ids
+            or not_found_ids
+            or not registry_available
         )
         protection_classification_governance_complete = bool(
             protection_classification_complete
             and not missing
             and not unavailable
             and not stale_ids
+            and not not_found_ids
             and not unresolved_mismatches
         )
         governance_complete = bool(
             protection_classification_governance_complete
             and broker_sell_presence_complete
             and strategy_target_coverage_complete
+            and not campaign_baseline_unset
         )
-        complete = bool(strict_fingerprint_complete and protection_complete)
+        complete = bool(
+            strict_fingerprint_complete
+            and protection_complete
+            and not campaign_baseline_unset
+        )
         return {
             "account_id": account_token,
+            "audit_scope": "INSTRUMENT" if scope is not None else "ACCOUNT",
+            "requested_orderbook_ids": sorted(scope) if scope is not None else None,
+            "scoped_complete": complete,
+            "account_complete": complete if scope is None else None,
+            "not_found_count": len(not_found_ids),
+            "not_found_orderbook_ids": not_found_ids,
             "complete": complete,
             "review_required": not complete,
             "strict_fingerprint_complete": strict_fingerprint_complete,
             "governance_complete": governance_complete,
-            "governance_review_eligible": governance_complete,
+            "governance_review_eligible": governance_complete and scope is None,
+            "scoped_governance_complete": governance_complete,
+            "account_governance_complete": (
+                governance_complete if scope is None else None
+            ),
             "protection_classification_complete": (
                 protection_classification_complete
             ),
@@ -1715,11 +2109,26 @@ class PositionStrategyRegistry:
             "strategy_target_coverage_complete": (
                 strategy_target_coverage_complete
             ),
+            "campaign_baseline_unset_count": len(campaign_baseline_unset),
+            "campaign_baseline_unset_orderbook_ids": [
+                row["orderbook_id"] for row in campaign_baseline_unset
+            ],
+            "campaign_not_tracked_active_sell_count": len(
+                campaign_not_tracked_active_sell
+            ),
+            "campaign_not_tracked_active_sell_orderbook_ids": [
+                row["orderbook_id"] for row in campaign_not_tracked_active_sell
+            ],
+            "campaign_review_complete": bool(
+                registry_available and not campaign_baseline_unset
+            ),
             "broker_protection_review_required": bool(zero_sell_material),
             "protection_review_required": not protection_complete,
             "protection_complete": protection_complete,
             "broker_sell_protection": {
-                "assessment_status": "ASSESSED",
+                "assessment_status": (
+                    "ASSESSED" if registry_available else "REGISTRY_UNAVAILABLE"
+                ),
                 "coverage_status": broker_coverage_status,
                 "review_status": broker_review_status,
                 "eligible_position_count": len(material_stop_eligible),
@@ -1761,6 +2170,9 @@ class PositionStrategyRegistry:
                         "retained_core_antal": row["broker_sell_protection"][
                             "retained_core_antal"
                         ],
+                        "campaign_status": (
+                            row.get("position_strategy") or {}
+                        ).get("campaign_status"),
                         "strategy_target_coverage_status": row[
                             "broker_sell_protection"
                         ]["strategy_target_coverage_status"],
@@ -2003,5 +2415,5 @@ class PositionStrategyRegistry:
             "pruned_count": len(pruned_ids),
             "pruned_orderbook_ids": pruned_ids,
             "positions": enriched,
-            "registry": self.health(),
+            "registry": registry_health,
         }

@@ -2,7 +2,12 @@
 
 import secrets
 import threading
+import time
 import webbrowser
+from datetime import date, datetime, timedelta, timezone
+from math import isfinite
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from avanza.entities import StopLossOrderEvent, StopLossTrigger
 from avanza_mcp import avanza_ext, config, courtage, utils
@@ -33,8 +38,11 @@ from avanza_mcp.external.tradingview_session import (
     tradingview_session_status,
 )
 from avanza_mcp.market_data import (
+    broker_payload_orderbook_ids,
     currency_metadata_evidence,
     infer_currency_from_metadata,
+    iso_from_any_timestamp,
+    metadata_from_market_guide_payload,
     order_stock_name,
     orderbook_quote_row,
     payload_to_json_safe,
@@ -76,8 +84,19 @@ from avanza_mcp.records import (
     movers_rows_from_payload,
     normalized_search_rows,
     parse_optional_iso_date,
+    parse_transaction_types,
     position_mcp_dict,
+    stop_loss_order_book_id,
     search_rows_with_market_data,
+    transaction_account_id,
+    transaction_amount,
+    transaction_order_book_id,
+    transaction_price,
+    transaction_side,
+    transaction_trade_date,
+    transaction_trade_day,
+    transaction_volume,
+    transactions_items,
 )
 from avanza_mcp.rendering import (
     account_display_name,
@@ -89,6 +108,8 @@ from avanza_mcp.rendering import (
     format_stop_loss_request,
     normalize_order_side,
     open_order_mcp_dict,
+    open_order_order_book_id,
+    position_order_book_id,
     rows_as_dicts,
 )
 from avanza_mcp.stoploss_rules import validate_valid_until
@@ -100,6 +121,7 @@ from avanza_mcp.strategy_intent import (
     validate_mcp_stoploss_delete_strategy_intent,
     validate_mcp_stoploss_strategy_intent,
 )
+from avanza_mcp.venue_state import assess_us_equity_venue_state, fetch_official_us_venue_evidence
 from avanza_mcp.utils import (
     is_unauthorized_http_error,
     mcp_call_log_line,
@@ -108,15 +130,234 @@ from avanza_mcp.utils import (
     mcp_stock_marker,
     summarize_mcp_result,
 )
-from datetime import date, datetime, timezone
-from typing import Any
-
-
 COURTAGE_MUTATION_LOCK = threading.RLock()
+
+
+def _campaign_cash_withdrawal_source_id(raw: dict[str, Any]) -> str | None:
+    """Recognize one evidenced cash-only shape; never infer cash from no book.
+
+    Account identity and complete raw collection checks remain the caller's
+    responsibility. This deliberately does not classify unknown cash types,
+    security redemptions, or rows with execution/instrument evidence.
+    """
+    if raw.get("type") != "WITHDRAW" or raw.get("backofficeType") != "PARTIAL_REPURCHASE_DATA_CLEARING":
+        return None
+    source_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
+    if not source_id or source_id.lower().startswith("intra-day-") or raw.get("intraday") is not False:
+        return None
+    if raw.get("cancelled") is not False or raw.get("cancelDate") not in (None, ""):
+        return None
+    if transaction_trade_day(raw) is None:
+        return None
+    if str(raw.get("status") or "").upper() not in {"", "BOOKED", "COMPLETED", "SETTLED"}:
+        return None
+    # Inspect raw fields, not permissive numeric normalizers: malformed or zero
+    # execution fields must not be mistaken for absent cash-only evidence.
+    for field in (
+        "orderbook", "orderBookId", "order_book_id", "instrument", "instrumentId",
+        "instrumentName", "isin", "ISIN", "volume", "quantity", "volumeFactor",
+        "price", "priceInTradedCurrency", "priceInTransactionCurrency",
+        "commission", "currencyRate", "noteId", "result", "side",
+        "orderId", "order_id", "orderReference", "orderNumber", "tradeId",
+        "executionId", "stopLossId", "transactionType",
+    ):
+        if raw.get(field) not in (None, ""):
+            return None
+    amount = raw.get("amount")
+    if not isinstance(amount, dict) or amount.get("unitType") != "MONETARY":
+        return None
+    value = amount.get("value")
+    currency = amount.get("unit")
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or not isfinite(value) or value >= 0
+        or not isinstance(currency, str) or len(currency) != 3
+        or not currency.isascii() or not currency.isupper() or not currency.isalpha()
+    ):
+        return None
+    return source_id
 
 
 class CoreBridgeMixin:
     """MCP bridge lifecycle and tool-call dispatch."""
+
+    def verified_campaign_sell_source(
+        self,
+        avanza: Any,
+        *,
+        account_id: str,
+        orderbook_id: str,
+        transition: dict[str, Any],
+        prior_entry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bind a post-fill registry transition to one durable native SELL row.
+
+        The proof is constructed by the authenticated bridge, never accepted as
+        an MCP argument. Incomplete or provisional raw history cannot rebaseline
+        a strategy fingerprint.
+        """
+
+        source_id = str(transition.get("source_transaction_id") or "").strip()
+        source_at = str(transition.get("source_transaction_at") or "").strip()
+        source_antal = transition.get("source_antal")
+        if not source_id or source_id.lower().startswith("intra-day-"):
+            raise ValueError("Campaign transition requires a durable broker SELL ID.")
+        if not source_at or not isinstance(source_antal, (int, float)) or isinstance(source_antal, bool) or source_antal <= 0:
+            raise ValueError("Campaign transition requires an exact broker date and positive Antal.")
+        if str(transition.get("stop_terminal_cause") or "").strip().upper() != "UNKNOWN":
+            raise ValueError("Stop-parent cause is unverified by this broker source; use UNKNOWN.")
+
+        tenant = self.tenant_session_by_id(str(self.active_session_id or ""))
+        if not any(str(account.get("id")) == account_id for account in tenant.accounts):
+            raise ValueError("Account does not belong to the authenticated tenant session.")
+
+        existing = (
+            prior_entry
+            if prior_entry is not None
+            else self.position_strategy_registry.lookup(account_id, orderbook_id)
+        )
+        if not isinstance(existing, dict):
+            raise ValueError("Campaign transition requires an existing reviewed plan.")
+        if str(existing.get("tenant_session_id") or "") != str(self.active_session_id):
+            raise ValueError("Existing campaign tenant does not match the authenticated tenant.")
+        if str(existing.get("source") or "") != "MCP_REVIEWED_CLEAN_SHEET":
+            raise ValueError("Existing campaign has no authenticated MCP review origin.")
+        recorded_at = str(existing.get("updated_at") or "").strip()
+        try:
+            recorded_datetime = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("Existing campaign has no system-recorded review anchor.") from exc
+        if recorded_datetime.tzinfo is None:
+            raise ValueError("Existing campaign review anchor must be timezone-aware.")
+        scan_anchor = recorded_datetime
+        supplied_snapshot_at = existing.get("source_snapshot_at")
+        if supplied_snapshot_at:
+            try:
+                snapshot_datetime = datetime.fromisoformat(
+                    str(supplied_snapshot_at).replace("Z", "+00:00")
+                )
+            except ValueError as exc:
+                raise ValueError("Prior source snapshot time is not parseable.") from exc
+            if snapshot_datetime.tzinfo is None or snapshot_datetime > recorded_datetime:
+                raise ValueError("Prior source snapshot is not a valid review anchor.")
+            # The caller-supplied time may widen the scan, never narrow it.
+            scan_anchor = min(scan_anchor, snapshot_datetime)
+        stockholm = ZoneInfo("Europe/Stockholm")
+        # Legacy plans did not store the bridge's pre-write broker capture time.
+        # Include the entire preceding broker-local day so a midnight crossing
+        # between capture and registry write cannot hide an offsetting fill.
+        anchor_day = min(
+            scan_anchor.astimezone(stockholm).date(),
+            recorded_datetime.astimezone(stockholm).date() - timedelta(days=1),
+        )
+        max_elements = 10000
+        payload = avanza.get_transactions_details(
+            transaction_details_types=parse_transaction_types(
+                ["BUY", "SELL", "DIVIDEND", "WITHDRAW", "DEPOSIT", "UNKNOWN"]
+            ),
+            transactions_from=anchor_day,
+            transactions_to=None,
+            isin=None,
+            max_elements=max_elements,
+        )
+        safe_payload = payload_to_json_safe(payload)
+        if isinstance(safe_payload, dict):
+            raw_collection = safe_payload.get("transactions", safe_payload.get("items"))
+            if not isinstance(raw_collection, list):
+                raise ValueError("Native transaction chronology has no raw item collection.")
+            if "hasMore" in safe_payload and safe_payload["hasMore"] is not False:
+                raise ValueError("Complete intervening BUY/SELL chronology is paginated or ambiguous.")
+            if safe_payload.get("nextPage") not in (None, "", False) or safe_payload.get("nextCursor") not in (None, "", False):
+                raise ValueError("Complete intervening BUY/SELL chronology is paginated.")
+            for total_key in ("totalCount", "totalElements"):
+                if total_key not in safe_payload:
+                    continue
+                if isinstance(safe_payload[total_key], bool):
+                    raise ValueError("Native transaction total is ambiguous.")
+                try:
+                    total_rows = int(safe_payload[total_key])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Native transaction total is ambiguous.") from exc
+                if total_rows != len(raw_collection):
+                    raise ValueError("Complete intervening BUY/SELL chronology is truncated.")
+        elif isinstance(safe_payload, list):
+            raw_collection = safe_payload
+        else:
+            raise ValueError("Native transaction chronology payload is unavailable.")
+        raw_items, _first_date = transactions_items(safe_payload)
+        if len(raw_items) != len(raw_collection):
+            raise ValueError("Native transaction chronology contains unparseable rows.")
+        if len(raw_items) >= max_elements:
+            raise ValueError("Complete intervening BUY/SELL chronology is truncated.")
+        intervening: list[dict[str, Any]] = []
+        excluded_cash_source_ids: list[str] = []
+        for raw in raw_items:
+            raw_account = transaction_account_id(raw)
+            raw_book = transaction_order_book_id(raw)
+            if not raw_account:
+                raise ValueError("Broker chronology contains a transaction without exact account ID.")
+            if raw_account != account_id:
+                continue
+            if not raw_book:
+                cash_source_id = _campaign_cash_withdrawal_source_id(raw)
+                if cash_source_id is not None:
+                    excluded_cash_source_ids.append(cash_source_id)
+                    continue
+                raise ValueError("Broker chronology contains a same-account transaction without orderbook ID.")
+            if raw_book != orderbook_id:
+                continue
+            trade_day = transaction_trade_day(raw)
+            if trade_day is None:
+                raise ValueError("Broker chronology contains an unparseable same-book trade date.")
+            if trade_day < anchor_day:
+                continue
+            if transaction_side(raw) not in {"BUY", "SELL"}:
+                raise ValueError("Broker chronology contains an unclassified same-book execution.")
+            raw_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
+            raw_status = str(raw.get("status") or "").strip().upper()
+            if not raw_id or raw_id.lower().startswith("intra-day-") or raw.get("intraday") is True:
+                raise ValueError("Intervening broker execution lacks a durable transaction ID.")
+            if raw_status and raw_status not in {"FILLED", "EXECUTED", "SETTLED", "BOOKED", "COMPLETED"}:
+                raise ValueError("Intervening broker row lacks confirmed execution status.")
+            if (
+                transaction_volume(raw) == 0
+                or not transaction_price(raw)
+                or not transaction_amount(raw)
+            ):
+                raise ValueError("Intervening broker row lacks execution economics.")
+            intervening.append(raw)
+        if len(intervening) != 1:
+            raise ValueError("MULTI_FILL_TRANSITION_REQUIRED: exactly one intervening SELL is supported.")
+        raw = intervening[0]
+        raw_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
+        if raw_id != source_id:
+            raise ValueError("Durable broker SELL source ID must match the sole intervening transaction.")
+        if transaction_trade_day(raw) <= recorded_datetime.astimezone(stockholm).date():
+            raise ValueError("Same-day broker chronology cannot prove pre/post execution order.")
+        if (
+            transaction_account_id(raw) != account_id
+            or transaction_order_book_id(raw) != orderbook_id
+            or transaction_side(raw) != "SELL"
+            or transaction_trade_date(raw) != source_at
+            or abs(transaction_volume(raw)) != float(source_antal)
+        ):
+            raise ValueError("Broker SELL source does not match the exact account, book, date and Antal.")
+        return {
+            "transaction_id": source_id,
+            "tenant_session_id": str(self.active_session_id),
+            "account_id": account_id,
+            "orderbook_id": orderbook_id,
+            "executed_at": source_at,
+            "antal": float(source_antal),
+            "durable": True,
+            "chronology_complete": True,
+            "chronology_anchor": recorded_at,
+            "intervening_source_ids": [source_id],
+            "excluded_cash_source_ids": excluded_cash_source_ids,
+            "source_price": transaction_price(raw),
+            "source_amount": transaction_amount(raw),
+        }
+
     def ensure_mcp_bridge_health(self) -> None:
         if self.mcp_server is None:
             return
@@ -169,8 +410,18 @@ class CoreBridgeMixin:
                     return order_stock_name(item) or marker
         return marker
 
-    def mcp_status_payload(self) -> dict[str, Any]:
-        account = self.account_by_id(self.selected_account_id or "") if self.selected_account_id else None
+    def mcp_status_payload(self, *, account_id: str | None = None) -> dict[str, Any]:
+        target_account_id = str(account_id or self.selected_account_id or "").strip()
+        account = self.account_by_id(target_account_id) if target_account_id else None
+        if account_id and account is None:
+            raise ValueError("Account does not belong to the requested login session.")
+        live_authorized = self.account_live_trading_authorized(target_account_id)
+        authorization = self.live_authorization_status()
+        authorization.update({
+            "selected_account_id": target_account_id or None,
+            "selected_account_name": account_display_name(account) if account else None,
+            "live_trading": live_authorized,
+        })
         catalog = mcp_tools_catalog()
         available_tools = sorted(
             tool.get("name", "")
@@ -217,7 +468,8 @@ class CoreBridgeMixin:
                 "session_id": context.session_id,
                 "label": context.label,
                 "active": context.session_id == self.active_session_id,
-                "live_trading_authorized": context.session_id in self.live_trading_authorized_session_ids,
+                "authorized_account_ids": [row["account_id"] for row in authorization["authorized_accounts"]
+                                           if row["tenant_session_id"] == context.session_id],
                 "accounts_loaded": len(context.accounts),
                 "selected_account_id": context.selected_account_id,
                 "selected_account_name": (
@@ -240,14 +492,18 @@ class CoreBridgeMixin:
             "read_write_enabled": self.mcp_write_enabled,
             "paper_trading": True,
             "paper_trading_enabled": self.paper_mode_enabled,
-            "live_trading_allowed_for_this_session": self.live_trading_allowed_for_session,
-            "selected_account_id": self.selected_account_id,
+            "live_trading_allowed_for_this_session": live_authorized,
+            "live_trading_allowed_for_account": live_authorized,
+            "live_authorization": authorization,
+            "authorization_scope": "ACCOUNT",
+            "selected_account_id": target_account_id or None,
             "selected_account_name": account_display_name(account) if isinstance(account, dict) else None,
             "account_type": str(account.get("type", "") or "") if isinstance(account, dict) else None,
             "accounts_loaded": len(self.accounts),
             "poll_interval_seconds": LIVE_REFRESH_SECONDS,
             "available_tools": available_tools,
             "contract_features": {
+                "account_live_authorization": True,
                 "tenant_session_scope": "tenant_session_id" in transaction_properties,
                 "transactions_include_raw": "include_raw" in transaction_properties,
                 "live_stop_strategy_metadata": live_stop_metadata_enforced,
@@ -276,15 +532,15 @@ class CoreBridgeMixin:
             },
             "can_read_quotes": True,
             "can_place_paper_orders": True,
-            "can_place_live_orders": bool(self.mcp_write_enabled and self.live_trading_allowed_for_session),
-            "can_cancel_live_orders": bool(self.mcp_write_enabled and self.live_trading_allowed_for_session),
+            "can_place_live_orders": bool(not self.paper_mode_enabled and self.mcp_write_enabled and live_authorized),
+            "can_cancel_live_orders": bool(not self.paper_mode_enabled and self.mcp_write_enabled and live_authorized),
             "active_session_id": self.active_session_id,
             "sessions_loaded": len(self.tenant_sessions),
             "sessions": sessions,
             "warning": (
-                "Live mutation tools are enabled for this session. Use with extreme caution."
-                if (self.mcp_write_enabled and self.live_trading_allowed_for_session)
-                else "MCP R/W is enabled but live mutation is still blocked until explicitly authorized."
+                "Live mutation tools are enabled for this account. Use with extreme caution."
+                if (not self.paper_mode_enabled and self.mcp_write_enabled and live_authorized)
+                else "MCP R/W is enabled but live mutation is blocked by paper mode or missing account authorization."
                 if self.mcp_write_enabled
                 else ""
             ),
@@ -311,6 +567,8 @@ class CoreBridgeMixin:
                     "accounts_loaded": len(context.accounts),
                     "selected_account_id": context.selected_account_id,
                     "selected_account_name": account_display_name(active_account or {}) if active_account else None,
+                    "authorized_account_ids": [str(account.get("id")) for account in context.accounts
+                                               if self.account_live_trading_authorized(str(account.get("id")), tenant_session_id=context.session_id)],
                     "auth_valid": bool(context.auth_valid),
                     "auth_error": str(context.auth_error or ""),
                 }
@@ -336,14 +594,13 @@ class CoreBridgeMixin:
             _ = self.tenant_session_by_id(requested_session_id)
             return requested_session_id
         if requested_account_id:
-            if tool in {"avanza_courtage_class_get", "avanza_courtage_class_set"}:
-                matching_sessions = [
-                    context.session_id
-                    for context in self.tenant_sessions.values()
-                    if any(str(account.get("id")) == requested_account_id for account in context.accounts)
-                ]
-                if len(matching_sessions) > 1:
-                    raise ValueError("Account appears in multiple sessions; supply tenant_session_id explicitly.")
+            matching_sessions = [
+                context.session_id
+                for context in self.tenant_sessions.values()
+                if any(str(account.get("id")) == requested_account_id for account in context.accounts)
+            ]
+            if len(matching_sessions) > 1:
+                raise ValueError("Account appears in multiple sessions; supply tenant_session_id explicitly.")
             match = self.tenant_session_for_account(requested_account_id)
             if match is not None:
                 return match.session_id
@@ -529,15 +786,17 @@ class CoreBridgeMixin:
         if announce:
             self.write_mcp_log("[yellow]MCP disabled.[/yellow]")
 
-    def require_mcp_write(self, confirmed: bool) -> None:
+    def require_mcp_write(self, confirmed: bool, *, account_id: str) -> None:
         if not confirmed:
             return
         if not self.mcp_write_enabled:
             raise PermissionError("TUI MCP mode is read-only. Enable R/W in the TUI for live mutations.")
-        if not self.live_trading_allowed_for_session:
+        if not self.account_live_trading_authorized(account_id):
             raise PermissionError(
-                "Live trading is blocked for this MCP session. Explicitly authorize live mode first."
+                "Live trading is blocked for this account. Explicitly authorize the exact account first."
             )
+        if self.paper_mode_enabled:
+            raise PermissionError("Disable paper mode before making live Avanza mutations.")
 
     def require_mcp_metadata_write(self, confirmed: bool) -> None:
         if confirmed and not self.mcp_write_enabled:
@@ -583,30 +842,78 @@ class CoreBridgeMixin:
         *,
         refresh: bool = True,
         prune_stale: bool = False,
+        orderbook_ids: list[str] | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
-        """Refresh and audit the complete tracked state for one exact account."""
+        """Audit exact account exposure, optionally restricted to instruments."""
 
+        started = time.monotonic()
+        selected_ids = set(orderbook_ids) if orderbook_ids is not None else None
+        if selected_ids is not None and (not selected_ids or prune_stale):
+            raise ValueError("A scoped audit requires non-empty IDs and cannot prune plans.")
+        snapshot, context = self.account_snapshot_for_cache(account_id)
+        if context is not None and not context.auth_valid:
+            raise RuntimeError("Tenant session authentication is expired; refresh the session before auditing.")
+        before = {
+            "portfolio": snapshot.portfolio_refreshed_at,
+            "stoplosses": snapshot.stoploss_refreshed_at,
+            "open_orders": snapshot.open_orders_refreshed_at,
+        }
+        timings: dict[str, float] = {}
+        read_started = time.monotonic()
         _portfolio, position_items = self.filtered_portfolio_items(
             avanza,
             account_id,
             refresh=refresh,
         )
+        position_sections = ("withOrderbook", "withoutOrderbook")
+        if not any(isinstance(_portfolio.get(section), list) for section in position_sections) or any(
+            section in _portfolio and not isinstance(_portfolio[section], list)
+            for section in position_sections
+        ):
+            raise RuntimeError("Portfolio response has no valid position collections; audit unavailable.")
+        timings["portfolio"] = round((time.monotonic() - read_started) * 1000, 3)
+        read_started = time.monotonic()
         stop_items = self.filtered_stoploss_items(
             avanza,
             account_id,
             refresh=refresh,
         )
+        timings["stoplosses"] = round((time.monotonic() - read_started) * 1000, 3)
+        read_started = time.monotonic()
         _orders_payload, open_order_items = self.filtered_open_order_items(
             avanza,
             account_id,
             refresh=refresh,
             require_raw=True,
         )
+        timings["open_orders"] = round((time.monotonic() - read_started) * 1000, 3)
+        account_counts = {
+            "portfolio": len(position_items), "stoplosses": len(stop_items),
+            "open_orders": len(open_order_items),
+        }
+        metadata_stop_items = stop_items
+        if selected_ids is not None:
+            position_items = [item for item in position_items if position_order_book_id(item) in selected_ids]
+            stop_items = [item for item in stop_items if stop_loss_order_book_id(item) in selected_ids]
+            open_order_items = [item for item in open_order_items if open_order_order_book_id(item) in selected_ids]
+            # A live stop ID rebound to another instrument still invalidates
+            # the originally reviewed identity; it must not vanish in a filter.
+            scoped_metadata_stop_items = []
+            for item in metadata_stop_items:
+                if stop_loss_order_book_id(item) in selected_ids:
+                    scoped_metadata_stop_items.append(item)
+                    continue
+                entry = self.stoploss_strategy_registry.lookup(account_id, str(item.get("id") or item.get("stopLossId") or ""))
+                if isinstance(entry, dict) and str(entry.get("orderbook_id") or "") in selected_ids:
+                    scoped_metadata_stop_items.append(item)
+            metadata_stop_items = scoped_metadata_stop_items
         positions = [
             position_mcp_dict(item, self.realtime_status_for_position(item))
             for item in position_items
         ]
-        stoplosses = [self.stoploss_mcp_row(item) for item in stop_items]
+        metadata_stop_rows = {id(item): self.stoploss_mcp_row(item) for item in metadata_stop_items}
+        stoplosses = [metadata_stop_rows[id(item)] for item in stop_items]
         active_stoplosses = [
             row
             for row in stoplosses
@@ -622,7 +929,7 @@ class CoreBridgeMixin:
         }
         stop_errors = [
             row
-            for row in stoplosses
+            for row in metadata_stop_rows.values()
             if str(row.get("status") or "").strip().upper() in failed_statuses
         ]
         order_errors = [
@@ -636,6 +943,7 @@ class CoreBridgeMixin:
             active_stoplosses,
             open_orders,
             prune_stale=prune_stale,
+            orderbook_ids=orderbook_ids,
         )
         event_protection_screen = build_event_protection_screen(
             positions,
@@ -643,7 +951,9 @@ class CoreBridgeMixin:
         )
         stoploss_strategy = self.stoploss_strategy_summary(
             account_id,
-            active_stoplosses,
+            [row for row in metadata_stop_rows.values()
+             if str(row.get("status") or "").strip().upper() == "ACTIVE"],
+            orderbook_ids=orderbook_ids,
         )
         complete = bool(
             position_strategy["complete"] and stoploss_strategy["complete"]
@@ -656,12 +966,43 @@ class CoreBridgeMixin:
             and not stop_errors
             and not order_errors
         )
-        return {
+        # Filtered success is not a whole-account checkpoint. Explicit cached
+        # monitoring never earns fresh governance eligibility, even on a miss.
+        account_checkpoint = selected_ids is None and refresh
+        captured_at = datetime.now(timezone.utc)
+        snapshot, _context = self.account_snapshot_for_cache(account_id)
+        after = {
+            "portfolio": snapshot.portfolio_refreshed_at,
+            "stoplosses": snapshot.stoploss_refreshed_at,
+            "open_orders": snapshot.open_orders_refreshed_at,
+        }
+        scoped_counts = {
+            "portfolio": len(position_items), "stoplosses": len(stop_items),
+            "open_orders": len(open_order_items),
+        }
+        sources = {}
+        for name, stamp in after.items():
+            aware = stamp.replace(tzinfo=timezone.utc) if stamp and stamp.tzinfo is None else stamp
+            sources[name] = {
+                "available": True,
+                "as_of": aware.isoformat() if aware else None,
+                "age_ms": max(0, round((captured_at - aware).total_seconds() * 1000)) if aware else None,
+                "from_cache": bool(not refresh and stamp is not None and stamp == before[name]),
+                "account_row_count": account_counts[name],
+                "returned_row_count": scoped_counts[name],
+            }
+        result = {
             "account_id": account_id,
+            "audit_scope": "ACCOUNT" if selected_ids is None else "INSTRUMENT",
+            "requested_orderbook_ids": list(orderbook_ids) if orderbook_ids is not None else None,
+            "refresh_requested": refresh,
+            "account_audit_complete": complete if account_checkpoint else None,
+            "scoped_complete": complete,
+            "scoped_governance_complete": governance_complete,
             "complete": complete,
             "review_required": not complete,
-            "governance_complete": governance_complete,
-            "governance_review_eligible": governance_complete,
+            "governance_complete": governance_complete if account_checkpoint else False,
+            "governance_review_eligible": bool(account_checkpoint and governance_complete),
             "position_strategy": position_strategy,
             "event_protection_screen": event_protection_screen,
             "stoploss_strategy": stoploss_strategy,
@@ -670,7 +1011,56 @@ class CoreBridgeMixin:
             "order_error_count": len(order_errors),
             "stop_errors": stop_errors,
             "order_errors": order_errors,
+            "sources": sources,
+            "compact": compact,
+            "snapshot_atomic": False,
         }
+        if compact:
+            result["position_strategy"] = self.compact_position_audit_summary(position_strategy)
+        timings["total"] = round((time.monotonic() - started) * 1000, 3)
+        result["timings_ms"] = timings
+        return result
+
+    @staticmethod
+    def compact_position_audit_summary(summary: dict[str, Any]) -> dict[str, Any]:
+        """Keep canonical findings once instead of repeating position projections."""
+        compact = dict(summary)
+        compact.pop("zero_sell_material_positions", None)
+        coverage = summary.get("broker_sell_protection")
+        if isinstance(coverage, dict):
+            compact["broker_sell_protection"] = {
+                key: value for key, value in coverage.items()
+                if not isinstance(value, list)
+            }
+        compact["positions"] = [
+            {key: value for key, value in row.items()
+             if key != "recorded_live_state" or row.get("position_strategy_mismatches")}
+            for row in summary.get("positions", [])
+        ]
+        return compact
+
+    @staticmethod
+    def position_audit_orderbook_ids(arguments: dict[str, Any]) -> list[str] | None:
+        if "orderbook_id" in arguments and "orderbook_ids" in arguments:
+            raise ValueError("Use orderbook_id or orderbook_ids, not both.")
+        if "orderbook_id" in arguments:
+            values = [arguments["orderbook_id"]]
+        elif "orderbook_ids" in arguments:
+            values = arguments["orderbook_ids"]
+        else:
+            return None
+        if not isinstance(values, list) or not 1 <= len(values) <= 100:
+            raise ValueError("orderbook_ids must contain 1-100 instrument IDs.")
+        ids: list[str] = []
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError("Every orderbook ID must be a string or positive integer.")
+            text = str(value).strip()
+            if not text or len(text) > 128 or any(char.isspace() for char in text) or isinstance(value, int) and value <= 0:
+                raise ValueError("Every orderbook ID must be non-empty and at most 128 characters.")
+            if text not in ids:
+                ids.append(text)
+        return ids
 
     def handle_mcp_tool_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         marker = self.mcp_stock_marker_for_call(arguments)
@@ -710,6 +1100,22 @@ class CoreBridgeMixin:
             }
 
     def execute_mcp_tool(self, tool: str, arguments: dict[str, Any]) -> Any:
+        if tool == "avanza_instrument_chart_bundle":
+            include_private = bool(arguments.get("include_private_markers", False))
+            session_id = str(arguments.get("tenant_session_id") or "").strip() or None
+            account_id = str(arguments.get("account_id") or "").strip() or None
+            if include_private and (not session_id or not account_id):
+                raise ValueError("Private markers require explicit account_id and tenant_session_id.")
+            if session_id:
+                context = self.tenant_session_by_id(session_id)
+                if account_id and not any(str(account.get("id")) == account_id for account in context.accounts):
+                    raise ValueError("Account does not belong to the requested tenant session.")
+            with self.temporary_tenant_scope(session_id):
+                return self.instrument_chart_bundle_snapshot(
+                    orderbook_id=arguments.get("orderbook_id"), tv_symbol=arguments.get("tv_symbol"),
+                    period=arguments.get("period", "ONE_MONTH"), resolution=arguments.get("resolution", "DAY"),
+                    include_private_markers=include_private, account_id=account_id, tenant_session_id=session_id,
+                )
         if tool == "avanza_sessions":
             return self.tenant_sessions_payload()
 
@@ -730,51 +1136,62 @@ class CoreBridgeMixin:
             if tool in TENANT_SESSION_SCOPED_TOOLS
             else None
         )
-        with self.temporary_tenant_scope(session_scope_id):
-            if tool in {"avanza_status", "avanza_capabilities"}:
-                return self.mcp_status_payload()
-            try:
-                return self._execute_mcp_tool_inner(tool, arguments)
-            except Exception as exc:
-                if session_scope_id and is_unauthorized_http_error(exc):
-                    self.mark_tenant_session_auth_expired_if_confirmed(session_scope_id, exc)
-                raise
+        try:
+            with self.temporary_tenant_scope(session_scope_id):
+                if tool in {"avanza_status", "avanza_capabilities"}:
+                    return self.mcp_status_payload(account_id=arguments.get("account_id"))
+                try:
+                    return self._execute_mcp_tool_inner(tool, arguments)
+                except Exception as exc:
+                    if session_scope_id and is_unauthorized_http_error(exc):
+                        self.mark_tenant_session_auth_expired_if_confirmed(session_scope_id, exc)
+                    raise
+        finally:
+            if tool in {"avanza_live_session_authorize", "avanza_live_session_revoke"}:
+                # Publish the restored UI context, not a temporary MCP tenant.
+                self.on_state_changed("mcp_status")
 
     def _execute_mcp_tool_inner(self, tool: str, arguments: dict[str, Any]) -> Any:
         avanza = self.require_connection()
         account_id = str(arguments.get("account_id") or self.selected_account_id or "")
+        if "confirm" in arguments and not isinstance(arguments["confirm"], bool):
+            raise ValueError("confirm must be a boolean.")
 
         if tool == "avanza_live_session_authorize":
-            acknowledge = bool(arguments.get("acknowledge", False))
+            acknowledge = arguments.get("acknowledge") is True
             reason = str(arguments.get("reason", "") or "").strip() or None
             if not acknowledge:
-                raise PermissionError("Set acknowledge=true to explicitly authorize live trading for this active session.")
+                raise PermissionError("Set acknowledge=true to explicitly authorize live trading for this account.")
             if not self.mcp_write_enabled:
                 raise PermissionError("Enable MCP R/W mode in the TUI before authorizing live trading.")
-            self.live_trading_allowed_for_session = True
-            if not self.live_trading_allowed_for_session:
-                raise PermissionError("No active tenant session to authorize. Log in / select a session first.")
-            self.write_mcp_log("[yellow]Live mutation mode authorized for this session.[/yellow]")
+            self.set_account_live_authorization(True, account_id=account_id)
+            self.write_mcp_log("[yellow]Live mutation mode authorized for this account.[/yellow]")
             self.record_event(
                 "mcp",
                 "live_session_authorized",
-                {"reason": reason, "session_id": self.active_session_id},
+                {"reason": reason, "session_id": self.active_session_id, "account_id": account_id},
             )
             return {
                 "ok": True,
-                "live_trading_allowed_for_this_session": self.live_trading_allowed_for_session,
+                "live_trading_allowed_for_this_session": self.account_live_trading_authorized(account_id),
+                "account_id": account_id,
+                "tenant_session_id": self.active_session_id,
+                "authorization_scope": "ACCOUNT",
                 "read_write_enabled": self.mcp_write_enabled,
-                "warning": "Live mutation tools are now enabled for this active session.",
+                "warning": "This account is authorized. Live mutations still require paper mode off and confirm=true.",
                 "reason": reason,
             }
 
         if tool == "avanza_live_session_revoke":
-            self.live_trading_allowed_for_session = False
-            self.write_mcp_log("[green]Live mutation mode revoked. MCP is paper-safe again.[/green]")
-            self.record_event("mcp", "live_session_revoked", {})
+            self.set_account_live_authorization(False, account_id=account_id)
+            self.write_mcp_log("[green]Live mutation mode revoked for this account.[/green]")
+            self.record_event("mcp", "live_session_revoked", {"account_id": account_id, "session_id": self.active_session_id})
             return {
                 "ok": True,
                 "live_trading_allowed_for_this_session": False,
+                "account_id": account_id,
+                "tenant_session_id": self.active_session_id,
+                "authorization_scope": "ACCOUNT",
                 "read_write_enabled": self.mcp_write_enabled,
             }
 
@@ -851,7 +1268,7 @@ class CoreBridgeMixin:
                 if not confirmed:
                     return {"ok": True, "dry_run": True, **preview}
 
-                self.require_mcp_write(True)
+                self.require_mcp_write(True, account_id=requested_account_id)
                 if self.paper_mode_enabled:
                     raise PermissionError("Disable paper mode before changing a live Avanza courtage class.")
                 if before["derivative_order_exists"]:
@@ -1451,13 +1868,18 @@ class CoreBridgeMixin:
             }
 
         if tool == "avanza_position_strategy_audit":
+            for option in ("refresh", "compact"):
+                if option in arguments and not isinstance(arguments[option], bool):
+                    raise ValueError(f"{option} must be a boolean.")
             return {
                 "broker_mutation": False,
                 "tenant_session_id": self.active_session_id,
                 **self.position_strategy_live_snapshot(
                     avanza,
                     account_id,
-                    refresh=True,
+                    refresh=arguments.get("refresh", True),
+                    orderbook_ids=self.position_audit_orderbook_ids(arguments),
+                    compact=arguments.get("compact", False),
                 ),
             }
 
@@ -1494,6 +1916,9 @@ class CoreBridgeMixin:
             }
             candidates: list[dict[str, Any]] = []
             previews: list[dict[str, Any]] = []
+            transition_prior_entries: dict[str, dict[str, Any]] = {}
+            transition_requests: dict[str, dict[str, Any]] = {}
+            transition_proofs: dict[str, dict[str, Any]] = {}
             seen_orderbooks: set[str] = set()
             live_fields = (
                 "account_id",
@@ -1610,6 +2035,24 @@ class CoreBridgeMixin:
                         )
                     ),
                 }
+                transition = requested.get("campaign_transition")
+                if transition is not None:
+                    if not isinstance(transition, dict):
+                        raise ValueError(f"items[{index}].campaign_transition must be an object.")
+                    prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id)
+                    if not isinstance(prior_entry, dict):
+                        raise ValueError("Campaign transition requires an existing reviewed plan.")
+                    transition_prior_entries[orderbook_id] = prior_entry
+                    transition_requests[orderbook_id] = transition
+                    candidate["campaign_transition"] = transition
+                    candidate["verified_sell_source"] = self.verified_campaign_sell_source(
+                        avanza,
+                        account_id=account_id,
+                        orderbook_id=orderbook_id,
+                        transition=transition,
+                        prior_entry=prior_entry,
+                    )
+                    transition_proofs[orderbook_id] = candidate["verified_sell_source"]
                 candidates.append(candidate)
                 previews.append(
                     {
@@ -1653,6 +2096,16 @@ class CoreBridgeMixin:
                                 False,
                             )
                         ),
+                        "campaign_transition_id": (
+                            transition.get("transition_id")
+                            if isinstance(transition, dict)
+                            else None
+                        ),
+                        "verified_sell_source_id": (
+                            candidate["verified_sell_source"]["transaction_id"]
+                            if isinstance(transition, dict)
+                            else None
+                        ),
                     }
                 )
 
@@ -1677,20 +2130,91 @@ class CoreBridgeMixin:
                 candidates,
                 source="MCP_REVIEWED_CLEAN_SHEET",
             )
-            post_audit = self.position_strategy_live_snapshot(
-                avanza,
-                account_id,
-                refresh=True,
-                prune_stale=bool(arguments.get("prune_stale", False)),
+            try:
+                post_audit = self.position_strategy_live_snapshot(
+                    avanza,
+                    account_id,
+                    refresh=True,
+                    prune_stale=bool(arguments.get("prune_stale", False)),
+                )
+            except Exception as exc:
+                # The registry write already committed. Return this fact even if
+                # broker readback fails, so callers resolve state instead of retrying.
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "broker_mutation": False,
+                    "account_id": account_id,
+                    "registered_count": len(entries),
+                    "registry_write_committed": True,
+                    "campaign_transition_readback_confirmed": False,
+                    "post_audit_available": False,
+                    "post_audit_error": str(exc),
+                }
+            audited_rows = {
+                str(row.get("orderbook_id")): row
+                for row in post_audit.get("position_strategy", {}).get("positions", [])
+                if isinstance(row, dict)
+            }
+            transition_readback = []
+            for preview in previews:
+                transition_id = preview.get("campaign_transition_id")
+                if transition_id is None:
+                    continue
+                orderbook_id = str(preview["orderbook_id"])
+                recorded = (
+                    audited_rows.get(orderbook_id, {}).get(
+                        "latest_campaign_transition"
+                    )
+                    or {}
+                )
+                registry_confirmed = (
+                    recorded.get("transition_id") == transition_id
+                    and recorded.get("source_transaction_id")
+                    == preview["verified_sell_source_id"]
+                )
+                try:
+                    post_write_proof = self.verified_campaign_sell_source(
+                        avanza,
+                        account_id=account_id,
+                        orderbook_id=orderbook_id,
+                        transition=transition_requests[orderbook_id],
+                        prior_entry=transition_prior_entries[orderbook_id],
+                    )
+                    chronology_confirmed = (
+                        post_write_proof == transition_proofs[orderbook_id]
+                    )
+                    chronology_error = None if chronology_confirmed else "Broker chronology changed after the registry write."
+                except Exception as exc:
+                    chronology_confirmed = False
+                    chronology_error = str(exc)
+                transition_readback.append(
+                    {
+                        "account_id": account_id,
+                        "orderbook_id": orderbook_id,
+                        "transition_id": transition_id,
+                        "source_transaction_id": preview["verified_sell_source_id"],
+                        "registry_confirmed": registry_confirmed,
+                        "chronology_readback_confirmed": chronology_confirmed,
+                        "chronology_readback_error": chronology_error,
+                        "confirmed": registry_confirmed and chronology_confirmed,
+                    }
+                )
+            transition_readback_confirmed = all(
+                row["confirmed"] for row in transition_readback
             )
             return {
-                "ok": bool(post_audit["complete"]),
+                **post_audit,
+                "ok": bool(post_audit["complete"] and transition_readback_confirmed),
                 "dry_run": False,
                 "broker_mutation": False,
                 "account_id": account_id,
                 "registered_count": len(entries),
+                "registry_write_committed": True,
+                "campaign_transition_readback": transition_readback,
+                "campaign_transition_readback_confirmed": transition_readback_confirmed,
+                "post_audit_available": True,
                 "prune_stale": bool(arguments.get("prune_stale", False)),
-                **post_audit,
             }
 
         if tool == "avanza_open_orders":
@@ -1795,9 +2319,10 @@ class CoreBridgeMixin:
                 "account_id": account_id,
                 "read_write": self.mcp_write_enabled,
                 "paper_trading": self.paper_mode_enabled,
-                "live_trading_allowed_for_this_session": self.live_trading_allowed_for_session,
+                "live_trading_allowed_for_this_session": self.account_live_trading_authorized(account_id),
+                "live_trading_allowed_for_account": self.account_live_trading_authorized(account_id),
                 "poll_interval_seconds": LIVE_REFRESH_SECONDS,
-                "capabilities": self.mcp_status_payload(),
+                "capabilities": self.mcp_status_payload(account_id=account_id),
                 "portfolio": self.portfolio_snapshot(
                     avanza,
                     account_id,
@@ -1896,6 +2421,235 @@ class CoreBridgeMixin:
                 transactions_to=parse_optional_iso_date(arguments.get("transactions_to") or arguments.get("to") or arguments.get("date"), label="transactions_to"),
                 include_raw_orders=bool(arguments.get("include_raw", True)),
             )
+
+        if tool == "avanza_venue_state":
+            tenant_session_id = str(arguments.get("tenant_session_id") or arguments.get("session_id") or "").strip()
+            exact_account_id = str(arguments.get("account_id") or "").strip()
+            orderbook_id = str(arguments.get("orderbook_id") or "").strip()
+            if not tenant_session_id or not exact_account_id or not orderbook_id:
+                raise ValueError("Venue evidence requires explicit tenant_session_id, account_id and orderbook_id.")
+            if tenant_session_id != str(self.active_session_id or ""):
+                raise ValueError("Venue tenant scope does not match the authenticated session.")
+            tenant = self.tenant_session_by_id(tenant_session_id)
+            if not any(str(account.get("id")) == exact_account_id for account in tenant.accounts):
+                raise ValueError("Venue account does not belong to the authenticated tenant session.")
+            payload = self.quote_payload_for_order_book(orderbook_id, refresh=bool(arguments.get("refresh", True)))
+            raw_quote = payload.get("quote") if isinstance(payload, dict) and isinstance(payload.get("quote"), dict) else payload
+            raw_quote = raw_quote if isinstance(raw_quote, dict) else {}
+            quote = orderbook_quote_row(orderbook_id, payload)
+            quote_ids = broker_payload_orderbook_ids(payload)
+            quote_identity_conflict = any(value != orderbook_id for value in quote_ids)
+            quote_identity_exact = bool(quote_ids) and not quote_identity_conflict
+            try:
+                guide_payload = payload_to_json_safe(
+                    avanza_ext.avanza_private_get(
+                        avanza,
+                        f"/_api/market-guide/stock/{orderbook_id}",
+                        options={},
+                    )
+                )
+            except Exception:
+                guide_payload = None
+            guide_ids = broker_payload_orderbook_ids(guide_payload)
+            guide_identity_conflict = any(value != orderbook_id for value in guide_ids)
+            guide_identity_exact = bool(guide_ids) and not guide_identity_conflict
+            guide_metadata = (
+                metadata_from_market_guide_payload(orderbook_id, guide_payload)
+                if guide_identity_exact and isinstance(guide_payload, dict)
+                else {}
+            )
+
+            def canonical_market(value: Any) -> str:
+                raw = str(value or "").strip().upper()
+                if raw in {
+                    "NASDAQ", "NASDAQ GLOBAL SELECT MARKET", "NASDAQ GLOBAL MARKET",
+                    "NASDAQ CAPITAL MARKET", "NASDAQ STOCK MARKET",
+                }:
+                    return "NASDAQ"
+                if raw in {"NYSE", "NEW YORK STOCK EXCHANGE"}:
+                    return "NYSE"
+                return raw
+
+            quote_symbol = str(quote.get("ticker") or "").strip().upper() if quote_identity_exact else ""
+            guide_symbol = str(guide_metadata.get("ticker") or "").strip().upper()
+            quote_market = canonical_market(quote.get("market")) if quote_identity_exact else ""
+            guide_market = canonical_market(guide_metadata.get("market"))
+            identity_conflict = (
+                quote_identity_conflict
+                or guide_identity_conflict
+                or bool(quote_symbol and guide_symbol and quote_symbol != guide_symbol)
+                or bool(quote_market and guide_market and quote_market != guide_market)
+            )
+            symbol = "" if identity_conflict else quote_symbol or guide_symbol
+            market = "" if identity_conflict else quote_market or guide_market
+            raw_updated = raw_quote.get("updated")
+            if raw_updated is None and isinstance(payload, dict):
+                raw_updated = payload.get("updated")
+            if raw_updated is None:
+                raw_updated = raw_quote.get("timeOfLast") or (payload.get("timeOfLast") if isinstance(payload, dict) else None)
+            broker_as_of = iso_from_any_timestamp(raw_updated)
+            broker_evidence = {
+                "source": "AUTHENTICATED_AVANZA_MARKETDATA" if quote_identity_exact and not identity_conflict else None,
+                "tenant_session_id": tenant_session_id,
+                "account_id": exact_account_id,
+                "orderbook_id": orderbook_id,
+                "symbol": symbol,
+                "market": market,
+                "as_of": broker_as_of,
+                "status": quote.get("trading_status"),
+                "buyable": None,
+                "sellable": None,
+            }
+            # This authenticated route may expose a separate orderbook status,
+            # but its response is not account/side scoped. Keep it diagnostic
+            # until a source proves those scopes and an independent status time.
+            try:
+                orderbook_payload = payload_to_json_safe(avanza.get_order_book(orderbook_id))
+            except Exception:
+                orderbook_payload = None
+            orderbook_received_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            orderbook_data = orderbook_payload if isinstance(orderbook_payload, dict) else {}
+            orderbook_ids = broker_payload_orderbook_ids(orderbook_data)
+            for key in ("id", "orderbookId", "orderBookId", "orderbook_id"):
+                value = orderbook_data.get(key)
+                if isinstance(value, (str, int)) and str(value).strip():
+                    orderbook_ids.append(str(value).strip())
+            orderbook_identity = (
+                "CONFLICT" if any(value != orderbook_id for value in orderbook_ids)
+                else "EXACT" if orderbook_ids
+                else "UNVERIFIED"
+            )
+            status_value = orderbook_data.get("orderbookStatus")
+            status_field = "orderbookStatus" if isinstance(status_value, str) and status_value.strip() else None
+            status_time_field = None
+            status_as_of = None
+            for key in (
+                "orderbookStatusUpdatedAt", "orderbookStatusUpdated", "orderbookStatusTimestamp",
+                "orderbookStatusTime", "statusUpdatedAt", "statusTimestamp",
+            ) if status_field else ():
+                raw_status_time = orderbook_data.get(key)
+                if raw_status_time is None:
+                    continue
+                status_time_field = key
+                try:
+                    if isinstance(raw_status_time, datetime):
+                        candidate = raw_status_time
+                    elif type(raw_status_time) in (int, float):
+                        normalized = iso_from_any_timestamp(raw_status_time)
+                        candidate = datetime.fromisoformat(normalized) if normalized else None
+                    elif isinstance(raw_status_time, str):
+                        candidate = datetime.fromisoformat(raw_status_time.strip().replace("Z", "+00:00"))
+                    else:
+                        candidate = None
+                    if candidate is not None and candidate.tzinfo is not None and candidate.utcoffset() is not None:
+                        status_as_of = candidate.astimezone(timezone.utc).isoformat(timespec="seconds")
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                break
+
+            # Show only bounded field names and types to diagnose alternate
+            # broker schemas. Do not copy values or promote these fields into
+            # account/side scoped trading evidence.
+            def safe_field_name(value: Any) -> bool:
+                return (
+                    isinstance(value, str)
+                    and 1 <= len(value) <= 48
+                    and value.isascii()
+                    and value[0].isalpha()
+                    and value.replace("_", "").isalnum()
+                )
+
+            def venue_field_type(value: Any) -> str:
+                if value is None:
+                    return "NULL"
+                if isinstance(value, bool):
+                    return "BOOLEAN"
+                if isinstance(value, (int, float)):
+                    return "NUMBER"
+                if isinstance(value, str):
+                    return "TEXT"
+                if isinstance(value, dict):
+                    return "OBJECT"
+                if isinstance(value, (list, tuple)):
+                    return "ARRAY"
+                return "OTHER"
+
+            relevant_field_fragments = (
+                "status", "trad", "halt", "session", "buyab", "sellab",
+                "updat", "timestamp", "time", "market",
+            )
+            field_inventory: list[dict[str, str]] = []
+            for outer_key, outer_value in orderbook_data.items():
+                if not safe_field_name(outer_key):
+                    continue
+                if any(fragment in outer_key.lower() for fragment in relevant_field_fragments):
+                    field_inventory.append({"path": outer_key, "value_type": venue_field_type(outer_value)})
+                if isinstance(outer_value, dict):
+                    for inner_key, inner_value in outer_value.items():
+                        if safe_field_name(inner_key) and any(
+                            fragment in inner_key.lower() for fragment in relevant_field_fragments
+                        ):
+                            field_inventory.append({
+                                "path": f"{outer_key}.{inner_key}",
+                                "value_type": venue_field_type(inner_value),
+                            })
+            field_inventory.sort(key=lambda row: row["path"])
+            field_inventory_truncated = len(field_inventory) > 48
+            venue_now = datetime.now(timezone.utc)
+            official = (
+                fetch_official_us_venue_evidence(now=venue_now, symbol=symbol, market=market)
+                if bool(arguments.get("official_sources", True))
+                else {"calendar_evidence": None, "halt_evidence": None,
+                      "listing_evidence": {"state": "UNKNOWN", "error": "OFFICIAL_SOURCES_NOT_REQUESTED"},
+                      "halt_rss_diagnostic": None, "official_sources": []}
+            )
+            assessment_now = datetime.now(timezone.utc)
+            # A fetch can consume the broker status's entire 15-second age
+            # allowance. Assess against completion time, never request start.
+            if venue_now.astimezone(ZoneInfo("America/New_York")).date() != assessment_now.astimezone(ZoneInfo("America/New_York")).date():
+                official["calendar_evidence"] = None
+                official["listing_evidence"] = {"state": "UNKNOWN", "error": "OFFICIAL_SESSION_DATE_CROSSED_DURING_FETCH"}
+            result = assess_us_equity_venue_state(
+                now=assessment_now,
+                tenant_session_id=tenant_session_id,
+                account_id=exact_account_id,
+                orderbook_id=orderbook_id,
+                symbol=symbol,
+                market=market,
+                side=str(arguments.get("side") or ""),
+                broker_evidence=broker_evidence,
+                calendar_evidence=official["calendar_evidence"],
+                halt_evidence=official["halt_evidence"],
+            )
+            result["listing_evidence"] = official["listing_evidence"]
+            result["halt_rss_diagnostic"] = official.get("halt_rss_diagnostic")
+            result["official_sources"] = official["official_sources"]
+            if official["listing_evidence"].get("state") != "EXACT_LISTED":
+                result["blockers"].append("OFFICIAL_LISTING_UNVERIFIED")
+                result["ready_for_regular_order"] = False
+            result["broker_quote_error"] = None if isinstance(payload, dict) else "BROKER_QUOTE_UNAVAILABLE"
+            result["broker_identity_conflict"] = identity_conflict
+            result["broker_quote_identity"] = "CONFLICT" if quote_identity_conflict else "EXACT" if quote_identity_exact else "UNVERIFIED"
+            result["broker_guide_identity"] = "CONFLICT" if guide_identity_conflict else "EXACT" if guide_identity_exact else "UNVERIFIED"
+            result["broker_quote_timestamp_source"] = "RAW_BROKER_UPDATED_OR_TIME_OF_LAST" if broker_as_of else "UNAVAILABLE"
+            result["broker_orderbook_diagnostic"] = {
+                "source": "AUTHENTICATED_AVANZA_ORDERBOOK" if orderbook_data else None,
+                "route_available": bool(orderbook_data),
+                "received_at": orderbook_received_at,
+                "identity": orderbook_identity,
+                "observed_orderbook_ids": sorted(set(orderbook_ids)),
+                "status_field": status_field,
+                "status_value": status_value.strip()[:64] if status_field else None,
+                "status_as_of_field": status_time_field,
+                "status_as_of": status_as_of,
+                "field_inventory_scope": "ROOT_AND_ONE_LEVEL_NESTED",
+                "field_inventory": field_inventory[:48],
+                "field_inventory_truncated": field_inventory_truncated,
+                "account_scope_verified": False,
+                "side_eligibility_verified": False,
+                "used_for_readiness": False,
+            }
+            return result
 
         if tool == "avanza_protection_gaps":
             excludes_raw = arguments.get("exclude_orderbook_ids") or []
@@ -2356,7 +3110,7 @@ class CoreBridgeMixin:
 
         if tool == "avanza_stoploss_set":
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             trigger, order_event, preview = build_stop_loss_preview(arguments)
             warnings = self.apply_stoploss_valid_days_safety(preview, live=confirmed)
             warnings.extend(validate_mcp_stoploss_strategy_intent(arguments, preview, live=confirmed))
@@ -2388,7 +3142,7 @@ class CoreBridgeMixin:
 
         if tool == "avanza_stoploss_set_batch":
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             batch_items = arguments.get("items")
             if not isinstance(batch_items, list) or not batch_items:
                 raise ValueError("items must be a non-empty array.")
@@ -2530,7 +3284,7 @@ class CoreBridgeMixin:
 
         if tool == "avanza_order_set":
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             order_type, condition, preview = build_order_preview(arguments)
             if not confirmed:
                 return {"dry_run": True, "summary": format_order_request(preview), "request": preview}
@@ -2548,7 +3302,7 @@ class CoreBridgeMixin:
 
         if tool in {"avanza_order_edit", "avanza_open_order_edit"}:
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             valid_until = arguments.get("valid_until")
             if isinstance(valid_until, str):
                 valid_until = date.fromisoformat(valid_until)
@@ -2801,7 +3555,7 @@ class CoreBridgeMixin:
 
         if tool in {"avanza_order_delete", "avanza_open_order_cancel"}:
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             request = {
                 "account_id": str(arguments["account_id"]),
                 "order_id": str(arguments["order_id"]),
@@ -2814,7 +3568,7 @@ class CoreBridgeMixin:
 
         if tool == "avanza_stoploss_delete":
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             account_id = str(arguments["account_id"])
             stop_loss_id = str(arguments["stop_loss_id"])
             recorded_entry = self.stoploss_strategy_entry(account_id, stop_loss_id)
@@ -2919,7 +3673,7 @@ class CoreBridgeMixin:
 
         if tool in {"avanza_stoploss_replace", "avanza_stoploss_edit"}:
             confirmed = bool(arguments.get("confirm", False))
-            self.require_mcp_write(confirmed)
+            self.require_mcp_write(confirmed, account_id=account_id)
             stop_loss_id = str(arguments["stop_loss_id"])
             trigger, order_event, preview = build_stop_loss_preview(arguments)
             warnings = self.apply_stoploss_valid_days_safety(preview, live=confirmed)

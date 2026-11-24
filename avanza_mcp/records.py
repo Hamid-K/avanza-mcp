@@ -838,13 +838,14 @@ def transaction_stock_name(item: dict[str, Any]) -> str:
 
 
 def transaction_trade_date(item: dict[str, Any]) -> str:
-    return str(item.get("tradeDate") or item.get("date") or "")
+    return str(item.get("tradeDate") or item.get("date") or item.get("transactionDate")
+               or item.get("transactionTime") or item.get("time") or "")
 
 
 def transaction_trade_day(item: dict[str, Any]) -> date | None:
     """Return the broker transaction's calendar day without shifting ISO dates."""
 
-    value = item.get("tradeDate") or item.get("date")
+    value = item.get("tradeDate") or item.get("date") or item.get("transactionDate") or item.get("transactionTime") or item.get("time")
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):

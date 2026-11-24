@@ -95,6 +95,7 @@ Standing trading conventions:
 - Deep-red speculative positions are usually recovery holds unless I explicitly choose rescue stops or rotation.
 - Active stop volumes must never exceed current holdings or the exact approved tactical/profit-harvest `Antal`. `Holding - 1` remains only the mechanical ceiling.
 - For live mutations, never rely on whichever account is selected in the UI. Pass the intended `tenant_session_id` and `account_id` where supported, include `confirm: true` only after explicit current-thread authorization, verify readback on the same scoped account, then revoke live authorization.
+- Authorize and revoke the exact tenant/account pair with `avanza_live_session_authorize` and `avanza_live_session_revoke`. One account's revocation does not disarm other accounts or change paper mode. Check capabilities' `live_authorization.authorized_accounts` before claiming all-account authorization is off; operator Enable all never replaces current-thread trade approval.
 - Earnings prep is not only about protection. If a report is coming and the evidence looks good, evaluate whether a precisely sized pre-position is justified, while accepting that waiting may be the better decision.
 - Size from thesis strength, expected move, downside/gap risk, current combined exposure, liquidity, and account capacity. Never apply a generic minimum position target.
 - For pre-earnings adds, always include the downside/gap-risk tradeoff. Stop-losses may not protect against after-hours or pre-market gaps.

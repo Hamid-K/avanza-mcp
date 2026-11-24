@@ -1805,6 +1805,7 @@ class AvanzaTradingTui(
                 self.cycle_profit_metric()
             elif button_id == "paper-mode-toggle":
                 self.paper_mode_enabled = not self.paper_mode_enabled
+                self.live_authorization_revision += 1
                 self.update_paper_mode_ui()
                 mode = "paper" if self.paper_mode_enabled else "live"
                 self.write_log(f"Order placement mode: {mode}.")
@@ -1817,8 +1818,9 @@ class AvanzaTradingTui(
                 self.update_mode_toggles()
             elif button_id == "mcp-write-toggle":
                 self.mcp_write_enabled = not self.mcp_write_enabled
+                self.live_authorization_revision += 1
                 if not self.mcp_write_enabled:
-                    self.live_trading_allowed_for_session = False
+                    self.revoke_all_live_authorizations()
                 self.update_mcp_session_file()
                 self.update_mode_toggles()
                 mode = "read/write" if self.mcp_write_enabled else "read-only"

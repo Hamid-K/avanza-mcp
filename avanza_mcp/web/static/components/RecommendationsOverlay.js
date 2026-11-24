@@ -41,7 +41,7 @@ export default defineComponent({
   name: "RecommendationsOverlay",
   components: { DataTable },
   props: { open: { type: Boolean, default: false } },
-  emits: ["close"],
+  emits: ["close", "select-asset"],
   setup(props, { emit }) {
     const rows = ref([]);
     const warnings = ref([]);
@@ -205,10 +205,11 @@ export default defineComponent({
             </span>
           </template>
           <template #cell-symbol_full="{ row }">
-            <span class="mono">{{ row.symbol_full || row.symbol }}</span>
+            <button class="asset-link mono" @click="emit('select-asset', { tv_symbol: row.symbol_full || row.symbol, exchange: row.exchange, name: row.name || row.symbol })"
+                    :aria-label="'Preview ' + (row.name || row.symbol)">{{ row.symbol_full || row.symbol }}</button>
           </template>
           <template #cell-name="{ row }">
-            <span>{{ row.name }}</span>
+            <button class="asset-link" @click="emit('select-asset', { tv_symbol: row.symbol_full || row.symbol, exchange: row.exchange, name: row.name || row.symbol })">{{ row.name }}</button>
             <span v-if="row.errors?.length" class="warn-text" :title="row.errors.map(e => e.source + ': ' + e.error).join('\\n')"> ⚠</span>
           </template>
           <template #cell-zacks_rank="{ row }">

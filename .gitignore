@@ -40,4 +40,11 @@ INSTRUCTIONS/*
 /MEMORY.md
 /WARMUP.md
 .avanza_web_session.json
+.avanza_web_devices.json
+.avanza_web_devices.lock
+.avanza-web-trust-*
 .avanza_ui.lock
+.avanza_governance_scope.json
+/.mcp.json
+/.gemini/
+/GOAL-PROMPT.md

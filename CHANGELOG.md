@@ -2,6 +2,130 @@
 
 ## Unreleased
 
+- Block absent BUY reservation retirement on ambiguous same-account/instrument executions, including different-ID provisional and cancelled partial fills, without conflating active tail orders.
+
+- Added evidence-bound retirement of completely absent BUY reservations back
+  into unresolved lot quantities. Exact current native evidence, full-source
+  allocation parity, immutable history and independent validation are required;
+  disappearance never implies a fill or economic restoration, and no broker
+  order is changed.
+
+- Added authenticated date-only posted SELL accounting with preserved raw date,
+  explicit reporting-day uncertainty and fully unresolved quantities. No
+  execution sequence, active reservation, recovery fill or terminal credit can
+  be inferred. Downstream validation preserves incomplete path boundaries;
+  existing exact-time behavior and broker execution gates remain unchanged.
+
+- Read-only five-role governance publication now accepts explicitly reported
+  paper mode without requiring a switch to live mode. Publisher and independent
+  validator reject missing, malformed or contradictory mode evidence and retain
+  revoked live-authorization checks, source hashes and all execution gates.
+
+- Fixed durable-sale campaign-transition validation being blocked by an
+  unrelated, proven cash-only withdrawal without an orderbook. The narrow
+  supported withdrawal source shape must retain exact account/date/durable-ID
+  proof, a negative finite monetary amount and no instrument/execution fields.
+  Unknown, malformed, provisional, cancelled or trade-like rows still fail
+  closed. Excluded cash source IDs remain explicit in the proof; full raw
+  chronology checks and post-write readback are unchanged. This repairs local
+  metadata validation only and neither changes nor authorizes broker orders.
+
+- Added read-only `avanza_venue_state` evidence for an exact U.S. account,
+  instrument and side. Calendar, broker trading status, halt information and
+  source provenance are reported separately; missing or contradictory inputs
+  remain `UNKNOWN` and keep `ready_for_regular_order` false. Public halt
+  feed silence or an active quote cannot certify tradability. The tool does
+  not place or authorize an order and leaves all account and ticket gates in
+  force. The bridge now fetches bounded official 2026 calendar pages, both
+  Nasdaq Trader listing directories, and initiated-today halt RSS with
+  source hashes and times. Exact unique listing identity is checked; RSS
+  no-match remains incomplete for multi-day halts and cannot clear the halt
+  gate. Broker account/side status remains independent and unproven. Cold-cache
+  instrument identity now uses authenticated exact-book metadata; mismatched
+  orderbook identity fails closed, and non-U.S. markets are distinguished from
+  unsupported calendar years.
+
+- Added an opt-in, append-only `campaign_transition` for exact post-fill
+  position-strategy repair. A verified durable same-account SELL source and
+  matching pre/post fingerprints preserve the previous plan, frozen campaign
+  baseline, floor and cumulative allowance. Provisional or duplicate
+  sale IDs, stale state and changed campaign terms fail closed. The bridge
+  requires the prior exact tenant and system review anchor, complete raw
+  same-account/book BUY+SELL chronology, and exactly one later durable
+  executed SELL with source ID, date and Antal parity and nonzero price/amount
+  evidence. Intervening
+  BUYs, additional SELLs, rejected/cancelled rows, and same-day date-only
+  ambiguity fail closed; current provisional sales cannot use the transition.
+  A second exact broker chronology readback after the local write rejects a
+  concurrent offsetting fill even when the net holding is unchanged; an
+  unconfirmed committed write is reported explicitly for reconciliation.
+  Legacy unapproved baselines remain `BASELINE_UNSET` and `REPAIR_REQUIRED` stays
+  blocking. This updates private registry metadata only, not broker orders or
+  economic exposure.
+
+- Rebuilt the objective audit around the pinned five-role native generation
+  and exact two-account evidence. It separates current native facts from
+  optional provenance-bound review sections and older diagnostic artifacts;
+  absent sections remain `UNAVAILABLE`, and a bound section stays `BLOCKED`
+  until its semantics are reviewed. Native-only under-25,000 rows use
+  `TARGET_UNVERIFIED` and an unknown exposure gap; only a full bound target
+  review can establish `TARGET_UNSET`. Older approved targets are not revoked.
+  Missing native audit fields remain unknown under B15 rather than zero.
+  Legacy schema-1 B9 diagnostics
+  cannot become current schema-3 blockers. The incomplete audit remains
+  fail-closed, `--require-complete` still rejects open blockers, and audit
+  evidence confers no broker authority.
+
+- Reconciled current active BUY sources against exact dual-account native MCP
+  evidence before five-role publication. Authenticated stop replacement
+  receipts preserve old-to-new source transitions, including recovery
+  lot lineage and separate target-build rows; durable BUY transaction
+  receipts move filled quantities out of active unfilled reservations into
+  exact fill attribution. Reject stale IDs,
+  missing or duplicated transitions, and any active/filled double credit.
+  Independent target-build BUYs remain capacity/risk inventory with zero
+  sold-lot recovery or economic-restoration credit. Current source counts are
+  derived from native readback rather than frozen historical totals; the
+  publisher CLI and broker authorization contract are unchanged.
+  Canonical `post_base_*` counters now carry an explicit bound historical
+  seed-window scope. Historical counters retain their bound source set;
+  later durable BUY fills remain in current source/lot transitions, outside
+  those counters.
+
+- Added schema-2 five-role governance publication from one normalized lifecycle
+  graph and one exact dual-account native MCP source generation. Canonical,
+  remediation, dynamic, path, and mirror roles now carry semantic projection
+  hashes and publish through one immutable compare-and-swap release. The
+  publisher and independent validators fail closed on mixed generations,
+  source or pointer drift, incomplete path evidence, expired terminal credit,
+  nonzero recovery credit for unfilled rows, or accounting/economic parity
+  errors. Completion audits pin that same release; legacy schema-1 links are
+  diagnostic only. This contract does not authorize or place broker orders.
+
+- Added schema-1 `fail_closed_evidence` envelopes so incomplete path lots can
+  be published structurally without receiving completion credit. Immutable,
+  hash-bound attempts must cover exactly the unavailable surfaces, preserve
+  exact tenant/account/orderbook/sale-lot/sale-transaction scope, cite the
+  matching account-bound native source, remain canonically ordered, and use
+  globally unique IDs. Path blockers must equal the exact row-level union, and
+  planning, accounting, executed-recovery, and economic-restoration credit must
+  all remain zero. `COMPLETE` rows reject these envelopes, while
+  `REPAIR_REQUIRED_MISSED_PATH` requires an exact
+  `MISSED_UNSERVED_CROSSING`. The publisher runs independent cross-role
+  validation before the `current` pointer CAS, and `--require-complete` still
+  fails while any fail-closed row or completion blocker remains.
+
+- Added an optional schema-2 posted-sale delta overlay for full-governance
+  builds while preserving the legacy Sep 2 producer and CLI. The overlay
+  binds exact native sale, order, fill and terminal receipts to deterministic
+  lots, validates corporate-action normalization and fill lifecycle, and
+  publishes canonical and mirror outputs through one versioned atomic pointer.
+  Publication receipts preserve and revalidate the complete manifest and
+  immutable source bytes; malformed provenance, orphan receipts, stale
+  captures, conflicting replay, and mismatched reconstruction fail closed.
+  The local authenticated read-only MCP capture is the authority boundary;
+  broker cryptographic attestation and signed broker provenance are unavailable.
+
 - Pin avanza-api to the reviewed upstream order-entry route fix for regular
   order placement and cancellation. Add a regression test for both paths;
   live broker acceptance still requires native MCP dry-run and readback. This
@@ -93,6 +217,10 @@
   recovery allocation, terminal closure, official-close state, and current raw
   boundary. Completion now fails closed on omissions, duplicated or mutated
   sources, allocation drift, stale terminal evidence, or unresolved repairs.
+- Bound dynamic-governance mirror discovery to the selected canonical payload
+  hash, choosing the newest matching mirror and failing closed when none match.
+  R17 path-link validation now preserves mixed per-row source timestamps, with
+  the artifact timestamp retained as the fallback.
 - Tightened sold-slice recovery attribution so strategy metadata dates cannot
   credit an unrelated older sale, and added exact post-split corporate-action
   quantity normalization without changing immutable broker history.
@@ -100,6 +228,112 @@
   specific historical failed streak attempts without rewriting review records
   or manufacturing eligibility. All R390 controls remain review-only and grant
   no broker or paper mutation authority.
+
+## 0.2.49 - 2026-11-24
+
+- Keep private governance account identities and historical expectations in
+  ignored local configuration; public fixtures and examples use synthetic
+  accounts. Missing or invalid configured scope fails closed without changing
+  exact-account, provenance, freshness or authorization checks.
+  Validator initialization pins one configuration generation; changing scope
+  or historical expectations requires a new process rather than partial refresh.
+- Separate deterministic code-release verification from time-sensitive private
+  trading-evidence validation. Commit/push hooks and CI require the public code
+  suite and browser coverage; the dedicated private governance gate remains
+  required for account-evidence and completion claims, not publication of code.
+  No expired decision is renewed and no broker or paper action is authorized.
+- Remove personal account labels and trading-history details from public
+  documentation, and keep local client settings, private prompts and governance
+  configuration out of Git.
+
+## 0.2.48 - 2026-10-13
+
+- Refuse instrumented browser startup inside the known restricted Codex macOS
+  environment before starting Playwright or touching a persistent profile.
+  Browser launch failures no longer provoke an automatic launch cascade;
+  macOS application-registration failures block subsequent launches for the
+  process lifetime. Ordinary permitted terminal execution remains supported.
+- Serialize TradingView profile ownership across threads and processes, bound
+  Chromium launch to 30 seconds, and cool down failed launches for five minutes.
+  Retain the original operation error if browser cleanup also fails.
+- Coalesce TradingView Lists refresh requests, discard stale responses after
+  selection/context changes or closing the panel, and retain previously loaded
+  rows when a refresh fails.
+- Share one test browser with isolated contexts. Explicit browser-test modes
+  distinguish restricted/disabled coverage from a full verification pass;
+  quality gates and CI require actual browser coverage with a matching installed
+  Chromium executable. Add inert prelaunch/locking/failure tests and offline
+  refresh concurrency coverage. No macOS permissions or browser sandbox
+  protections are weakened.
+
+## 0.2.47 - 2026-10-12
+
+- Aligned public instruction templates with exact tenant/account authorization
+  and scoped revocation. Private operating instructions remain local and intact.
+
+- Scope MCP live grants to exact tenant/account pairs. Selected-account
+  enable/disable affects only that account; Web enable-all covers currently
+  authenticated logged-in accounts across loaded sessions. R/W off and Web
+  revoke-all clear grants globally. New/future accounts and sessions cannot
+  inherit grants. Re-authentication, expiry and logout clear the affected
+  session's grants; restart starts blocked.
+- Retain `avanza_live_session_authorize` and `avanza_live_session_revoke` with
+  account-scoped semantics and selected-account defaults. Check the actual
+  request target independently of UI selection, require explicit tenant scope
+  for duplicate account IDs, and retain R/W plus per-call `confirm: true` gates.
+- Add explicit account/all scope to the Web live-trading endpoint and inline
+  controls with friendly account names, enabled/total counts and mixed status.
+  Successful acknowledged enable turns paper mode off atomically; failed
+  validation changes neither grants nor paper mode. No popup or compatibility
+  tool layer is added. Manual UI review and typed `PLACE` remain unchanged;
+  MCP authorization toggles do not govern manual orders. Other pending UI
+  features are not implemented by this release.
+
+## 0.2.46 - 2026-10-07
+
+- Added optional single-instrument/basket filters and compact output to the
+  read-only position strategy audit. Reconciliation scopes stale-plan checks
+  correctly, preserves order-only exposure and exact stop metadata checks, and
+  reports unknown IDs without mutating registries.
+- Added explicit cached monitoring, source ages and read/reconciliation timings.
+  Fresh full-account reads remain the default; instrument-only and cached
+  results cannot qualify as account-wide governance/completion evidence.
+- Stopped swallowing failed regular-order reads as empty exposure. Failed or
+  malformed portfolio/stop/order reads invalidate their cached timestamp;
+  expired tenants cannot certify cached audits. Valid empty portfolios now
+  reuse the monitoring cache. Unavailable empty registries remain fail-closed,
+  and rebound stop failures stay visible in their recorded instrument's audit.
+- Reviewed the full MCP catalog for provider latency and excessive LLM payloads;
+  documented existing smaller calls and ranked follow-up proposals in
+  `docs/mcp-performance.md`. Broader tool interfaces remain unchanged.
+
+## 0.2.45 - 2026-10-07
+
+- Correct nested Avanza chart resolution metadata, expose actual and available
+  resolutions, and make chart timeframe changes observable. Add visible chart
+  resizing and maximize/restore controls with remembered sizes.
+- Move Activity/MCP Live below both graphs. Bound and resize their height,
+  preserve independent reading positions, and follow new entries even after
+  log buffers reach capacity instead of expanding the dashboard.
+- Default saved 1Password login to `All Saved`, with sequential exact-profile
+  sign-in, individual results, duplicate-session reuse, bounded timeouts and no
+  visible account switching. Re-authentication stays single-session and resets
+  that session's live authorization.
+- Remember web access on a paired browser for 30 days across server restarts;
+  provide a revoke control, keep HttpOnly/Strict cookies and CSRF/origin checks,
+  and persist only token hashes in ignored owner-only storage. Browser trust
+  never restores broker credentials, MCP write mode or live authorization.
+
+## 0.2.44 - 2026-10-06
+
+- Added read-only Web UI Asset preview and `avanza_instrument_chart_bundle`
+  with native Avanza OHLC, sourced date markers, a separate future-event
+  timeline, and explicit coverage/warnings. Optional exact-account overlays
+  show executed BUY/SELL, posted dividend payments, and absolute stop levels.
+- Added an optional TradingView provider view and clickable symbol/full-chart
+  links. Unmapped TradingView-only symbols remain separate from Avanza data;
+  paid plans do not change widget entitlements or import private indicators.
+  Chart price change is not account P&L or dividend-inclusive total return.
 
 ## 0.2.43 - 2026-10-01
 
@@ -380,7 +614,7 @@
 
 ## 0.2.13 - 2026-07-09
 
-- Fixed Web saved 1Password login profiles so selecting a saved Personal/DarkCell profile submits that profile's exact item/vault and does not reuse a stale previously selected profile ID.
+- Fixed Web saved 1Password login profiles so selecting a saved profile submits its exact item/vault and does not reuse a stale previously selected profile ID.
 - Added saved-profile normalization to repair duplicate browser-local profile IDs created by earlier modal state leakage.
 
 ## 0.2.12 - 2026-07-09

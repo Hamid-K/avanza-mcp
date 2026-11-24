@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 from avanza_mcp import utils
+from avanza_mcp.browser_runtime import ensure_browser_launch_allowed, persistent_browser_context
 from avanza_mcp.config import (
     EXTERNAL_HTTP_USER_AGENT,
     TRADINGVIEW_BROWSER_PROFILE_DIR,
@@ -1125,14 +1126,7 @@ def tradingview_custom_watchlists_from_profile(
     limit: int = TRADINGVIEW_WATCHLIST_ROW_LIMIT,
     profile_dir: Path | None = None,
 ) -> dict[str, Any]:
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception as exc:
-        raise RuntimeError(
-            "Playwright is required for TradingView custom list scraping. "
-            "Install with: uv add --dev playwright && uv run playwright install chromium"
-        ) from exc
-
+    ensure_browser_launch_allowed()
     target_profile_dir = profile_dir or TRADINGVIEW_BROWSER_PROFILE_DIR
     if not target_profile_dir.exists():
         raise RuntimeError(
@@ -1301,94 +1295,89 @@ async (maxRows) => {
 }
 """
 
-    with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            str(target_profile_dir),
-            headless=True,
-            viewport={"width": 1700, "height": 1050},
-            user_agent=EXTERNAL_HTTP_USER_AGENT,
+    with persistent_browser_context(
+        target_profile_dir,
+        headless=True,
+        viewport={"width": 1700, "height": 1050},
+        user_agent=EXTERNAL_HTTP_USER_AGENT,
+    ) as context:
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto("https://www.tradingview.com/chart/", wait_until="domcontentloaded", timeout=90_000)
+        page.wait_for_timeout(5_000)
+
+        if page.locator("text=Sign in").count() > 0:
+            raise RuntimeError("TradingView profile is not authenticated. Run tv_auth_session_login_auto first.")
+
+        watchlist_button = page.locator('[data-name="watchlists-button"]').first
+        if watchlist_button.count() == 0:
+            raise RuntimeError("TradingView watchlist widget not found on chart page.")
+        watchlist_button.click(timeout=10_000)
+        page.wait_for_timeout(700)
+        open_list_entry = page.locator("text=Open list…").first
+        if open_list_entry.count() == 0:
+            open_list_entry = page.locator("text=Open list...").first
+        if open_list_entry.count() == 0:
+            raise RuntimeError("Could not open TradingView watchlist list-selector.")
+        open_list_entry.click(timeout=10_000)
+        page.wait_for_timeout(1_200)
+
+        snapshot = page.evaluate(extraction_script)
+        list_entries = snapshot.get("list_entries", []) if isinstance(snapshot, dict) else []
+
+        selected_entry: dict[str, Any] | None = next(
+            (entry for entry in list_entries if isinstance(entry, dict) and bool(entry.get("selected"))),
+            None,
         )
-        try:
-            page = context.pages[0] if context.pages else context.new_page()
-            page.goto("https://www.tradingview.com/chart/", wait_until="domcontentloaded", timeout=90_000)
-            page.wait_for_timeout(5_000)
 
-            if page.locator("text=Sign in").count() > 0:
-                raise RuntimeError("TradingView profile is not authenticated. Run tv_auth_session_login_auto first.")
-
-            watchlist_button = page.locator('[data-name="watchlists-button"]').first
-            if watchlist_button.count() == 0:
-                raise RuntimeError("TradingView watchlist widget not found on chart page.")
-            watchlist_button.click(timeout=10_000)
-            page.wait_for_timeout(700)
-            open_list_entry = page.locator("text=Open list…").first
-            if open_list_entry.count() == 0:
-                open_list_entry = page.locator("text=Open list...").first
-            if open_list_entry.count() == 0:
-                raise RuntimeError("Could not open TradingView watchlist list-selector.")
-            open_list_entry.click(timeout=10_000)
-            page.wait_for_timeout(1_200)
-
-            snapshot = page.evaluate(extraction_script)
-            list_entries = snapshot.get("list_entries", []) if isinstance(snapshot, dict) else []
-
-            selected_entry: dict[str, Any] | None = next(
-                (entry for entry in list_entries if isinstance(entry, dict) and bool(entry.get("selected"))),
+        if target_list_id or target_list_name:
+            target_entry = next(
+                (
+                    entry
+                    for entry in list_entries
+                    if isinstance(entry, dict)
+                    and tradingview_watchlist_entry_matches_target(entry, target_list_id, target_list_name)
+                ),
                 None,
             )
-
-            if target_list_id or target_list_name:
-                target_entry = None
-                target_entry = next(
-                    (
-                        entry
-                        for entry in list_entries
-                        if isinstance(entry, dict)
-                        and tradingview_watchlist_entry_matches_target(entry, target_list_id, target_list_name)
-                    ),
-                    None,
-                )
-                if target_entry is None:
-                    raise ValueError(f"TradingView list not found: id='{target_list_id}' name='{target_list_name}'")
-                target_dom_id = target_entry.get("id")
-                if target_dom_id:
-                    page.locator(f'[data-role=\"list-item\"][data-id=\"{target_dom_id}\"]').first.click(timeout=10_000)
-                    page.wait_for_timeout(1_500)
-                    page.keyboard.press("Escape")
-                    page.wait_for_timeout(500)
-                    snapshot = page.evaluate(extraction_script)
-                    selected_entry = target_entry
-
-            if page.locator('[data-name=\"watchlists-dialog\"]').count() > 0:
+            if target_entry is None:
+                raise ValueError(f"TradingView list not found: id='{target_list_id}' name='{target_list_name}'")
+            target_dom_id = target_entry.get("id")
+            if target_dom_id:
+                page.locator(f'[data-role=\"list-item\"][data-id=\"{target_dom_id}\"]').first.click(timeout=10_000)
+                page.wait_for_timeout(1_500)
                 page.keyboard.press("Escape")
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(500)
+                snapshot = page.evaluate(extraction_script)
+                selected_entry = target_entry
 
-            if not isinstance(snapshot, dict):
-                snapshot = {}
+        if page.locator('[data-name=\"watchlists-dialog\"]').count() > 0:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
 
-            limit_value = max(1, min(int(limit), TRADINGVIEW_WATCHLIST_ROW_LIMIT))
-            rows_snapshot = page.evaluate(rows_collection_script, limit_value)
-            if not isinstance(rows_snapshot, dict):
-                rows_snapshot = {}
-            rows = rows_snapshot.get("rows", [])
-            rows = [row for row in rows if isinstance(row, dict)]
-            rows = rows[:limit_value]
-            active_name = str(rows_snapshot.get("active_list_name", "") or snapshot.get("active_list_name", "") or "")
-            list_entries = [entry for entry in list_entries if isinstance(entry, dict)]
-            if selected_entry is None:
-                selected_entry = next((entry for entry in list_entries if str(entry.get("name", "")) == active_name), None)
+        if not isinstance(snapshot, dict):
+            snapshot = {}
 
-            return {
-                "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "profile_dir": str(target_profile_dir),
-                "active_list_name": active_name,
-                "selected_list": selected_entry,
-                "lists": list_entries,
-                "items": rows,
-                "collected_rows": int(rows_snapshot.get("scanned_rows", len(rows))),
-                "scroll_steps": int(rows_snapshot.get("scroll_steps", 0)),
-                "source": "tradingview-auth-watchlists",
-                "unsafe_for_execution": False,
-            }
-        finally:
-            context.close()
+        limit_value = max(1, min(int(limit), TRADINGVIEW_WATCHLIST_ROW_LIMIT))
+        rows_snapshot = page.evaluate(rows_collection_script, limit_value)
+        if not isinstance(rows_snapshot, dict):
+            rows_snapshot = {}
+        rows = rows_snapshot.get("rows", [])
+        rows = [row for row in rows if isinstance(row, dict)]
+        rows = rows[:limit_value]
+        active_name = str(rows_snapshot.get("active_list_name", "") or snapshot.get("active_list_name", "") or "")
+        list_entries = [entry for entry in list_entries if isinstance(entry, dict)]
+        if selected_entry is None:
+            selected_entry = next((entry for entry in list_entries if str(entry.get("name", "")) == active_name), None)
+
+        return {
+            "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "profile_dir": str(target_profile_dir),
+            "active_list_name": active_name,
+            "selected_list": selected_entry,
+            "lists": list_entries,
+            "items": rows,
+            "collected_rows": int(rows_snapshot.get("scanned_rows", len(rows))),
+            "scroll_steps": int(rows_snapshot.get("scroll_steps", 0)),
+            "source": "tradingview-auth-watchlists",
+            "unsafe_for_execution": False,
+        }

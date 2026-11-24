@@ -35,6 +35,7 @@ const Root = defineComponent({
       try {
         const me = await api.get("/api/auth/me");
         store.auth.authenticated = !!me.authenticated;
+        store.auth.remembered = !!me.remembered;
         if (me.csrf_token) setCsrfToken(me.csrf_token);
       } catch {
         store.auth.authenticated = false;

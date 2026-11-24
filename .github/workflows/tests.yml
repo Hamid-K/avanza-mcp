@@ -19,23 +19,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - name: Install dependencies
-        run: uv sync --extra dev
-      - name: Run test suite
-        # Private governance ledgers are intentionally gitignored and are
-        # covered by the mandatory local scripts/verify.sh gate.
-        run: |
-          uv run pytest -q \
-            --ignore=tests/test_catalyst_coverage_artifacts.py \
-            --ignore=tests/test_forward_kpi_coverage_artifacts.py \
-            --ignore=tests/test_scheduler_coverage_artifacts.py \
-            --ignore=tests/test_transaction_coverage_artifacts.py \
-            --deselect=tests/test_buyback_artifacts.py::test_dynamic_buyback_selector_ignores_legacy_recheck_names \
-            --deselect=tests/test_buyback_artifacts.py::test_sold_marker_selector_is_dated_and_current \
-            --deselect=tests/test_buyback_artifacts.py::test_ladder_source_records_the_verified_current_refresh \
-            --deselect=tests/test_buyback_artifacts.py::test_repair_refresh_keeps_account_specific_designs_review_only \
-            --deselect=tests/test_buyback_artifacts.py::test_buyback_validator_accepts_an_explicit_current_live_refresh \
-            --deselect=tests/test_buyback_artifacts.py::test_rendered_ladder_table_is_explicitly_current_but_read_only
-      - name: Compile check
-        run: |
-          uv run python -m py_compile avanza_cli.py tests/test_cli.py tests/test_tui_helpers.py
-          uv run python -m compileall -q avanza_cli.py avanza_mcp tests
+        run: uv sync --locked --extra dev --group dev
+      - name: Install Chromium and system dependencies
+        run: uv run --locked --extra dev --group dev playwright install --with-deps chromium
+      - name: Run public code gate
+        # Time-sensitive private evidence remains mandatory via verify_governance.sh.
+        run: uv run --locked --extra dev --group dev scripts/verify.sh

@@ -107,6 +107,7 @@ def portfolio_payload(kernel: Any) -> dict[str, Any]:
     account = kernel.account_by_id(account_id) if account_id else None
     return {
         "account_id": account_id,
+        "tenant_session_id": kernel.active_session_id,
         "account": account_summary(account),
         "rows": rows,
         "metrics": profit_metrics(account, data if isinstance(data, dict) else None, account_id),
@@ -150,19 +151,20 @@ def stoplosses_payload(kernel: Any) -> dict[str, Any]:
 
 
 def mcp_status_web_payload(kernel: Any) -> dict[str, Any]:
-    running = kernel.mcp_server is not None
-    port = 0
-    if running:
-        try:
-            port = int(kernel.mcp_server.server_address[1])
-        except Exception:
-            port = 0
-    return {
-        "running": running,
-        "url": f"http://127.0.0.1:{port}" if running and port else "",
-        "token": kernel.mcp_token or "",
-        "read_write": bool(kernel.mcp_write_enabled),
-        "live_trading": bool(kernel.live_trading_allowed_for_session),
-        "paper_mode": bool(kernel.paper_mode_enabled),
-        "proxy_command": "python avanza_cli.py mcp",
-    }
+    with kernel.state_lock:
+        running = kernel.mcp_server is not None
+        port = 0
+        if running:
+            try:
+                port = int(kernel.mcp_server.server_address[1])
+            except Exception:
+                port = 0
+        return {
+            "running": running,
+            "url": f"http://127.0.0.1:{port}" if running and port else "",
+            "token": kernel.mcp_token or "",
+            "read_write": bool(kernel.mcp_write_enabled),
+            "paper_mode": bool(kernel.paper_mode_enabled),
+            "proxy_command": "python avanza_cli.py mcp",
+            **kernel.live_authorization_status(),
+        }

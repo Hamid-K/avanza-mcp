@@ -137,6 +137,41 @@ MCP_NON_STOP_ELIGIBLE_EVIDENCE_SCHEMA = {
     "additionalProperties": False,
 }
 
+MCP_CAMPAIGN_TRANSITION_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Opt-in, append-only review of one durable same-account SELL fill. "
+        "The server independently verifies the broker source and exact pre/post "
+        "fingerprints; this is registry metadata, never a broker mutation."
+    ),
+    "properties": {
+        "transition_id": {"type": "string", "minLength": 1},
+        "source_transaction_id": {"type": "string", "minLength": 1},
+        "source_transaction_at": {"type": "string", "minLength": 1},
+        "source_antal": {"type": "number", "exclusiveMinimum": 0},
+        "pre_fingerprint": {"type": "object"},
+        "post_fingerprint": {"type": "object"},
+        "stop_terminal_cause": {"type": "string", "enum": ["UNKNOWN"]},
+        "evidence_source_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "uniqueItems": True,
+        },
+    },
+    "required": [
+        "transition_id",
+        "source_transaction_id",
+        "source_transaction_at",
+        "source_antal",
+        "pre_fingerprint",
+        "post_fingerprint",
+        "stop_terminal_cause",
+        "evidence_source_ids",
+    ],
+    "additionalProperties": False,
+}
+
 MCP_POSITION_STRATEGY_ITEM_PROPERTIES = {
     "order_book_id": {"type": ["string", "integer"]},
     "instrument": {"type": "string"},
@@ -224,6 +259,7 @@ MCP_POSITION_STRATEGY_ITEM_PROPERTIES = {
         ),
     },
     "source_snapshot_at": {"type": "string"},
+    "campaign_transition": MCP_CAMPAIGN_TRANSITION_SCHEMA,
 }
 MCP_POSITION_STRATEGY_REQUIRED_FIELDS = [
     "order_book_id",
@@ -354,19 +390,20 @@ MCP_TOOLS = [
     {
         "name": "avanza_status",
         "description": "Show TUI MCP bridge status, selected account, and current safety mode.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string"}}, "additionalProperties": False},
     },
     {
         "name": "avanza_capabilities",
         "description": "Return consolidated MCP safety/capability status for automation loops (paper/live guards, account context, and tool availability).",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string"}}, "additionalProperties": False},
     },
     {
         "name": "avanza_live_session_authorize",
-        "description": "Explicitly enable live mutation permission for this active MCP/TUI session. Requires read_write mode and acknowledge=true.",
+        "description": "Authorize one exact account in its login session, defaulting to the selected account. Requires R/W and acknowledge=true; live mutations still require paper mode off and confirm=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "account_id": {"type": "string"},
                 "acknowledge": {"type": "boolean", "default": False},
                 "reason": {"type": "string"},
             },
@@ -375,8 +412,8 @@ MCP_TOOLS = [
     },
     {
         "name": "avanza_live_session_revoke",
-        "description": "Disable live mutation permission for this MCP/TUI session and force paper-only mode.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "Revoke live mutation permission for one exact account in its login session, defaulting to the selected account; other accounts are unchanged.",
+        "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string"}}, "additionalProperties": False},
     },
     {
         "name": "avanza_accounts",
@@ -467,6 +504,29 @@ MCP_TOOLS = [
                 "resolution": {"type": "string", "enum": INSTRUMENT_CHART_RESOLUTION_CHOICES, "default": "DAY"},
             },
             "required": ["orderbook_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_instrument_chart_bundle",
+        "description": "Read an asset preview bundle: normalized Avanza prices, sourced earnings events, TradingView links, coverage and warnings. Private trade/stop markers require explicit account and tenant scope; read-only.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "orderbook_id": {"type": ["string", "integer"]},
+                "tv_symbol": {"type": "string", "description": "Exchange-qualified TradingView symbol, e.g. NASDAQ:AAPL."},
+                "period": {"type": "string", "enum": ACCOUNT_PERFORMANCE_PERIOD_CHOICES, "default": "ONE_MONTH"},
+                "resolution": {"type": "string", "enum": INSTRUMENT_CHART_RESOLUTION_CHOICES, "default": "DAY"},
+                "include_private_markers": {"type": "boolean", "default": False},
+                "account_id": {"type": "string"},
+                "tenant_session_id": {"type": "string"},
+            },
+            "anyOf": [{"required": ["orderbook_id"]}, {"required": ["tv_symbol"]}],
+            "allOf": [{
+                "if": {"properties": {"include_private_markers": {"const": True}}, "required": ["include_private_markers"]},
+                "then": {"required": ["orderbook_id", "account_id", "tenant_session_id"]},
+            }],
             "additionalProperties": False,
         },
     },
@@ -964,7 +1024,10 @@ MCP_TOOLS = [
             "Refresh exact holdings, active stop exposure, regular open orders, "
             "and stop-intent metadata for one account, then fail closed on any "
             "missing or stale reviewed position plan, missing/contradictory "
-            "protection classification, or REPAIR_REQUIRED row. Read-only at Avanza."
+            "protection classification, or REPAIR_REQUIRED row. Optional orderbook_id(s) "
+            "restrict reconciliation; compact avoids repeated position projections. "
+            "refresh=false permits short-lived monitoring cache, never an account-wide "
+            "fresh governance checkpoint. Read-only at Avanza."
         ),
         "inputSchema": {
             "type": "object",
@@ -972,6 +1035,14 @@ MCP_TOOLS = [
                 "tenant_session_id": {"type": "string"},
                 "session_id": {"type": "string"},
                 "account_id": {"type": "string"},
+                "orderbook_id": {"type": ["string", "integer"], "description": "Audit one exact instrument; mutually exclusive with orderbook_ids."},
+                "orderbook_ids": {
+                    "type": "array", "minItems": 1, "maxItems": 100,
+                    "items": {"type": ["string", "integer"]},
+                    "description": "Audit only this bounded instrument basket, not whole-account completeness.",
+                },
+                "compact": {"type": "boolean", "default": False},
+                "refresh": {"type": "boolean", "default": True, "description": "Fresh broker reads by default. False allows monitoring cache with per-source ages."},
             },
             "required": ["account_id"],
             "additionalProperties": False,
@@ -1153,6 +1224,32 @@ MCP_TOOLS = [
                 "include_raw": {"type": "boolean", "default": True},
             },
             "required": ["account_id", "orderbook_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_venue_state",
+        "description": (
+            "Read-only exact-account U.S. venue evidence for one orderbook. "
+            "Fetches bounded official 2026 calendar, exact listing-directory, "
+            "and Nasdaq initiated-today halt RSS diagnostics separately from "
+            "authenticated broker instrument status. RSS no-match cannot "
+            "prove no multi-day halt; missing or contradictory evidence is "
+            "UNKNOWN and cannot certify a regular-session order."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "account_id": {"type": "string"},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "side": {"type": "string", "enum": ["BUY", "SELL"]},
+                "refresh": {"type": "boolean", "default": True},
+                "official_sources": {"type": "boolean", "default": True,
+                                     "description": "Fetch read-only allowlisted official calendar, listing, and halt RSS evidence. Disabling leaves official evidence unknown."},
+            },
+            "required": ["tenant_session_id", "account_id", "orderbook_id", "side"],
             "additionalProperties": False,
         },
     },
@@ -1799,6 +1896,7 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_instrument_open_orders",
     "avanza_instrument_transactions",
     "avanza_instrument_state",
+    "avanza_venue_state",
     "avanza_protection_gaps",
     "avanza_sold_today_buyback_state",
     "avanza_recovery_reachability",

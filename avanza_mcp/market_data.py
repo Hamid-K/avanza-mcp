@@ -149,6 +149,18 @@ def chart_date_text(value: Any) -> str:
     return text
 
 
+def _chart_resolution_name(value: Any) -> str | None:
+    if hasattr(value, "value"):
+        value = value.value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        canonical, _ = map_instrument_chart_resolution(value)
+        return canonical
+    except ValueError:
+        return None
+
+
 def instrument_chart_summary_from_payload(
     payload: Any,
     *,
@@ -183,22 +195,37 @@ def instrument_chart_summary_from_payload(
             }
         )
 
-    metadata = payload_dict.get("metadata")
-    metadata_dict = payload_to_dict(metadata)
-    actual_resolution = metadata_dict.get("resolution")
-    if hasattr(actual_resolution, "value"):
-        actual_resolution = actual_resolution.value
-    actual_resolution = str(actual_resolution or resolution)
+    metadata_dict = payload_to_dict(payload_dict.get("metadata"))
+    raw_resolution = metadata_dict.get("resolution")
+    resolution_metadata = payload_to_dict(raw_resolution)
+    requested_resolution = _chart_resolution_name(resolution) or resolution
+    actual_resolution = _chart_resolution_name(
+        resolution_metadata.get("chartResolution") if resolution_metadata else raw_resolution
+    )
+    resolution_warnings: list[str] = []
+    if raw_resolution is not None and actual_resolution is None:
+        resolution_warnings.append("Provider chart resolution metadata is invalid; using requested resolution.")
+    actual_resolution = actual_resolution or requested_resolution
+    available_resolutions: list[str] = []
+    raw_available = resolution_metadata.get("availableResolutions")
+    if isinstance(raw_available, (list, tuple)):
+        for value in raw_available:
+            canonical = _chart_resolution_name(value)
+            if canonical and canonical not in available_resolutions:
+                available_resolutions.append(canonical)
+    elif raw_available is not None:
+        resolution_warnings.append("Provider available chart resolutions metadata is invalid; choices unavailable.")
 
     from_value = payload_dict.get("from")
     if from_value is None:
         from_value = payload_dict.get("from_")
 
-    return {
+    result: dict[str, Any] = {
         "orderbook_id": orderbook_id,
         "period": period,
-        "requested_resolution": resolution,
+        "requested_resolution": requested_resolution,
         "resolution": actual_resolution,
+        "available_resolutions": available_resolutions,
         "from": from_value,
         "to": payload_dict.get("to"),
         "previous_closing_price": utils.scalar_number(
@@ -209,6 +236,9 @@ def instrument_chart_summary_from_payload(
         "point_count": len(points),
         "points": points,
     }
+    if resolution_warnings:
+        result["warnings"] = resolution_warnings
+    return result
 
 
 def normalize_relative_unit(unit: Any) -> str:

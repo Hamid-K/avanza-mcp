@@ -2,8 +2,8 @@
 
 Semantics mirror the TUI toggles exactly: the bridge is opt-in (never
 auto-started), disabling R/W revokes live-trading authorization, and the
-session file is rewritten on every mode change. Arming live trading from the
-web requires the typed "LIVE" confirmation.
+session file is rewritten on every mode change. Live authorization is scoped
+to explicit accounts, and enabling it atomically leaves paper mode.
 """
 
 import asyncio
@@ -58,44 +58,131 @@ async def mcp_bridge(request: Request):
 @router.post("/api/mcp/read-write")
 async def mcp_read_write(request: Request):
     kernel = _kernel(request)
-    body = await request.json()
-    enabled = bool(body.get("enabled", False))
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+        return JSONResponse({"error": "invalid_request", "detail": "Supply boolean enabled."}, status_code=400)
+    enabled = body["enabled"]
 
-    def work() -> None:
+    def work():
+        if kernel.mcp_write_enabled != enabled:
+            kernel.live_authorization_revision += 1
         kernel.mcp_write_enabled = enabled
         if not kernel.mcp_write_enabled:
-            kernel.live_trading_allowed_for_session = False
+            kernel.revoke_all_live_authorizations()
         kernel.update_mcp_session_file()
         mode = "read/write" if kernel.mcp_write_enabled else "read-only"
         kernel.write_mcp_log(f"MCP mode: {mode}.")
+        kernel.update_mode_toggles()
+        return mcp_status_web_payload(kernel)
 
-    await _run(kernel, work)
-    kernel.update_mode_toggles()
-    return mcp_status_web_payload(kernel)
+    return await _run(kernel, work)
 
 
 @router.post("/api/mcp/live-trading")
 async def mcp_live_trading(request: Request):
     kernel = _kernel(request)
-    body = await request.json()
-    enabled = bool(body.get("enabled", False))
-    if enabled:
-        if not kernel.mcp_write_enabled:
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if (
+        not isinstance(body, dict)
+        or type(body.get("enabled")) is not bool
+        or type(body.get("acknowledge", False)) is not bool
+        or body.get("scope", "account") not in ("account", "all")
+    ):
+        return JSONResponse(
+            {"error": "invalid_request", "detail": "Supply boolean enabled/acknowledge and scope account or all."},
+            status_code=400,
+        )
+    enabled = body["enabled"]
+    scope = body.get("scope", "account")
+    if scope == "account" and any(
+        not isinstance(body.get(key), str) or not body[key].strip()
+        for key in ("tenant_session_id", "account_id")
+    ):
+        return JSONResponse(
+            {"error": "account_scope_required", "detail": "Supply explicit tenant_session_id and account_id."},
+            status_code=400,
+        )
+
+    def work():
+        if scope == "account" and (
+            body["tenant_session_id"] != kernel.active_session_id
+            or body["account_id"] != kernel.selected_account_id
+        ):
+            return JSONResponse(
+                {"error": "account_context_changed", "detail": "The selected session or account changed; refresh before retrying."},
+                status_code=409,
+            )
+        if enabled and not kernel.mcp_write_enabled:
             return JSONResponse(
                 {"error": "read_write_required", "detail": "Enable MCP R/W mode before authorizing live trading."},
                 status_code=409,
             )
-        if not bool(body.get("acknowledge", False)):
+        if enabled and not body.get("acknowledge", False):
             return JSONResponse(
                 {"error": "acknowledge_required", "detail": "Confirm live trading authorization."},
                 status_code=403,
             )
 
-    def work() -> None:
-        kernel.live_trading_allowed_for_session = enabled
-        state = "AUTHORIZED" if enabled else "revoked"
-        kernel.write_mcp_log(f"Live trading for this session: {state} (web).")
+        previous_paper = kernel.paper_mode_enabled
+        previous_grants = set(kernel.live_trading_authorized_accounts)
+        try:
+            if enabled:
+                kernel.paper_mode_enabled = False
+                if kernel.paper_mode_enabled:
+                    raise PermissionError("Paper mode could not be disabled.")
+                if previous_paper:
+                    kernel.live_authorization_revision += 1
+            if scope == "all":
+                if enabled:
+                    kernel.authorize_all_live_accounts()
+                else:
+                    kernel.revoke_all_live_authorizations()
+            else:
+                kernel.set_account_live_authorization(
+                    enabled, account_id=body["account_id"],
+                    tenant_session_id=body["tenant_session_id"],
+                )
+            kernel.update_mcp_session_file()
+            state = "AUTHORIZED" if enabled else "revoked"
+            kernel.write_mcp_log(f"Live trading authorization ({scope}): {state} (web).")
+            payload = mcp_status_web_payload(kernel)
+            if enabled and previous_paper:
+                kernel.record_event(
+                    "trading", "paper_mode_toggled_from_web",
+                    {"paper_mode": False, "previous_paper_mode": previous_paper, "acknowledged": True},
+                )
+            kernel.on_state_changed("mcp_status", payload)
+        except Exception as exc:
+            if enabled:
+                kernel.live_trading_authorized_accounts.clear()
+                kernel.live_trading_authorized_accounts.update(previous_grants)
+                kernel.paper_mode_enabled = previous_paper
+                kernel.live_authorization_revision += 1
+            try:
+                kernel.update_mcp_session_file()
+            except Exception:
+                pass
+            try:
+                kernel.update_mode_toggles()
+            except Exception:
+                pass
+            if isinstance(exc, PermissionError):
+                return JSONResponse({"error": "authorization_forbidden", "detail": str(exc)}, status_code=403)
+            if isinstance(exc, ValueError):
+                return JSONResponse({"error": "authorization_conflict", "detail": str(exc)}, status_code=409)
+            return JSONResponse(
+                {"error": "authorization_failed", "detail": (
+                    "Live authorization failed; prior paper mode and grants were restored."
+                    if enabled else "Authorization was revoked, but its status could not be saved."
+                )},
+                status_code=502,
+            )
+        return payload
 
-    await _run(kernel, work)
-    kernel.update_mode_toggles()
-    return mcp_status_web_payload(kernel)
+    return await _run(kernel, work)

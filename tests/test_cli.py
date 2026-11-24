@@ -48,6 +48,16 @@ def isolate_runtime_files(monkeypatch, tmp_path):
     monkeypatch.setenv("AVANZA_UPDATE_CHECK_ENABLED", "0")
 
 
+def register_synthetic_tenant(app, avanza, *, accounts=None, account_id="acc-1"):
+    session = app.register_tenant_session(
+        avanza,
+        {"accounts": accounts if accounts is not None else [{"id": account_id, "name": "Synthetic"}]},
+        None, [], [], label="Test Session",
+    )
+    app.load_active_state_from_tenant(session)
+    return session
+
+
 def test_avanza_regular_order_routes_match_reviewed_upstream_fix():
     assert Route.ORDER_PLACE_PATH.value == "/_api/trading/order-entry/order/new"
     assert Route.ORDER_DELETE_PATH.value == "/_api/trading/order-entry/order/delete"
@@ -1008,6 +1018,7 @@ def test_tui_login_hides_credentials_and_shows_workspace(monkeypatch, tmp_path):
                 )
             app.mcp_write_enabled = True
             app.execute_mcp_tool("avanza_live_session_authorize", {"acknowledge": True, "reason": "unit test"})
+            app.paper_mode_enabled = False
             with pytest.raises(ValueError, match="strategy_intent is required"):
                 app.execute_mcp_tool(
                     "avanza_stoploss_delete",
@@ -1218,8 +1229,8 @@ def test_mcp_stoploss_snapshots_include_stop_loss_id_and_order_book_id():
             return {"quote": {"last": 200, "changePercent": 1.0}}
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
+    session = register_synthetic_tenant(app, FakeAvanza())
+    session.account_snapshots["acc-1"].stoploss_refreshed_at = None
 
     stoplosses = app.execute_mcp_tool("avanza_stoplosses", {"account_id": "acc-1"})
     assert stoplosses["stoplosses"]
@@ -1273,11 +1284,10 @@ def test_mcp_live_stoploss_rejects_foreign_order_valid_days_above_one():
             raise AssertionError("Live placement must be blocked by order_valid_days safety guard.")
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
+    register_synthetic_tenant(app, FakeAvanza())
     app.mcp_write_enabled = True
-    app.active_session_id = "test-session"
     app.execute_mcp_tool("avanza_live_session_authorize", {"acknowledge": True, "reason": "unit test"})
+    app.paper_mode_enabled = False
 
     dry_run = app.execute_mcp_tool(
         "avanza_stoploss_set",
@@ -1382,8 +1392,8 @@ def test_mcp_open_orders_include_ids_side_and_raw_shapes():
             return {"quote": {"last": 100, "changePercent": 0.1}}
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
+    session = register_synthetic_tenant(app, FakeAvanza())
+    session.account_snapshots["acc-1"].open_orders_refreshed_at = None
 
     open_orders = app.execute_mcp_tool("avanza_open_orders", {"account_id": "acc-1"})
     assert len(open_orders["orders"]) == 2
@@ -1425,7 +1435,6 @@ def test_mcp_open_orders_include_ids_side_and_raw_shapes():
 
 def test_mcp_capabilities_and_live_session_authorization():
     from avanza_mcp.tui.app import AvanzaTradingTui
-    from avanza_mcp.rendering import account_rows_from_overview
 
     class FakeAvanza:
         def get_overview(self):
@@ -1452,14 +1461,14 @@ def test_mcp_capabilities_and_live_session_authorization():
             return []
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.accounts = account_rows_from_overview(app.avanza.get_overview())
-    app.selected_account_id = "acc-1"
+    fake = FakeAvanza()
+    register_synthetic_tenant(app, fake, accounts=fake.get_overview()["accounts"])
     status = app.execute_mcp_tool("avanza_capabilities", {})
     assert status["live_trading_allowed_for_this_session"] is False
     assert status["can_place_live_orders"] is False
     assert status["mcp_contract_revision"] == "2026-09-12.position-protection-v2"
     assert status["contract_features"] == {
+        "account_live_authorization": True,
         "tenant_session_scope": True,
         "transactions_include_raw": True,
         "live_stop_strategy_metadata": True,
@@ -1473,12 +1482,15 @@ def test_mcp_capabilities_and_live_session_authorization():
         app.execute_mcp_tool("avanza_live_session_authorize", {"acknowledge": True})
 
     app.mcp_write_enabled = True
-    app.active_session_id = "test-session"
     auth = app.execute_mcp_tool(
         "avanza_live_session_authorize",
         {"acknowledge": True, "reason": "unit test authorization"},
     )
     assert auth["live_trading_allowed_for_this_session"] is True
+    status_after = app.execute_mcp_tool("avanza_status", {})
+    assert app.paper_mode_enabled is True
+    assert status_after["can_place_live_orders"] is False
+    app.paper_mode_enabled = False
     status_after = app.execute_mcp_tool("avanza_status", {})
     assert status_after["can_place_live_orders"] is True
     revoked = app.execute_mcp_tool("avanza_live_session_revoke", {})
@@ -2128,11 +2140,10 @@ def test_mcp_stoploss_mutation_response_includes_readback_and_batch_dry_run():
             return {"withOrderbook": [], "withoutOrderbook": []}
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
+    register_synthetic_tenant(app, FakeAvanza())
     app.mcp_write_enabled = True
-    app.active_session_id = "test-session"
     app.execute_mcp_tool("avanza_live_session_authorize", {"acknowledge": True, "reason": "unit test"})
+    app.paper_mode_enabled = False
 
     placed = app.execute_mcp_tool(
         "avanza_stoploss_set",
@@ -2181,11 +2192,10 @@ def test_mcp_stoploss_strategy_intent_blocks_missing_or_misclassified_live_rows(
             raise AssertionError("Strategy-intent validation must block placement.")
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
+    register_synthetic_tenant(app, FakeAvanza())
     app.mcp_write_enabled = True
-    app.active_session_id = "test-session"
     app.execute_mcp_tool("avanza_live_session_authorize", {"acknowledge": True, "reason": "unit test"})
+    app.paper_mode_enabled = False
 
     base = {
         "account_id": "acc-1",
@@ -2266,9 +2276,7 @@ def test_mcp_stoploss_delete_requires_matching_durable_strategy_intent():
             return {"deleted": True, "account_id": account_id, "stop_loss_id": stop_loss_id}
 
     app = AvanzaTradingTui()
-    app.avanza = FakeAvanza()
-    app.selected_account_id = "acc-1"
-    app.active_session_id = "test-session"
+    register_synthetic_tenant(app, FakeAvanza())
     app.stoploss_strategy_registry.register_existing(
         {
             "account_id": "acc-1",
@@ -2330,6 +2338,7 @@ def test_mcp_stoploss_delete_requires_matching_durable_strategy_intent():
         "avanza_live_session_authorize",
         {"acknowledge": True, "reason": "unit test"},
     )
+    app.paper_mode_enabled = False
     deleted = app.execute_mcp_tool(
         "avanza_stoploss_delete",
         {
@@ -3264,8 +3273,10 @@ def test_mcp_live_monetary_stop_rejects_static_known_currency_without_remote_rea
     fake = _static_currency_failure_avanza()
     monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *_args, **_kwargs: {})
     app = AvanzaTradingTui()
-    app.avanza = fake
-    monkeypatch.setattr(app, "require_mcp_write", lambda _confirmed: None)
+    register_synthetic_tenant(app, fake)
+    app.mcp_write_enabled = True
+    app.set_account_live_authorization(True, account_id="acc-1", tenant_session_id=app.active_session_id)
+    app.paper_mode_enabled = False
 
     with pytest.raises(ValueError, match="SEK is unverified.*KNOWN_ORDERBOOK_METADATA"):
         app.execute_mcp_tool(
@@ -5079,7 +5090,12 @@ def test_mcp_tools_catalog_exposes_tenant_session_scope_fields():
             assert "tenant_session_id" in properties
         if name in TENANT_SESSION_SCOPED_TOOLS and name not in PAPER_SESSION_ID_TOOLS and name != "avanza_select_session":
             assert "session_id" in properties
-        if name not in TENANT_SESSION_SCOPED_TOOLS:
+        if name == "avanza_instrument_chart_bundle":
+            # Instrument reads are public; private overlays have explicit conditional scope.
+            assert "tenant_session_id" in properties
+            assert "session_id" not in properties
+            assert properties["include_private_markers"]["default"] is False
+        elif name not in TENANT_SESSION_SCOPED_TOOLS:
             assert "tenant_session_id" not in properties
             if name != "avanza_select_session":
                 assert "session_id" not in properties
@@ -5094,6 +5110,829 @@ def test_mcp_tools_catalog_exposes_tenant_session_scope_fields():
     assert transactions_schema["additionalProperties"] is False
     assert transactions_schema["properties"]["include_raw"]["default"] is False
     assert "unnormalized broker transaction payload" in transactions_schema["properties"]["include_raw"]["description"]
+
+    venue_schema = scoped_tools["avanza_venue_state"]["inputSchema"]
+    assert {"tenant_session_id", "account_id", "orderbook_id", "side"} <= set(
+        venue_schema["required"]
+    )
+    assert venue_schema["additionalProperties"] is False
+
+
+def test_mcp_venue_state_exact_tenant_is_diagnostic_without_official_evidence():
+    from datetime import timezone
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def get_market_data(self, _orderbook_id):
+            return {
+                "orderbookId": "ob-1",
+                "ticker": "TEST",
+                "marketPlaceName": "NASDAQ",
+                "quote": {
+                    "last": 100,
+                    "updated": datetime.now(timezone.utc).isoformat(),
+                    "tradingStatus": "REGULAR_TRADING",
+                },
+            }
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    result = app.execute_mcp_tool(
+        "avanza_venue_state",
+        {
+            "tenant_session_id": session.session_id,
+            "account_id": "acc-1",
+            "orderbook_id": "ob-1",
+            "side": "BUY",
+            "official_sources": False,
+        },
+    )
+    assert result["tenant_session_id"] == session.session_id
+    assert result["account_id"] == "acc-1"
+    assert result["ready_for_regular_order"] is False
+    assert "CALENDAR_EVIDENCE_MISSING" in result["blockers"]
+    assert "HALT_EVIDENCE_MISSING" in result["blockers"]
+    assert "BROKER_SIDE_ELIGIBILITY_UNPROVEN" in result["blockers"]
+    with pytest.raises(ValueError, match="authenticated tenant session"):
+        app.execute_mcp_tool(
+            "avanza_venue_state",
+            {
+                "tenant_session_id": session.session_id,
+                "account_id": "foreign-account",
+                "orderbook_id": "ob-1",
+                "side": "BUY",
+            },
+        )
+
+
+def test_mcp_venue_state_resolves_cold_exact_book_metadata_and_rejects_conflict(monkeypatch):
+    from datetime import timezone
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        quote_orderbook_id = "ob-1"
+
+        def get_market_data(self, _orderbook_id):
+            return {
+                "orderbook": {"id": self.quote_orderbook_id},
+                "quote": {
+                    "updated": datetime.now(timezone.utc).isoformat(),
+                    "tradingStatus": None,
+                },
+            }
+
+    app = AvanzaTradingTui()
+    avanza = FakeAvanza()
+    session = register_synthetic_tenant(app, avanza)
+    guide = {
+        "orderbook": {"id": "ob-1"},
+        "tickerSymbol": "CRWV",
+        "marketPlaceName": "NASDAQ",
+    }
+    monkeypatch.setattr(
+        "avanza_mcp.core.bridge.avanza_ext.avanza_private_get",
+        lambda *_args, **_kwargs: guide,
+    )
+    args = {
+        "tenant_session_id": session.session_id,
+        "account_id": "acc-1",
+        "orderbook_id": "ob-1",
+        "side": "BUY",
+        "official_sources": False,
+    }
+    result = app.execute_mcp_tool("avanza_venue_state", args)
+    assert result["symbol"] == "CRWV"
+    assert result["market"] == "NASDAQ"
+    assert result["broker_quote_identity"] == "EXACT"
+    assert result["broker_guide_identity"] == "EXACT"
+    assert result["broker_identity_conflict"] is False
+    assert result["broker_quote_error"] is None
+    assert result["broker_quote_timestamp_source"] == "RAW_BROKER_UPDATED_OR_TIME_OF_LAST"
+    assert result["ready_for_regular_order"] is False
+
+    guide["orderbook"] = {"id": "wrong-book"}
+    conflicted = app.execute_mcp_tool("avanza_venue_state", args)
+    assert conflicted["broker_identity_conflict"] is True
+    assert conflicted["broker_guide_identity"] == "CONFLICT"
+    assert conflicted["symbol"] == ""
+    assert conflicted["market"] == ""
+    assert "BROKER_STATUS_SOURCE_OR_SCOPE_INVALID" in conflicted["blockers"]
+    assert conflicted["ready_for_regular_order"] is False
+
+    guide["orderbook"] = {"id": "ob-1"}
+    avanza.quote_orderbook_id = "wrong-book"
+    app.quote_payload_checked_at.clear()
+    quote_conflicted = app.execute_mcp_tool("avanza_venue_state", args)
+    assert quote_conflicted["broker_quote_identity"] == "CONFLICT"
+    assert quote_conflicted["broker_identity_conflict"] is True
+    assert quote_conflicted["ready_for_regular_order"] is False
+
+
+@pytest.mark.parametrize(
+    ("orderbook_payload", "expected_identity", "expected_status_time"),
+    [
+        (
+            {
+                "id": "ob-1", "orderbookStatus": "OPEN",
+                "orderbookStatusUpdatedAt": "2026-10-19T16:00:00Z",
+                "buyable": True, "sellable": True,
+            },
+            "EXACT",
+            "2026-10-19T16:00:00+00:00",
+        ),
+        ({"orderbookStatus": "OPEN", "buyable": True}, "UNVERIFIED", None),
+        ({"id": "wrong-book", "orderbookStatus": "OPEN"}, "CONFLICT", None),
+        ({"id": "ob-1", "orderbookStatus": "OPEN", "statusUpdatedAt": "2026-10-19T16:00:00"}, "EXACT", None),
+    ],
+)
+def test_mcp_venue_orderbook_status_is_sanitized_diagnostic_only(
+    monkeypatch, orderbook_payload, expected_identity, expected_status_time
+):
+    from datetime import timezone
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def get_market_data(self, _orderbook_id):
+            return {
+                "orderbookId": "ob-1",
+                "ticker": "TEST",
+                "marketPlaceName": "NASDAQ",
+                "quote": {
+                    "updated": datetime.now(timezone.utc).isoformat(),
+                    "tradingStatus": "REGULAR_TRADING",
+                },
+            }
+
+        def get_order_book(self, _orderbook_id):
+            return orderbook_payload
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    monkeypatch.setattr("avanza_mcp.core.bridge.avanza_ext.avanza_private_get", lambda *_a, **_k: None)
+    result = app.execute_mcp_tool(
+        "avanza_venue_state",
+        {
+            "tenant_session_id": session.session_id,
+            "account_id": "acc-1",
+            "orderbook_id": "ob-1",
+            "side": "BUY",
+            "official_sources": False,
+        },
+    )
+    diagnostic = result["broker_orderbook_diagnostic"]
+    assert diagnostic["source"] == "AUTHENTICATED_AVANZA_ORDERBOOK"
+    assert diagnostic["identity"] == expected_identity
+    assert diagnostic["status_field"] == "orderbookStatus"
+    assert diagnostic["status_value"] == "OPEN"
+    assert diagnostic["status_as_of"] == expected_status_time
+    assert diagnostic["field_inventory_scope"] == "ROOT_AND_ONE_LEVEL_NESTED"
+    assert {row["path"] for row in diagnostic["field_inventory"]} >= {"orderbookStatus"}
+    assert diagnostic["field_inventory_truncated"] is False
+    assert diagnostic["account_scope_verified"] is False
+    assert diagnostic["side_eligibility_verified"] is False
+    assert diagnostic["used_for_readiness"] is False
+    assert result["ready_for_regular_order"] is False
+    assert "BROKER_SIDE_ELIGIBILITY_UNPROVEN" in result["blockers"]
+    assert "CALENDAR_EVIDENCE_MISSING" in result["blockers"]
+    assert "HALT_EVIDENCE_MISSING" in result["blockers"]
+    assert "buyable" not in diagnostic and "sellable" not in diagnostic
+
+
+def test_mcp_venue_orderbook_field_inventory_is_bounded_sanitized_and_not_readiness(monkeypatch):
+    from datetime import timezone
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    secret = "private-broker-value-never-returned"
+    orderbook_payload = {
+        "id": "ob-1",
+        "quote": {
+            "tradingStatus": secret,
+            "statusUpdatedAt": "2026-10-19T16:00:00Z",
+            "statusDetails": {"nestedStatus": secret},
+        },
+        "bad.status.key": secret,
+        **{f"statusAux{index:03d}": secret for index in range(70)},
+    }
+
+    class FakeAvanza:
+        def get_market_data(self, _orderbook_id):
+            return {
+                "orderbookId": "ob-1", "ticker": "TEST", "marketPlaceName": "NASDAQ",
+                "quote": {"updated": datetime.now(timezone.utc).isoformat()},
+            }
+
+        def get_order_book(self, _orderbook_id):
+            return orderbook_payload
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    monkeypatch.setattr("avanza_mcp.core.bridge.avanza_ext.avanza_private_get", lambda *_a, **_k: None)
+    result = app.execute_mcp_tool(
+        "avanza_venue_state",
+        {"tenant_session_id": session.session_id, "account_id": "acc-1", "orderbook_id": "ob-1", "side": "SELL", "official_sources": False},
+    )
+    diagnostic = result["broker_orderbook_diagnostic"]
+    inventory = diagnostic["field_inventory"]
+    assert len(inventory) == 48
+    assert diagnostic["field_inventory_truncated"] is True
+    assert {row["path"] for row in inventory} >= {"quote.tradingStatus", "quote.statusUpdatedAt"}
+    assert {row["value_type"] for row in inventory} == {"TEXT", "OBJECT"}
+    assert all(set(row) == {"path", "value_type"} for row in inventory)
+    assert "bad.status.key" not in {row["path"] for row in inventory}
+    assert secret not in str(result)
+    assert diagnostic["status_field"] is None
+    assert diagnostic["status_as_of"] is None
+    assert diagnostic["account_scope_verified"] is False
+    assert diagnostic["side_eligibility_verified"] is False
+    assert diagnostic["used_for_readiness"] is False
+    assert result["ready_for_regular_order"] is False
+
+
+def test_mcp_venue_orderbook_unavailable_does_not_borrow_quote_time(monkeypatch):
+    from datetime import timezone
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def get_market_data(self, _orderbook_id):
+            return {
+                "orderbookId": "ob-1",
+                "ticker": "TEST",
+                "marketPlaceName": "NASDAQ",
+                "quote": {"updated": datetime.now(timezone.utc).isoformat()},
+            }
+
+        def get_order_book(self, _orderbook_id):
+            raise RuntimeError("route unavailable")
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    monkeypatch.setattr("avanza_mcp.core.bridge.avanza_ext.avanza_private_get", lambda *_a, **_k: None)
+    result = app.execute_mcp_tool(
+        "avanza_venue_state",
+        {
+            "tenant_session_id": session.session_id,
+            "account_id": "acc-1",
+            "orderbook_id": "ob-1",
+            "side": "SELL",
+            "official_sources": False,
+        },
+    )
+    diagnostic = result["broker_orderbook_diagnostic"]
+    assert diagnostic["route_available"] is False
+    assert diagnostic["identity"] == "UNVERIFIED"
+    assert diagnostic["status_field"] is None
+    assert diagnostic["status_as_of"] is None
+    assert diagnostic["field_inventory"] == []
+    assert diagnostic["field_inventory_truncated"] is False
+    assert diagnostic["used_for_readiness"] is False
+    assert result["broker_quote_timestamp_source"] == "RAW_BROKER_UPDATED_OR_TIME_OF_LAST"
+    assert result["ready_for_regular_order"] is False
+
+
+def test_mcp_venue_binds_official_calendar_listing_but_rss_no_match_stays_unknown(monkeypatch):
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def get_market_data(self, _orderbook_id):
+            return {"orderbookId": "ob-1", "ticker": "CRWD", "marketPlaceName": "NASDAQ",
+                    "quote": {"updated": datetime.now(timezone.utc).isoformat(),
+                              "tradingStatus": "REGULAR_TRADING"}}
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    monkeypatch.setattr("avanza_mcp.core.bridge.avanza_ext.avanza_private_get", lambda *_a, **_k: None)
+
+    def official(*, now, symbol, market):
+        assert (symbol, market) == ("CRWD", "NASDAQ")
+        return {
+            "calendar_evidence": {
+                "source_url": "https://www.nasdaqtrader.com/Trader.aspx?id=Calendar",
+                "fetched_at": now.isoformat(),
+                "session_date": now.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                "session_kind": "FULL_SESSION",
+            },
+            "listing_evidence": {"state": "EXACT_LISTED", "symbol": "CRWD", "market": "NASDAQ"},
+            "halt_evidence": None,
+            "halt_rss_diagnostic": {"matching_items": 0, "complete": False,
+                                    "feed_scope": "HALTS_INITIATED_TODAY_ONLY"},
+            "official_sources": [{"source_id": "NASDAQ_CALENDAR", "source_sha256": "a" * 64}],
+        }
+
+    monkeypatch.setattr("avanza_mcp.core.bridge.fetch_official_us_venue_evidence", official)
+    result = app.execute_mcp_tool(
+        "avanza_venue_state",
+        {"tenant_session_id": session.session_id, "account_id": "acc-1",
+         "orderbook_id": "ob-1", "side": "BUY"},
+    )
+    assert result["calendar_state"] in {"FULL_SESSION", "UNKNOWN"}  # Actual wall clock may be outside 2026.
+    assert result["listing_evidence"]["state"] == "EXACT_LISTED"
+    assert result["halt_rss_diagnostic"]["matching_items"] == 0
+    assert "HALT_EVIDENCE_MISSING" in result["blockers"]
+    assert "BROKER_SIDE_ELIGIBILITY_UNPROVEN" in result["blockers"]
+    assert result["ready_for_regular_order"] is False
+
+
+def _campaign_cash_withdrawal_fixture():
+    return {
+        "transactionId": "posted-cash-1",
+        "account": {"id": "acc-1"},
+        "type": "WITHDRAW",
+        "backofficeType": "PARTIAL_REPURCHASE_DATA_CLEARING",
+        "tradeDate": "2026-10-16",
+        "amount": {"value": -500, "unit": "SEK", "unitType": "MONETARY"},
+        "orderbook": None,
+        "instrumentName": None,
+        "isin": None,
+        "volume": None,
+        "priceInTradedCurrency": None,
+        "priceInTransactionCurrency": None,
+        "commission": None,
+        "noteId": None,
+        "intraday": False,
+        "cancelled": False,
+    }
+
+
+@pytest.mark.parametrize("override,error", [
+    ({}, None),
+    ({"account": None}, "without exact account ID"),
+    ({"type": "UNKNOWN"}, "without orderbook ID"),
+    ({"type": "BUY"}, "without orderbook ID"),
+    ({"type": "SELL"}, "without orderbook ID"),
+    ({"backofficeType": "SECURITY_REDEMPTION"}, "without orderbook ID"),
+    ({"volume": 1}, "without orderbook ID"),
+    ({"volume": "invalid"}, "without orderbook ID"),
+    ({"volume": 0}, "without orderbook ID"),
+    ({"priceInTradedCurrency": {"value": 1}}, "without orderbook ID"),
+    ({"priceInTransactionCurrency": 0}, "without orderbook ID"),
+    ({"isin": "TEST-ISIN"}, "without orderbook ID"),
+    ({"instrument": {"id": "security-1"}}, "without orderbook ID"),
+    ({"instrument": {}}, "without orderbook ID"),
+    ({"instrument": "malformed"}, "without orderbook ID"),
+    ({"orderId": "execution-order"}, "without orderbook ID"),
+    ({"executionId": "execution-1"}, "without orderbook ID"),
+    ({"side": "SELL"}, "without orderbook ID"),
+    ({"orderbook": {"id": "ob-1"}}, "unclassified same-book execution"),
+    ({"amount": {"value": 500, "unit": "SEK", "unitType": "MONETARY"}}, "without orderbook ID"),
+    ({"amount": {"value": float("nan"), "unit": "SEK", "unitType": "MONETARY"}}, "without orderbook ID"),
+    ({"amount": {"value": -500, "unit": "SEK", "unitType": "UNITS"}}, "without orderbook ID"),
+    ({"tradeDate": "invalid"}, "without orderbook ID"),
+    ({"transactionId": "intra-day-cash"}, "without orderbook ID"),
+    ({"intraday": True}, "without orderbook ID"),
+    ({"intraday": None}, "without orderbook ID"),
+    ({"cancelled": True}, "without orderbook ID"),
+    ({"cancelled": None}, "without orderbook ID"),
+    ({"status": "REJECTED"}, "without orderbook ID"),
+])
+def test_mcp_campaign_sell_source_cash_withdrawal_boundary(monkeypatch, override, error):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def get_transactions_details(self, **_kwargs):
+            return {"totalCount": 2, "transactions": [
+                {"transactionId": "posted-sale-1", "account": {"id": "acc-1"},
+                 "orderbook": {"id": "ob-1"}, "type": "SELL",
+                 "tradeDate": "2026-10-16", "volume": 3,
+                 "priceInTransactionCurrency": 100, "amount": 300},
+                {**_campaign_cash_withdrawal_fixture(), **override},
+            ]}
+
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, FakeAvanza())
+    monkeypatch.setattr(app.position_strategy_registry, "lookup", lambda *_a: {
+        "tenant_session_id": session.session_id, "source": "MCP_REVIEWED_CLEAN_SHEET",
+        "updated_at": "2026-10-15T14:00:00+00:00",
+    })
+    kwargs = dict(account_id="acc-1", orderbook_id="ob-1", transition={
+        "source_transaction_id": "posted-sale-1", "source_transaction_at": "2026-10-16",
+        "source_antal": 3, "stop_terminal_cause": "UNKNOWN",
+    })
+    if error:
+        with pytest.raises(ValueError, match=error):
+            app.verified_campaign_sell_source(session.avanza, **kwargs)
+    else:
+        proof = app.verified_campaign_sell_source(session.avanza, **kwargs)
+        assert proof["chronology_complete"] is True
+        assert proof["intervening_source_ids"] == ["posted-sale-1"]
+        assert proof["excluded_cash_source_ids"] == ["posted-cash-1"]
+
+
+def test_mcp_campaign_sell_source_requires_durable_exact_raw_transaction(monkeypatch):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def __init__(self):
+            self.total_count = None
+            self.rows = [
+                {
+                    "transactionId": "posted-sale-1",
+                    "account": {"id": "acc-1"},
+                    "orderbook": {"id": "ob-1"},
+                    "type": "SELL",
+                    "tradeDate": "2026-10-16",
+                    "volume": 3,
+                    "priceInTransactionCurrency": 100,
+                    "amount": 300,
+                }
+            ]
+
+        def get_transactions_details(self, **_kwargs):
+            payload = {"transactions": self.rows}
+            if self.total_count is not None:
+                payload["totalCount"] = self.total_count
+            return payload
+
+    app = AvanzaTradingTui()
+    avanza = FakeAvanza()
+    session = register_synthetic_tenant(app, avanza)
+    existing_entry = {
+        "tenant_session_id": session.session_id,
+        "source": "MCP_REVIEWED_CLEAN_SHEET",
+        "source_snapshot_at": "2026-10-15T13:59:00+00:00",
+        "updated_at": "2026-10-15T14:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        app.position_strategy_registry,
+        "lookup",
+        lambda _account, _book: existing_entry,
+    )
+    proof = app.verified_campaign_sell_source(
+        session.avanza,
+        account_id="acc-1",
+        orderbook_id="ob-1",
+        transition={
+            "source_transaction_id": "posted-sale-1",
+            "source_transaction_at": "2026-10-16",
+            "source_antal": 3,
+            "stop_terminal_cause": "UNKNOWN",
+        },
+    )
+    assert proof["durable"] is True
+    assert proof["tenant_session_id"] == session.session_id
+    assert proof["transaction_id"] == "posted-sale-1"
+    assert proof["chronology_complete"] is True
+    assert proof["chronology_anchor"] == "2026-10-15T14:00:00+00:00"
+    assert proof["intervening_source_ids"] == ["posted-sale-1"]
+    avanza.total_count = "2"
+    with pytest.raises(ValueError, match="chronology is truncated"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    avanza.total_count = None
+
+    with pytest.raises(ValueError, match="durable broker SELL ID"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "intra-day-123",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    with pytest.raises(ValueError, match="exact account, book, date and Antal"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 4,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    avanza.rows.append(
+        {
+            "transactionId": "posted-sale-2",
+            "account": {"id": "acc-1"},
+            "orderbook": {"id": "ob-1"},
+            "type": "SELL",
+            "tradeDate": "2026-10-16",
+            "volume": 2,
+            "priceInTransactionCurrency": 99,
+            "amount": 198,
+        }
+    )
+    avanza.rows.append(
+        {
+            "transactionId": "posted-buy-1",
+            "account": {"id": "acc-1"},
+            "orderbook": {"id": "ob-1"},
+            "type": "BUY",
+            "tradeDate": "2026-10-16",
+            "volume": 2,
+            "priceInTransactionCurrency": 98,
+            "amount": -196,
+        }
+    )
+    with pytest.raises(ValueError, match="MULTI_FILL_TRANSITION_REQUIRED"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    avanza.rows = avanza.rows[:1]
+    avanza.rows[0]["status"] = "REJECTED"
+    with pytest.raises(ValueError, match="confirmed execution status"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    existing_entry["updated_at"] = "2026-10-16T15:00:00+02:00"
+    existing_entry["source_snapshot_at"] = None
+    avanza.rows[0]["status"] = "FILLED"
+    with pytest.raises(ValueError, match="Same-day broker chronology"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-16",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+    existing_entry["updated_at"] = "2026-10-16T00:00:01+02:00"
+    avanza.rows = [
+        {
+            **avanza.rows[0],
+            "transactionId": "posted-sale-1",
+            "tradeDate": "2026-10-17",
+            "status": "FILLED",
+        },
+        {
+            **avanza.rows[0],
+            "transactionId": "prior-sale",
+            "tradeDate": "2026-10-15",
+            "volume": 2,
+            "amount": 200,
+            "status": "FILLED",
+        },
+        {
+            **avanza.rows[0],
+            "transactionId": "prior-buy",
+            "tradeDate": "2026-10-15",
+            "type": "BUY",
+            "volume": 2,
+            "amount": -200,
+            "status": "FILLED",
+        },
+    ]
+    with pytest.raises(ValueError, match="MULTI_FILL_TRANSITION_REQUIRED"):
+        app.verified_campaign_sell_source(
+            session.avanza,
+            account_id="acc-1",
+            orderbook_id="ob-1",
+            transition={
+                "source_transaction_id": "posted-sale-1",
+                "source_transaction_at": "2026-10-17",
+                "source_antal": 3,
+                "stop_terminal_cause": "UNKNOWN",
+            },
+        )
+
+
+def test_mcp_registry_write_reports_committed_if_post_audit_fails(monkeypatch):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    app.avanza = object()
+    app.selected_account_id = "acc-1"
+    live_state = {
+        "account_id": "acc-1",
+        "orderbook_id": "ob-1",
+        "stock": "Test Corp",
+        "holding": 10,
+        "active_buy_volume": 0,
+        "active_sell_volume": 0,
+        "active_buy_count": 0,
+        "active_sell_count": 0,
+        "open_buy_volume": 0,
+        "open_sell_volume": 0,
+        "open_buy_count": 0,
+        "open_sell_count": 0,
+    }
+    reads = 0
+
+    def audit(*_args, **_kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise RuntimeError("broker readback unavailable")
+        return {
+            "stoploss_strategy": {"complete": True},
+            "stop_error_count": 0,
+            "order_error_count": 0,
+            "position_strategy": {"positions": [live_state]},
+        }
+
+    monkeypatch.setattr(app, "require_mcp_metadata_write", lambda _confirmed: None)
+    monkeypatch.setattr(app, "position_strategy_live_snapshot", audit)
+    monkeypatch.setattr(app, "preview_existing_position_strategies", lambda *_a, **_k: [{"holding": 10}])
+    monkeypatch.setattr(app, "ensure_position_strategy_registry_writable", lambda: None)
+    monkeypatch.setattr(app, "persist_existing_position_strategies", lambda *_a, **_k: [{"holding": 10}])
+    result = app._execute_mcp_tool_inner(
+        "avanza_position_strategy_register_batch",
+        {
+            "account_id": "acc-1",
+            "confirm": True,
+            "items": [
+                {
+                    "order_book_id": "ob-1",
+                    "instrument": "Test Corp",
+                    **{
+                        field: live_state[field]
+                        for field in (
+                            "holding", "active_buy_volume", "active_sell_volume",
+                            "active_buy_count", "active_sell_count", "open_buy_volume",
+                            "open_sell_volume", "open_buy_count", "open_sell_count",
+                        )
+                    },
+                }
+            ],
+        },
+    )
+    assert result["ok"] is False
+    assert result["registry_write_committed"] is True
+    assert result["post_audit_available"] is False
+    assert result["campaign_transition_readback_confirmed"] is False
+    assert result["registered_count"] == 1
+    assert reads == 2
+
+
+@pytest.mark.parametrize("post_write_change", ["offsetting_trades", "cash_only", "ambiguous_cash"])
+def test_mcp_campaign_transition_rechecks_chronology_after_registry_write(monkeypatch, post_write_change):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class FakeAvanza:
+        def __init__(self):
+            self.rows = [
+                {
+                    "transactionId": "posted-sale-1",
+                    "account": {"id": "acc-1"},
+                    "orderbook": {"id": "ob-1"},
+                    "type": "SELL",
+                    "tradeDate": "2026-10-16",
+                    "volume": 3,
+                    "priceInTransactionCurrency": 100,
+                    "amount": 300,
+                    "status": "FILLED",
+                }
+            ]
+            self.reads = 0
+
+        def get_transactions_details(self, **_kwargs):
+            self.reads += 1
+            return {"transactions": list(self.rows), "totalCount": len(self.rows)}
+
+    app = AvanzaTradingTui()
+    avanza = FakeAvanza()
+    avanza.rows.append(_campaign_cash_withdrawal_fixture())
+    session = register_synthetic_tenant(app, avanza)
+    prior_entry = {
+        "tenant_session_id": session.session_id,
+        "source": "MCP_REVIEWED_CLEAN_SHEET",
+        "updated_at": "2026-10-15T14:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        app.position_strategy_registry,
+        "lookup",
+        lambda _account, _book: prior_entry,
+    )
+    live_state = {
+        "account_id": "acc-1",
+        "orderbook_id": "ob-1",
+        "stock": "Test Corp",
+        "holding": 10,
+        "active_buy_volume": 0,
+        "active_sell_volume": 0,
+        "active_buy_count": 0,
+        "active_sell_count": 0,
+        "open_buy_volume": 0,
+        "open_sell_volume": 0,
+        "open_buy_count": 0,
+        "open_sell_count": 0,
+    }
+    transition = {
+        "transition_id": "transition-1",
+        "source_transaction_id": "posted-sale-1",
+        "source_transaction_at": "2026-10-16",
+        "source_antal": 3,
+        "stop_terminal_cause": "UNKNOWN",
+    }
+
+    def audit(*_args, **_kwargs):
+        return {
+            "complete": True,
+            "stoploss_strategy": {"complete": True},
+            "stop_error_count": 0,
+            "order_error_count": 0,
+            "position_strategy": {
+                "positions": [
+                    {
+                        **live_state,
+                        "latest_campaign_transition": {
+                            "transition_id": "transition-1",
+                            "source_transaction_id": "posted-sale-1",
+                        },
+                    }
+                ]
+            },
+        }
+
+    def persist(*_args, **_kwargs):
+        if post_write_change == "cash_only":
+            return [{"holding": 10}]
+        if post_write_change == "ambiguous_cash":
+            avanza.rows[-1]["executionId"] = "new-execution-evidence"
+            return [{"holding": 10}]
+        # A second SELL and offsetting BUY leave the same net holding.
+        for side, source_id, amount in (
+            ("SELL", "posted-sale-2", 200),
+            ("BUY", "posted-buy-1", -200),
+        ):
+            avanza.rows.append(
+                {
+                    **avanza.rows[0],
+                    "transactionId": source_id,
+                    "type": side,
+                    "volume": 2,
+                    "amount": amount,
+                }
+            )
+        return [{"holding": 10}]
+
+    monkeypatch.setattr(app, "require_mcp_metadata_write", lambda _confirmed: None)
+    monkeypatch.setattr(app, "position_strategy_live_snapshot", audit)
+    monkeypatch.setattr(
+        app, "preview_existing_position_strategies", lambda *_a, **_k: [{"holding": 10}]
+    )
+    monkeypatch.setattr(app, "ensure_position_strategy_registry_writable", lambda: None)
+    monkeypatch.setattr(app, "persist_existing_position_strategies", persist)
+    result = app._execute_mcp_tool_inner(
+        "avanza_position_strategy_register_batch",
+        {
+            "account_id": "acc-1",
+            "confirm": True,
+            "items": [
+                {
+                    "order_book_id": "ob-1",
+                    "instrument": "Test Corp",
+                    **{
+                        field: live_state[field]
+                        for field in (
+                            "holding", "active_buy_volume", "active_sell_volume",
+                            "active_buy_count", "active_sell_count", "open_buy_volume",
+                            "open_sell_volume", "open_buy_count", "open_sell_count",
+                        )
+                    },
+                    "campaign_transition": transition,
+                }
+            ],
+        },
+    )
+    assert result["ok"] is (post_write_change == "cash_only")
+    assert result["registry_write_committed"] is True
+    assert result["campaign_transition_readback_confirmed"] is (post_write_change == "cash_only")
+    assert result["campaign_transition_readback"][0]["registry_confirmed"] is True
+    assert result["campaign_transition_readback"][0]["chronology_readback_confirmed"] is (post_write_change == "cash_only")
+    if post_write_change != "cash_only":
+        expected = "MULTI_FILL_TRANSITION_REQUIRED" if post_write_change == "offsetting_trades" else "without orderbook ID"
+        assert expected in result["campaign_transition_readback"][0]["chronology_readback_error"]
+    assert avanza.reads == 2
 
 
 def test_position_strategy_schema_keeps_audit_exception_holding_only():
@@ -5706,6 +6545,8 @@ def test_mcp_account_scoped_portfolio_uses_matching_tenant_session():
     )
     app.load_active_state_from_tenant(first)
 
+    # Exercise a cold scoped read; valid empty login snapshots are cacheable.
+    second.account_snapshots["acc-2"].portfolio_refreshed_at = None
     snapshot = app.execute_mcp_tool("avanza_portfolio", {"account_id": "acc-2"})
     assert snapshot["account_id"] == "acc-2"
     assert snapshot["positions"][0]["Stock"] == "Stock B"
@@ -5774,6 +6615,7 @@ def test_mcp_account_scoped_portfolio_does_not_activate_visible_session():
 
     app.activate_tenant_session = fail_activate  # type: ignore[method-assign]
 
+    second.account_snapshots["acc-2"].portfolio_refreshed_at = None
     snapshot = app.execute_mcp_tool("avanza_portfolio", {"account_id": "acc-2"})
 
     assert snapshot["account_id"] == "acc-2"
@@ -6048,6 +6890,9 @@ def test_mcp_stdio_lists_tools_without_tui_session_file(tmp_path):
     assert initialize["result"]["serverInfo"]["name"] == "avanza_cli"
     assert any(tool["name"] == "avanza_status" for tool in tools["result"]["tools"])
     tool_map = {tool["name"]: tool for tool in tools["result"]["tools"]}
+    chart_bundle = tool_map["avanza_instrument_chart_bundle"]
+    assert chart_bundle["annotations"]["readOnlyHint"] is True
+    assert chart_bundle["inputSchema"]["properties"]["include_private_markers"]["default"] is False
     portfolio_properties = tool_map["avanza_portfolio"]["inputSchema"]["properties"]
     assert "tenant_session_id" in portfolio_properties
     assert "session_id" in portfolio_properties

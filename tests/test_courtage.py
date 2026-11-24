@@ -54,9 +54,11 @@ class FakeAvanza:
 
 def make_app(fake=None):
     app = AvanzaTradingTui()
-    app.avanza = fake or FakeAvanza()
-    app.active_session_id = "tenant-1"
-    app.selected_account_id = "acc-1"
+    client = fake or FakeAvanza()
+    session = app.register_tenant_session(
+        client, client.get_overview(), None, [], [], label="Tenant 1",
+    )
+    app.load_active_state_from_tenant(session)
     return app
 
 
@@ -152,9 +154,7 @@ def test_courtage_mutation_routes_to_owner_tenant_and_restores_active_session():
     assert app.active_session_id == "tenant-1"
     assert first.post_calls == second.post_calls == []
 
-    app.active_session_id = "tenant-2"
-    app.live_trading_allowed_for_session = True
-    app.active_session_id = "tenant-1"
+    app.set_account_live_authorization(True, account_id="acc-2", tenant_session_id="tenant-2")
     result = app.execute_mcp_tool("avanza_courtage_class_set", args)
     assert result["tenant_session_id"] == "tenant-2"
     assert result["verified"] is True

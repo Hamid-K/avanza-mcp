@@ -24,6 +24,7 @@ export default defineComponent({
   setup(props, { emit }) {
     const profitMode = ref("day");
     const clock = ref("");
+    const trustBusy = ref(false);
     let clockTimer = 0;
 
     const activeSession = computed(() => store.sessions.find((s) => s.session_id === store.activeSessionId));
@@ -82,6 +83,19 @@ export default defineComponent({
       try { await logoutSession(store.activeSessionId); } catch (exc) { toast(exc.message, "error"); }
     }
 
+    async function toggleBrowserTrust() {
+      if (trustBusy.value) return;
+      trustBusy.value = true;
+      try {
+        const result = store.auth.remembered
+          ? await api.del("/api/auth/remember")
+          : await api.post("/api/auth/remember");
+        store.auth.remembered = !!result.remembered;
+        toast(result.remembered ? "Browser remembered for 30 days" : "Browser forgotten; next restart requires pairing", "info");
+      } catch (exc) { toast(exc.message, "error"); }
+      finally { trustBusy.value = false; }
+    }
+
     async function onAccountChange(event) {
       const value = event.target.value;
       if (value && value !== store.portfolio?.account_id) await selectAccount(value);
@@ -90,7 +104,7 @@ export default defineComponent({
     return {
       store, props, emit, profitMode, cycleProfit, fmtProfit, profitClass, PROFIT_HINTS,
       activeSession, account, profit, clock, onSessionChange, onAccountChange, manualRefresh,
-      togglePaperMode, logoutActive, theme, onToggleTheme,
+      togglePaperMode, logoutActive, theme, onToggleTheme, trustBusy, toggleBrowserTrust,
     };
   },
   template: `
@@ -167,6 +181,10 @@ export default defineComponent({
           <button class="primary" @click="emit('open-order')" title="Order ticket (o)">+ Order</button>
           <button class="warn" @click="emit('open-stoploss')" title="Stop-loss ticket (s)">+ Stop-Loss</button>
         </div>
+        <button class="ghost" :disabled="trustBusy" @click="toggleBrowserTrust"
+                :title="store.auth.remembered ? 'Revoke remembered web access for this browser' : 'Remember web access on this browser for 30 days'">
+          {{ store.auth.remembered ? 'Forget Browser' : 'Remember Browser' }}
+        </button>
         <button class="badge mode-toggle" :class="store.meta.paper_mode ? 'paper' : 'live'"
                 @click="togglePaperMode" :title="store.meta.paper_mode ? 'Paper mode on — click for LIVE ticket mode' : 'LIVE tickets — click for paper mode'">
           {{ store.meta.paper_mode ? "PAPER" : "LIVE" }}

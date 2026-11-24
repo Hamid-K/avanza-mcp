@@ -66,9 +66,9 @@ Public-safe example only; the private rulebook and current user decisions are au
   - fail closed on any missing, conflicting, stale, or inferred field,
   - execute,
   - verify exact same-account broker readback, failed/error rows, and strategy metadata,
-  - revoke per-tenant live authorization immediately and verify it is off.
+  - revoke the exact tenant/account live authorization immediately and verify it is off.
 - Never try to bypass MCP read/write protection. If a guard test is requested, make it clear that the expected outcome is rejection unless R/W is enabled.
-- Only the user controls the MCP process and global Read/Write mode. The assistant may authorize only the exact tenant needed for an approved tuple and must revoke that per-tenant live authorization in `finally`; never start, stop, restart, configure, or bypass the user-run MCP.
+- Only the user controls the MCP process and global Read/Write mode. The assistant may authorize only the exact tenant/account pair needed for an approved tuple and must revoke that pair in `finally`; never start, stop, restart, configure, or bypass the user-run MCP.
 
 ### Order-Kind Tuple Requirements
 
@@ -82,6 +82,7 @@ Public-safe example only; the private rulebook and current user decisions are au
 ### Multi-Account / Multi-Session MCP Standard
 
 - Prefer `tenant_session_id` for Avanza tenant routing.
+- Live permission is account-scoped within a login. Pass both `tenant_session_id` and `account_id` to `avanza_live_session_authorize` and `avanza_live_session_revoke`. Revoking one account leaves other accounts and global paper mode unchanged; a selected-account off flag does not prove that every account is off. Inspect `live_authorization.authorized_accounts` in capabilities when broader authorization state matters. The Web UI's Enable all is an operator action, not standing permission for an assistant to trade. New, expired, or reauthenticated sessions do not inherit grants.
 - Use `session_id` only where paper-ledger tools require it for paper strategy grouping.
 - Use `avanza_sessions` to list loaded authenticated TUI sessions before cross-account analysis. Then call `avanza_accounts` for each tenant session and build an explicit account map.
 - For single-instrument trading checks, prefer focused tools before large dumps: `avanza_position`, `avanza_instrument_state`, `avanza_instrument_stoplosses`, `avanza_instrument_open_orders`, and `avanza_instrument_transactions`.

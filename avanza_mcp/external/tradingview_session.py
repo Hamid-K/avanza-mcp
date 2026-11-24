@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from avanza_mcp import config
+from avanza_mcp.browser_runtime import ensure_browser_launch_allowed, persistent_browser_context
 from avanza_mcp.config import (
     EXTERNAL_HTTP_USER_AGENT,
     TRADINGVIEW_BROWSER_PROFILE_DIR,
@@ -260,49 +261,38 @@ def tradingview_auto_login_and_capture_session(
     timeout_seconds: int = 300,
     profile_dir: Path | None = None,
 ) -> dict[str, Any]:
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception as exc:
-        raise RuntimeError(
-            "Playwright is required for browser-instrumented TradingView login. "
-            "Install with: uv add --dev playwright && uv run playwright install chromium"
-        ) from exc
-
+    ensure_browser_launch_allowed()
     target_profile_dir = profile_dir or TRADINGVIEW_BROWSER_PROFILE_DIR
-    target_profile_dir.mkdir(parents=True, exist_ok=True)
     timeout = max(30, min(int(timeout_seconds), 1800))
-    deadline = time.time() + timeout
     last_error = ""
 
-    with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            str(target_profile_dir),
-            headless=False,
-            viewport={"width": 1440, "height": 900},
-            user_agent=EXTERNAL_HTTP_USER_AGENT,
-        )
-        try:
-            page = context.pages[0] if context.pages else context.new_page()
-            page.goto(TRADINGVIEW_LOGIN_URL, wait_until="domcontentloaded")
-            while time.time() < deadline:
-                try:
-                    cookies = context.cookies("https://www.tradingview.com")
-                    cookie_header = tradingview_cookie_from_browser_cookies(cookies)
-                    if cookie_header:
-                        saved = save_tradingview_session(cookie_header, source="playwright-auto")
-                        return {
-                            "captured": True,
-                            "timeout_seconds": timeout,
-                            "login_url": TRADINGVIEW_LOGIN_URL,
-                            "session_file": str(config.TRADINGVIEW_SESSION_FILE),
-                            "details": saved,
-                            "status": tradingview_session_status(),
-                        }
-                except Exception as exc:
-                    last_error = str(exc)
-                time.sleep(1.0)
-        finally:
-            context.close()
+    with persistent_browser_context(
+        target_profile_dir,
+        headless=False,
+        viewport={"width": 1440, "height": 900},
+        user_agent=EXTERNAL_HTTP_USER_AGENT,
+    ) as context:
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(TRADINGVIEW_LOGIN_URL, wait_until="domcontentloaded", timeout=30_000)
+        # Browser startup/navigation must not consume the user's login/2FA budget.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                cookies = context.cookies("https://www.tradingview.com")
+                cookie_header = tradingview_cookie_from_browser_cookies(cookies)
+                if cookie_header:
+                    saved = save_tradingview_session(cookie_header, source="playwright-auto")
+                    return {
+                        "captured": True,
+                        "timeout_seconds": timeout,
+                        "login_url": TRADINGVIEW_LOGIN_URL,
+                        "session_file": str(config.TRADINGVIEW_SESSION_FILE),
+                        "details": saved,
+                        "status": tradingview_session_status(),
+                    }
+            except Exception as exc:
+                last_error = str(exc)
+            time.sleep(1.0)
 
     raise RuntimeError(
         "Timed out waiting for TradingView login session cookie capture. "
