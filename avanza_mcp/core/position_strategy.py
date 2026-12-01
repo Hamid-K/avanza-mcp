@@ -148,6 +148,29 @@ def _validate_position_envelope(portfolio: Any) -> None:
 
 _REGULAR_BUCKETS = ("orders", "items", "openOrders", "buyOrders", "sellOrders")
 _FUND_BUCKETS = ("fundOrders", "fund_orders")
+_WORKING_ORDER_STATUSES = frozenset({"ACTIVE", "OPEN", "WAITING", "PENDING", "QUEUED"})
+
+
+def _native_order_status(row: dict) -> str:
+    """Every supplied status alias must independently identify the same state."""
+    status = ""
+    for field in ("status", "state"):
+        if field not in row:
+            continue
+        raw = row[field]
+        if not isinstance(raw, str) or not raw.isascii() or not raw.strip():
+            raise ValueError("Invalid native order status/state.")
+        token = raw.strip().upper()
+        if token == "CANCELED":
+            token = "CANCELLED"
+        if status and status != token:
+            raise ValueError("Conflicting native order status/state.")
+        status = token
+    if not status:
+        raise ValueError("Missing native order status/state.")
+    if row.get("error") not in (None, "") or row.get("errors") not in (None, []):
+        raise ValueError("Native order reports an error or ambiguous error marker.")
+    return status
 
 
 def _native_orders(payload: Any, account_id: str, *, require_funds: bool):
@@ -175,8 +198,7 @@ def _native_orders(payload: Any, account_id: str, *, require_funds: bool):
                 if not isinstance(item, dict):
                     raise ValueError("Malformed native cancelled order.")
                 if native_account_id(item, group) == account_id and (
-                    not native_book_id(item) or item.get("status") not in {"CANCELLED", "CANCELED"}
-                    or item.get("error") or item.get("errors")
+                    not native_book_id(item) or _native_order_status(item) != "CANCELLED"
                 ):
                     raise ValueError("Unresolved order in the native cancelled collection.")
         for key in (*_REGULAR_BUCKETS, *_FUND_BUCKETS):
@@ -279,10 +301,11 @@ class CorePositionStrategyMixin:
                 return
             book = native_book_id(row)
             stop = bucket == "stops"
-            status = str(row.get("status") or "").upper()
-            known_statuses = {"ACTIVE"} if stop else {"ACTIVE", "OPEN", "WAITING", "PENDING", "QUEUED"}
-            if status not in known_statuses or row.get("error") or row.get("errors"):
-                raise ValueError("Failed or unresolved native stop/order status.")
+            if stop:
+                if str(row.get("status") or "").upper() != "ACTIVE" or row.get("error") or row.get("errors"):
+                    raise ValueError("Failed or unresolved native stop status.")
+            elif _native_order_status(row) not in _WORKING_ORDER_STATUSES:
+                raise ValueError("Failed or unresolved native order status.")
             if bucket in _FUND_BUCKETS:
                 if book in books:
                     raise ValueError("A fund order remains for the reviewed book.")

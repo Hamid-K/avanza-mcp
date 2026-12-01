@@ -6246,6 +6246,41 @@ def test_mcp_retire_portfolio_evidence_errors_are_scoped_and_sanitized(position_
     assert app.position_strategy_registry.lookup("acc-1", "book") is not None
 
 
+@pytest.mark.parametrize(("bucket", "book", "markers", "error"), [
+    ("orders", "unrelated", {"state": "ACTIVE"}, None),
+    ("orders", "unrelated", {"state": " active ", "status": "ACTIVE"}, None),
+    ("orders", "book", {"state": "ACTIVE"}, "zero native regular and fund orders"),
+    ("orders", "unrelated", {"state": "ACTIVE", "status": "FAILED"}, "Conflicting native order"),
+    ("orders", "unrelated", {"state": "REJECTED"}, "Failed or unresolved"),
+    ("orders", "unrelated", {}, "Missing native order"),
+    ("orders", "unrelated", {"state": True}, "Invalid native order"),
+    ("orders", "unrelated", {"state": "", "status": "ACTIVE"}, "Invalid native order"),
+    ("orders", "unrelated", {"state": "ACTIVE", "status": None}, "Invalid native order"),
+    ("orders", "unrelated", {"state": "ACTIVE", "error": "broker-error"}, "Native order reports"),
+    ("fundOrders", "unrelated", {"state": "PENDING"}, None),
+    ("fundOrders", "book", {"state": "PENDING"}, "fund order remains"),
+    ("fundOrders", "unrelated", {"state": "FAILED"}, "Failed or unresolved"),
+    ("fundOrders", "unrelated", {"state": [], "status": "PENDING"}, "Invalid native order"),
+    ("cancelledOrders", "book", {"state": "CANCELLED"}, None),
+    ("cancelledOrders", "book", {"state": "CANCELED", "status": "cancelled"}, None),
+    ("cancelledOrders", "unrelated", {"state": "ACTIVE"}, "Unresolved order"),
+    ("cancelledOrders", "unrelated", {"state": "FAILED", "status": "CANCELLED"}, "Conflicting native order"),
+    ("cancelledOrders", "book", {"state": "CANCELLED", "errors": [{}]}, "Native order reports"),
+])
+def test_mcp_reconcile_pending_requires_consistent_native_order_state(mixed_pending_case, bucket, book, markers, error):
+    app, broker, args, prior = mixed_pending_case
+    broker.orders[bucket] = [{"orderId": "synthetic-order", "account": {"accountId": args["account_id"]},
+                             "orderbookId": book, "orderbook": {"id": book}, "side": "BUY", "volume": 2, **markers}]
+    if error:
+        with pytest.raises(ValueError, match=error):
+            app.execute_mcp_tool("avanza_position_strategy_reconcile_pending", args)
+    else:
+        preview = app.execute_mcp_tool("avanza_position_strategy_reconcile_pending", args)
+        assert preview["dry_run"] and preview["verified_proof"]["post_fingerprint"]["open_buy_count"] == 0
+        assert preview["pending_sell_gap_antal"] == 3
+    assert app.position_strategy_registry.lookup(args["account_id"], args["orderbook_id"]) == prior
+
+
 @pytest.mark.parametrize("change", ["fill_economics", "unsigned_sell", "cash_unknown", "cash_quantity",
                                      "cash_unexpected_field", "cash_sign", "cash_currency", "provisional",
                                      "truncated", "filtered_types", "registry_stop", "missing_absent",
