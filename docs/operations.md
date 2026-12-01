@@ -625,6 +625,15 @@ the prior review day; native booking midnight does not establish an execution
 time. Only SELL stops matching durable exact-account strategy metadata may
 remain; unresolved, failed, regular or fund exposure is not rebaselined.
 
+For reconciliation, completion and retirement, a normalized portfolio listing
+does not prove an exact holding. Both native holding collections must be
+present, and a same-account holding without an identifiable orderbook blocks
+the review. Display currency, typed monetary totals and request/version
+annotations are not counted as positions. If the MCP log reports a `Native
+portfolio:` shape error, use its field, type and collection count to diagnose
+the source; unknown fields, partial responses and provider errors are not
+evidence of zero holdings. No raw payload or account values are needed.
+
 Provide `pending_protection`, `protection_reason` and `next_gate` from the
 independent review, plus explicit `tenant_session_id`, `account_id` and
 `orderbook_id`. Preview shows the prior plan, verified fills, current stops,

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from itertools import chain
 from math import isfinite
 from typing import Any, Iterable
@@ -54,6 +55,91 @@ def native_quantity(value: Any) -> int | float:
 
 def evidence_digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+_HOLDING_SECTIONS = ("withOrderbook", "withoutOrderbook")
+_DISPLAY_KEYS = {"currency", "displayCurrency", "baseCurrency", "requestId", "correlationId", "schemaVersion"}
+_SHAPE_WORDS = frozenset("""
+    account accounts as at available balance balances base book books cash code collection collections
+    complete count counts credit currency cursor data date display empty error errors estimated extra failed
+    failures filter filtered filters fund funds generated has holdings id ids incomplete instrument instruments
+    is last limit listed market meta metadata missing more name next number of offset order orderbook page
+    pages pagination partial pending performance portfolio position positions product products reference
+    request response result results schema scope size stale status summary time timestamp token total
+    truncated unlisted update updated valid value values version warning warnings with without
+""".split())
+
+
+def _shape_key(key: Any) -> str:
+    # Never echo arbitrary native keys; they may themselves be account IDs,
+    # names, or tokens. Only schema words, not just identifier-shaped text.
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z_]{0,47}", key, re.ASCII):
+        return "<unrecognized-key>"
+    words = re.findall(r"[A-Z]+(?=[A-Z][a-z]|_|$)|[A-Z]?[a-z]+|[A-Z]+", key)
+    if key in _DISPLAY_KEYS or all(word.lower() in _SHAPE_WORDS for word in words):
+        return key
+    return "<unrecognized-key>"
+
+
+def _portfolio_error(reason: str, field: str, value: Any) -> ValueError:
+    kind = {dict: "object", list: "array", str: "text", int: "number", float: "number",
+            bool: "boolean", type(None): "null"}.get(type(value), "unsupported")
+    count = f", count={len(value)}" if type(value) in (dict, list) else ""
+    return ValueError(f"Native portfolio: {reason} (field={field}, type={kind}{count}).")
+
+
+def _display_annotation(key: str, value: Any) -> bool:
+    if key in {"currency", "displayCurrency", "baseCurrency"}:
+        return isinstance(value, str) and re.fullmatch(r"[A-Z]{3}", value, re.ASCII) is not None
+    if key in {"requestId", "correlationId"}:
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value, re.ASCII) is not None
+    if key == "schemaVersion":
+        return ((type(value) is int and value >= 1) or
+                (isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,4}){0,2}", value, re.ASCII) is not None))
+    if key in {"totalBalance", "totalMarketValue", "totalValue"}:
+        return (isinstance(value, dict) and not value.keys() - {"value", "unit", "unitType", "decimalPrecision"}
+                and value.get("unitType") == "MONETARY" and _display_annotation("currency", value.get("unit"))
+                and type(value.get("value")) in (int, float) and isfinite(value["value"])
+                and ("decimalPrecision" not in value or type(value["decimalPrecision"]) is int and value["decimalPrecision"] >= 0))
+    return False
+
+
+def _validate_position_envelope(portfolio: Any) -> None:
+    if not isinstance(portfolio, dict):
+        raise _portfolio_error("expected an account-positions object", "root", portfolio)
+    for section in _HOLDING_SECTIONS:
+        if section not in portfolio:
+            raise _portfolio_error("missing required holding collection", section, None)
+    for key, value in portfolio.items():
+        if key in (*_HOLDING_SECTIONS, "cashPositions"):
+            if not isinstance(value, list):
+                raise _portfolio_error("expected a collection", key, value)
+        elif key in ("error", "errors"):
+            if value is not None and not (key == "errors" and type(value) is list and not value):
+                raise _portfolio_error("provider error or ambiguous error marker", key, value)
+        elif key in ("meta", "metadata"):
+            if not isinstance(value, dict):
+                raise _portfolio_error("unsupported metadata container", key, value)
+            for name, annotation in value.items():
+                if not _display_annotation(name, annotation):
+                    raise _portfolio_error("unsupported metadata field", f"{key}.{_shape_key(name)}", annotation)
+        elif not _display_annotation(key, value):
+            raise _portfolio_error("unsupported envelope field", _shape_key(key), value)
+    for row in portfolio.get("cashPositions", []):
+        if not isinstance(row, dict):
+            raise _portfolio_error("invalid cash row", "cashPositions", row)
+        # A balance entry is not a security position. Do not ignore a row
+        # containing unidentified instruments or another position collection.
+        for key, value in row.items():
+            if key not in {"id", "account", "totalBalance"}:
+                raise _portfolio_error("unsupported cash row field", "cashPositions." + _shape_key(key), value)
+        balance = row.get("totalBalance")
+        if not _display_annotation("totalBalance", balance):
+            raise _portfolio_error("invalid native monetary balance", "cashPositions.totalBalance", balance)
+        try:
+            native_account_id(row)
+        except ValueError as exc:
+            raise _portfolio_error("missing or ambiguous cash account", "cashPositions", row) from exc
 
 
 _REGULAR_BUCKETS = ("orders", "items", "openOrders", "buyOrders", "sellOrders")
@@ -137,21 +223,35 @@ class CorePositionStrategyMixin:
                 "fund_order_count": 0, "failed_order_count": 0, "unresolved_order_count": 0,
             } for book in books
         }
-        portfolio = self.cached_portfolio_data(avanza, account_id, refresh=True)
-        if ("withOrderbook" not in portfolio or
-                set(portfolio) - {"withOrderbook", "withoutOrderbook", "cashPositions", "error", "errors"}):
-            raise ValueError("Unsupported or incomplete native portfolio envelope.")
+        # The SDK returns raw JSON, not its AccountPositions type annotation.
+        # Inspect the fresh envelope before any normalization or cache update.
+        portfolio = avanza.get_accounts_positions()
+        _validate_position_envelope(portfolio)
         holdings = set()
-        for section in ("withOrderbook", "withoutOrderbook"):
-            for row in portfolio.get(section, []):
-                if native_account_id(row) != account_id:
+        for section in _HOLDING_SECTIONS:
+            for row in portfolio[section]:
+                if not isinstance(row, dict):
+                    raise _portfolio_error("expected a holding object", section, row)
+                try:
+                    owner = native_account_id(row)
+                    if section == "withOrderbook":
+                        book = native_book_id(row)
+                        if book != str(nested_value(row, "instrument", "orderbook", "id")):
+                            raise ValueError("Missing or conflicting native instrument orderbook.")
+                except ValueError as exc:
+                    raise _portfolio_error("missing or ambiguous account/book identity", section, row) from exc
+                if owner != account_id:
                     continue
-                book = native_book_id(row)
+                if section == "withoutOrderbook":
+                    raise _portfolio_error("unlisted same-account holding cannot be excluded from this book", section, row)
                 if book not in books:
                     continue
-                volume = native_quantity(row.get("volume"))
+                try:
+                    volume = native_quantity(row.get("volume"))
+                except ValueError as exc:
+                    raise _portfolio_error("invalid native holding volume", section + ".volume", row.get("volume")) from exc
                 if book in holdings or volume < 0:
-                    raise ValueError("Ambiguous native holding for the reviewed book.")
+                    raise _portfolio_error("duplicate holding or negative quantity", section, row)
                 holdings.add(book)
                 states[book]["holding"] = volume
                 if instrument_names is not None:

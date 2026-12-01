@@ -6186,6 +6186,55 @@ def test_mcp_reconcile_pending_mixed_native_history(mixed_pending_case):
     assert (broker.positions, broker.stops, broker.orders, broker.tx) == broker_before
 
 
+def test_mcp_reconcile_pending_accepts_non_exposure_portfolio_metadata(mixed_pending_case):
+    app, broker, args, _ = mixed_pending_case
+    amount = {"value": 55, "unit": "SEK", "unitType": "MONETARY", "decimalPrecision": 2}
+    broker.get_accounts_positions = lambda: {
+        "withOrderbook": broker.positions,
+        "withoutOrderbook": [{"account": {"id": "different-account"}, "instrument": {"orderbook": None}}],
+        "cashPositions": [{"id": "synthetic-cash", "account": {"id": "acc-1"}, "totalBalance": amount}],
+        "displayCurrency": "SEK", "totalMarketValue": amount,
+        "metadata": {"requestId": "synthetic-request", "schemaVersion": "1.2"},
+    }
+    preview = app.execute_mcp_tool("avanza_position_strategy_reconcile_pending", args)
+    assert preview["dry_run"] and not preview["registry_write_committed"]
+    assert preview["verified_proof"]["post_fingerprint"]["holding"] == args["pending_protection"]["target_sell_antal"] + args["pending_protection"]["retained_core_antal"]
+    assert preview["pending_sell_gap_antal"] == 3
+
+
+@pytest.mark.parametrize(("extension", "missing", "diagnostic"), [
+    ({}, "withoutOrderbook", "missing required holding collection (field=withoutOrderbook"),
+    ({"withOrderbook": {}}, None, "expected a collection (field=withOrderbook, type=object"),
+    ({"withoutOrderbook": ["private-value"]}, None, "expected a holding object (field=withoutOrderbook"),
+    ({"withoutOrderbook": [{"accountId": "acc-1"}]}, None, "unlisted same-account holding"),
+    ({"withOrderbook": [{"accountId": "private-value"}]}, None, "ambiguous account/book identity"),
+    ({"otherPositions": [{"id": "private-value"}]}, None, "unsupported envelope field"),
+    ({"hasMore": True}, None, "field=hasMore, type=boolean"),
+    ({"nextCursor": "private-value"}, None, "field=nextCursor, type=text"),
+    ({"totalCount": 315}, None, "field=totalCount, type=number"),
+    ({"status": "private-value"}, None, "field=status, type=text"),
+    ({"errors": ["private-value"]}, None, "provider error or ambiguous error marker"),
+    ({"meta": {"partial": True}}, None, "field=meta.partial, type=boolean"),
+    ({"metadata": {"stale": True}}, None, "field=metadata.stale, type=boolean"),
+    ({"metadata": {"accountIds": ["private-value"]}}, None, "field=metadata.accountIds, type=array, count=1"),
+    ({"metadata": {"privateAccount99": ["private-value"]}}, None, "field=metadata.<unrecognized-key>"),
+    ({"totalMarketValue": {"unitType": "MONETARY", "unit": "SEK", "value": 5, "positions": []}}, None, "field=totalMarketValue"),
+    ({"cashPositions": [{"instrument": {"id": "private-value"}}]}, None, "unsupported cash row field"),
+])
+def test_mcp_retire_portfolio_evidence_errors_are_scoped_and_sanitized(position_lifecycle, extension, missing, diagnostic):
+    app, broker, scope, _plan, sells = position_lifecycle
+    shape = {"withOrderbook": [], "withoutOrderbook": [], **extension}
+    if missing:
+        del shape[missing]
+    broker.get_accounts_positions = lambda: shape
+    with pytest.raises(ValueError) as rejected:
+        app.execute_mcp_tool("avanza_position_strategy_retire", {**scope, "orderbook_id": "book", "final_sells": sells})
+    message = str(rejected.value)
+    assert diagnostic in message and "private-value" not in message and "privateAccount99" not in message
+    assert "315" not in message and "acc-1" not in message
+    assert app.position_strategy_registry.lookup("acc-1", "book") is not None
+
+
 @pytest.mark.parametrize("change", ["fill_economics", "unsigned_sell", "cash_unknown", "cash_quantity",
                                      "cash_unexpected_field", "cash_sign", "cash_currency", "provisional",
                                      "truncated", "filtered_types", "registry_stop", "missing_absent",
