@@ -8,15 +8,22 @@ It never authorizes or places a broker order.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
+import math
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
+from avanza_mcp.stoploss_strategy_registry import stoploss_strategy_fingerprint
 from avanza_mcp.utils import scalar_number
 
 REGISTRY_VERSION = 1
@@ -137,6 +144,7 @@ _PLAN_TEXT_FIELDS = (
 _TYPED_PLAN_FIELDS = (
     "no_stop_exception_evidence",
     "non_stop_eligible_evidence",
+    "pending_protection",
     "protection_target_antal",
     "retained_core_antal",
 )
@@ -381,6 +389,61 @@ def _non_stop_eligible_evidence_evaluation(
     return "CURRENT", normalized, []
 
 
+def _quantity(value: Any, label: str) -> Decimal:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{label} must be a finite nonnegative number.")
+    return Decimal(str(value))
+
+
+def _exact_fingerprint(row: dict[str, Any]) -> None:
+    for field in _LIVE_STATE_FIELDS:
+        raw = row.get(field)
+        if field in {"account_id", "orderbook_id"}:
+            if not isinstance(raw, str) or not raw or raw != raw.strip():
+                raise ValueError(f"Exact live fingerprint needs {field}.")
+            continue
+        quantity = _quantity(raw, field)
+        if quantity != Decimal(str(_normalized_number(raw))):
+            raise ValueError(f"Unrepresentable live fingerprint {field}.")
+        if field.endswith("_count") and quantity != int(quantity):
+            raise ValueError(f"Invalid live fingerprint {field}.")
+    for group in ("active_buy", "active_sell", "open_buy", "open_sell"):
+        if bool(row[group + "_volume"]) != bool(row[group + "_count"]):
+            raise ValueError(f"Inconsistent {group} volume and count.")
+
+
+def _pending_review(value: Any, state: dict[str, Any]) -> tuple[str, list[str]]:
+    fields = {"target_sell_antal", "retained_core_antal", "decision_at",
+              "next_review_at", "evidence_source_ids"}
+    if not isinstance(value, dict) or set(value) != fields:
+        return "INVALID", ["pending_protection requires exactly " + ", ".join(sorted(fields))]
+    try:
+        _exact_fingerprint(state)
+        target = _quantity(value["target_sell_antal"], "target_sell_antal")
+        if target != Decimal(str(_normalized_number(value["target_sell_antal"]))):
+            raise ValueError("Unrepresentable pending target_sell_antal.")
+        core = _quantity(value["retained_core_antal"], "retained_core_antal")
+        if core != Decimal(str(_normalized_number(value["retained_core_antal"]))):
+            raise ValueError("Unrepresentable pending retained_core_antal.")
+    except ValueError as exc:
+        return "INVALID", [str(exc)]
+    decision = _aware_timestamp(value["decision_at"])
+    review = _aware_timestamp(value["next_review_at"])
+    now = datetime.now(timezone.utc)
+    if not decision or not review or decision > now or review <= decision:
+        return "INVALID", ["pending_protection requires an aware nonfuture decision_at and later next_review_at"]
+    if _normalized_source_ids(value["evidence_source_ids"]) is None:
+        return "INVALID", ["pending_protection requires unique nonblank evidence_source_ids"]
+    active = Decimal(str(state["active_sell_volume"]))
+    if target + core != Decimal(str(state["holding"])) or not active < target:
+        return "CONTRADICTION", ["pending_protection requires held = target + core and active SELL below target"]
+    if active + Decimal(str(state["open_sell_volume"])) > target:
+        return "CONTRADICTION", ["active and open SELL Antal exceed pending_protection target"]
+    if review <= now:
+        return "EXPIRED", ["pending_protection next_review_at has elapsed; review required"]
+    return "CURRENT", []
+
+
 def _position_protection_evaluation(
     plan: dict[str, Any] | None,
     live_state: dict[str, Any],
@@ -410,6 +473,16 @@ def _position_protection_evaluation(
     missing: list[str] = []
     invalid: list[str] = []
     contradictions: list[str] = []
+
+    pending = plan.get("pending_protection")
+    if pending is not None:
+        if classification != "REPAIR_REQUIRED":
+            invalid.append("pending_protection is allowed only for REPAIR_REQUIRED")
+        pending_status, issues = _pending_review(pending, live_state)
+        if pending_status == "INVALID":
+            invalid.extend(issues)
+        elif pending_status == "CONTRADICTION":
+            contradictions.extend(issues)
 
     no_stop_value = plan.get("no_stop_exception_evidence")
     no_stop_required = bool(
@@ -539,6 +612,8 @@ def _position_protection_evaluation(
             f"{protection_choice} requires an exact calibrated target and active broker SELL row"
         ]
     if classification == "REPAIR_REQUIRED":
+        if pending is not None and pending_status == "EXPIRED":
+            return POSITION_PROTECTION_REPAIR_REQUIRED, issues
         return POSITION_PROTECTION_REPAIR_REQUIRED, []
     return POSITION_PROTECTION_VALID, []
 
@@ -611,7 +686,31 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
 
     target = scalar_number(plan.get("protection_target_antal"))
     retained = scalar_number(plan.get("retained_core_antal"))
-    if has_active_sell and classification != "CALIBRATED_STOP_PROFIT_LADDER":
+    pending = plan.get("pending_protection")
+    pending_metrics = {}
+    if pending is not None:
+        review, _ = _pending_review(pending, row)
+        if isinstance(pending, dict):
+            target = scalar_number(pending.get("target_sell_antal"))
+            retained = scalar_number(pending.get("retained_core_antal"))
+        gap = _normalized_number(target - active_sell_volume) if target is not None else None
+        pending_metrics = {
+            "pending_protection": pending,
+            "pending_protection_review_status": review,
+            "pending_sell_gap_antal": max(0.0, gap) if gap is not None else None,
+            "trade_authority": False,
+        }
+        if gap is None or review == "INVALID":
+            target_coverage_status = "INVALID"
+        elif gap < 0:
+            target_coverage_status = "OVERCOVERED"
+        elif fingerprint["open_sell_volume"] > gap:
+            target_coverage_status = "OVERCOMMITTED"
+        elif gap > 0:
+            target_coverage_status = "UNDERCOVERED"
+        else:
+            target_coverage_status = "REVIEW_REQUIRED"
+    elif has_active_sell and classification != "CALIBRATED_STOP_PROFIT_LADDER":
         target_coverage_status = "MISSING"
     elif classification == "CALIBRATED_STOP_PROFIT_LADDER" and (
         target is None or retained is None
@@ -626,7 +725,10 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
     ):
         target_coverage_status = "OVERCOVERED"
     elif classification == "CALIBRATED_STOP_PROFIT_LADDER":
-        target_coverage_status = "MATCHED"
+        target_coverage_status = (
+            "ROW_MISMATCH" if "active_sell_rows" in row.get("position_strategy_mismatches", [])
+            else "MATCHED"
+        )
     else:
         target_coverage_status = "NOT_APPLICABLE"
 
@@ -640,6 +742,7 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
         status = "PARTIAL"
 
     return {
+        **pending_metrics,
         "status": status,
         "material_stop_eligible": material_stop_eligible,
         "broker_sell_present": bool(material_stop_eligible and has_active_sell),
@@ -825,7 +928,7 @@ def _campaign_audit_status(entry: dict[str, Any]) -> str:
         except ValueError:
             return "BASELINE_UNSET"
         return "CURRENT"
-    if entry.get("campaign_history"):
+    if entry.get("campaign_history") or entry.get("mixed_reconciliation_history"):
         return "BASELINE_UNSET"
     return "NOT_TRACKED"
 
@@ -1120,6 +1223,8 @@ def build_position_strategy_live_states(
     positions: Iterable[dict[str, Any]],
     stoplosses: Iterable[dict[str, Any]],
     open_orders: Iterable[dict[str, Any]],
+    *,
+    stop_fingerprint_books: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Build one exact live state per account/orderbook.
 
@@ -1192,6 +1297,8 @@ def build_position_strategy_live_states(
                     "antal": _row_volume(stoploss),
                 }
             )
+            if state["orderbook_id"] in stop_fingerprint_books:
+                state["active_sell_rows"][-1]["broker_fingerprint"] = stoploss_strategy_fingerprint(stoploss)
 
     for order in open_orders:
         if _row_account_id(order) not in {"", account_token}:
@@ -1214,6 +1321,339 @@ def build_position_strategy_live_states(
     return [states[key] for key in sorted(states)]
 
 
+def _archive_scope(tenant: str, account: str, book: str) -> dict[str, str]:
+    scope = {"tenant_session_id": tenant, "account_id": account, "orderbook_id": book}
+    for field, value in scope.items():
+        if not isinstance(value, str) or not value or value != value.strip() or "*" in value:
+            raise ValueError(f"Archive requires an exact {field}.")
+    return scope
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+
+
+def _native_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _execution_day(value: Any, anchor: datetime, as_of: datetime, *, live_readback: bool = False) -> date:
+    """Date-only fills cannot prove sequence on a historical decision's own day."""
+    stockholm = ZoneInfo("Europe/Stockholm")
+    executed = _aware_timestamp(value)
+    if executed is not None and anchor < executed <= as_of:
+        return executed.astimezone(stockholm).date()
+    if executed is None and isinstance(value, str):
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            end_day = as_of.astimezone(stockholm).date()
+            if (day.isoformat() == value and anchor.astimezone(stockholm).date() < day
+                and (day < end_day or live_readback and day == end_day)):
+                return day
+    raise ValueError("Execution must unambiguously follow the review and not be future-dated.")
+
+
+def _mixed_review_context(prior, scope, candidate, proof):
+    """Validate the shared native scope, CAS preimage, and exact exposure measurements."""
+    if not isinstance(candidate, dict) or not isinstance(proof, dict):
+        raise ValueError("Mixed reconciliation requires a candidate and verified proof.")
+    if (any(prior.get(k) != v or proof.get(k) != v for k, v in scope.items())
+        or prior.get("source") != "MCP_REVIEWED_CLEAN_SHEET"
+        or proof.get("prior_plan_sha256") != _digest(prior)):
+        raise ValueError("Mixed reconciliation scope, origin or prior plan digest mismatch.")
+    if (prior.get("campaign") is not None or prior.get("campaign_history", []) != []
+        or prior.get("audit_exception") is not None or candidate.get("campaign") is not None
+        or candidate.get("campaign_transition") is not None or candidate.get("audit_exception") is not None
+        or candidate.get("preserve_audit_exception_fingerprint")):
+        raise ValueError("Mixed review requires a plan without campaign or exception.")
+    if any(not isinstance(prior.get(k), str) or not prior[k].strip() for k in _REQUIRED_PLAN_TEXT_FIELDS):
+        raise ValueError("Mixed reconciliation needs a complete prior plan.")
+    live = candidate.get("live_state")
+    if not isinstance(live, dict):
+        raise ValueError("Mixed reconciliation needs an exact current live state.")
+    _exact_fingerprint(prior)
+    _exact_fingerprint(live)
+    pre, post = position_strategy_live_fingerprint(prior), position_strategy_live_fingerprint(live)
+    for key, expected in (("pre_fingerprint", pre), ("post_fingerprint", post)):
+        actual = proof.get(key)
+        if not isinstance(actual, dict) or actual != expected:
+            raise ValueError(f"Mixed reconciliation {key} mismatch.")
+        _exact_fingerprint(actual)
+    if (any(proof.get(k) is not True for k in ("chronology_complete", "stop_evidence_complete", "current_orders_verified"))
+        or proof.get("chronology_anchor") != prior.get("updated_at")
+        or proof.get("intermediate_stop_lifecycle") != "UNKNOWN"
+        or proof.get("current_orders") != []
+        or any(type(proof.get(k)) is not int or proof[k] != 0
+               for k in ("fund_order_count", "failed_order_count", "unresolved_order_count"))):
+        raise ValueError("Mixed reconciliation requires complete scoped native executions and no unresolved orders.")
+    if any(post[k] != scope[k] for k in ("account_id", "orderbook_id")):
+        raise ValueError("Mixed review live scope mismatch.")
+    anchor = _aware_timestamp(prior.get("updated_at"))
+    if anchor is None:
+        raise ValueError("Mixed review needs a dated existing plan.")
+    return live, pre, post, anchor
+
+
+def _verified_mixed_exposure(prior, scope, candidate, proof) -> set[str]:
+    """Reconstruct inventory and present exposure; never infer intervening stop causes."""
+    live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof)
+    if (candidate.get("protection_classification") != "REPAIR_REQUIRED"
+        or not isinstance(candidate.get("pending_protection"), dict)):
+        raise ValueError("Mixed reconciliation requires a pending REPAIR_REQUIRED review.")
+    if (pre == post
+        or min(pre["holding"], post["holding"]) <= 0
+        or any(pre[k] for k in _STOP_EXPOSURE_FIELDS | _OPEN_ORDER_EXPOSURE_FIELDS)
+        or any(post[k] for k in _OPEN_ORDER_EXPOSURE_FIELDS)
+        or post["active_buy_count"] != 0):
+        raise ValueError("Mixed reconciliation requires stale held state, zero prior exposure and current SELL stops only.")
+    decision = _aware_timestamp(candidate["pending_protection"].get("decision_at"))
+    if not decision or not anchor < decision <= datetime.now(timezone.utc):
+        raise ValueError("Mixed reconciliation needs a fresh post-anchor pending decision.")
+
+    ids = _mixed_inventory(proof.get("fills"), scope, pre, post, anchor, decision)
+    _mixed_current_stops(proof, scope, live, post, anchor, decision)
+    return ids
+
+
+def _mixed_inventory(fills, scope, pre, post, anchor, decision) -> set[str]:
+    """Prove inventory parity without assigning commissions, lot credit, or intraday order."""
+    if not isinstance(fills, list) or not all(isinstance(row, dict) for row in fills):
+        raise ValueError("Mixed reconciliation requires durable BUY and SELL fills.")
+    ids = [row.get("transaction_id") for row in fills]
+    if (_normalized_source_ids(ids) != ids or any(i.lower().startswith("intra-day-") for i in ids)
+        or {row.get("side") for row in fills} != {"BUY", "SELL"}):
+        raise ValueError("Mixed reconciliation requires unique durable BUY and SELL fills.")
+    days: dict[date, list[Decimal]] = {}
+    for row in fills:
+        if (any(row.get(k) != v for k, v in scope.items())
+            or row.get("durable") is not True or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
+            or not _native_digest(row.get("native_row_sha256"))):
+            raise ValueError("Mixed fill scope or native execution evidence mismatch.")
+        day = _execution_day(row.get("executed_at"), anchor, decision)
+        antal = _quantity(row.get("antal"), "fill Antal")
+        amount = _quantity(row.get("source_amount"), "fill amount")
+        price = _quantity(row.get("source_price"), "fill price")
+        buy = row["side"] == "BUY"
+        signed = row.get("signed_antal")
+        cash = row.get("signed_amount")
+        if (min(antal, amount, price) <= 0 or type(signed) not in (int, float)
+            or type(cash) not in (int, float) or Decimal(str(signed)) != (antal if buy else -antal)
+            or Decimal(str(cash)) != (-amount if buy else amount)):
+            raise ValueError("Mixed fill side, signed quantity or cash economics mismatch.")
+        daily = days.setdefault(day, [Decimal(0), Decimal(0)])
+        daily[0 if buy else 1] += antal
+    holding = Decimal(str(pre["holding"]))
+    for day in sorted(days):
+        buys, sells = days[day]
+        if holding <= sells:
+            raise ValueError("Mixed fills could close and reopen the reviewed position.")
+        holding += buys - sells
+    if holding != Decimal(str(post["holding"])):
+        raise ValueError("Mixed signed fill total does not explain the exact holding change.")
+
+    return set(ids)
+
+
+def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivors=None) -> None:
+    """Join independently reviewed stop records to current broker exposure, not fills."""
+    stockholm = ZoneInfo("Europe/Stockholm")
+    current: dict[str, Decimal] = {}
+    seen: set[str] = set()
+    for field in ("current_stops", "absent_stops"):
+        rows = proof.get(field)
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError(f"Mixed reconciliation requires verified {field}.")
+        active = field == "current_stops"
+        for row in rows:
+            record = row.get("reviewed_stop_record")
+            stop_id = row.get("stop_loss_id")
+            if (not isinstance(stop_id, str) or not stop_id or stop_id.strip() != stop_id
+                or stop_id in seen or not isinstance(record, dict)
+                or any(row.get(k) != v or record.get(k) != v for k, v in scope.items())
+                or any(row.get(k) != record.get(k) for k in ("stop_loss_id", "side", "valid_until", "recorded_at"))
+                or row.get("side") != "SELL" or not _native_digest(row.get("native_row_sha256"))
+                or record.get("source") == "UNKNOWN"
+                or any(not isinstance(record.get(k), str) or not record[k].strip()
+                       for k in ("source", "strategy_intent", "strategy_reason", "trigger_type",
+                                 "trigger_value_type", "order_price_type"))
+                or any(type(record.get(k)) not in (int, float) or not math.isfinite(record[k])
+                       for k in ("trigger_value", "order_price"))):
+                raise ValueError("Mixed stop identity, scope or durable source metadata mismatch.")
+            seen.add(stop_id)
+            retained = survivors is not None and stop_id in survivors
+            if retained and (not active or row != survivors[stop_id]):
+                raise ValueError("Previously reviewed surviving SELL row or terms changed.")
+            antal = _quantity(row.get("antal"), "stop Antal")
+            if antal <= 0 or antal != _quantity(record.get("volume"), "reviewed stop volume"):
+                raise ValueError("Mixed stop Antal mismatch.")
+            recorded, updated = (_aware_timestamp(record.get(k)) for k in ("recorded_at", "updated_at"))
+            try:
+                valid = date.fromisoformat(row["valid_until"])
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Mixed stop needs a broker validity date.") from None
+            if (not recorded or not updated or not recorded <= updated <= decision
+                or not retained and recorded <= anchor
+                or valid.isoformat() != row["valid_until"] or valid < recorded.astimezone(stockholm).date()):
+                raise ValueError("Mixed stop chronology is ambiguous.")
+            if active:
+                if (row.get("native_source") != "AVANZA_ACTIVE_STOP_AND_REGISTRY"
+                    or valid < datetime.now(stockholm).date()):
+                    raise ValueError("Mixed current SELL stop lacks valid broker evidence.")
+                current[stop_id] = antal
+            elif (row.get("native_source") != "BROKER_REVIEWED_STOP_REGISTRY"
+                  or row["native_row_sha256"] != _digest(record)
+                  or row.get("terminal_cause") != "UNKNOWN"
+                  or row.get("observation", "ABSENT_AFTER_RECORDED_VALIDITY") != "ABSENT_AFTER_RECORDED_VALIDITY"
+                  or valid >= decision.astimezone(stockholm).date()):
+                raise ValueError("Absent SELL stop proves neither execution nor terminal cause.")
+    if survivors is not None and not survivors.keys() <= current.keys():
+        raise ValueError("Previously reviewed surviving SELL row disappeared.")
+    if len(current) != post["active_sell_count"] or sum(current.values()) != Decimal(str(post["active_sell_volume"])):
+        raise ValueError("Verified active SELL stops do not explain present exposure.")
+    if "active_sell_rows" in live:
+        live_rows = live["active_sell_rows"]
+        if (not isinstance(live_rows, list) or len(live_rows) != len(current)
+            or not all(isinstance(r, dict) for r in live_rows)
+            or {r.get("stop_loss_id"): _quantity(r.get("antal"), "live stop Antal") for r in live_rows} != current):
+            raise ValueError("Mixed current stop IDs or quantities differ from the live snapshot.")
+
+
+def _verify_mixed_completion(prior, scope, candidate, proof) -> None:
+    live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof)
+    history = prior.get("mixed_reconciliation_history") or []
+    pending = prior.get("pending_protection")
+    if (not history or history[-1].get("transition_kind") == "PROTECTION_COMPLETED"
+        or prior.get("protection_classification") != "REPAIR_REQUIRED"
+        or _pending_review(pending, prior)[0] != "CURRENT"):
+        raise ValueError("Completion requires a current open mixed pending protection decision.")
+    if (candidate.get("protection_classification") != "CALIBRATED_STOP_PROFIT_LADDER"
+        or candidate.get("pending_protection") is not None
+        or _quantity(candidate.get("protection_target_antal"), "calibrated target")
+        != _quantity(pending["target_sell_antal"], "pending target")
+        or _quantity(candidate.get("retained_core_antal"), "calibrated core")
+        != _quantity(pending["retained_core_antal"], "pending core")):
+        raise ValueError("Completion requires the exact pending target and retained core.")
+    if (proof.get("no_new_executions") is not True or proof.get("fills") != [] or proof.get("absent_stops") != []
+        or any(pre[k] != post[k] for k in _LIVE_STATE_FIELDS if k not in {"active_sell_count", "active_sell_volume"})
+        or any(post[k] for k in _OPEN_ORDER_EXPOSURE_FIELDS) or post["active_buy_count"] != 0
+        or post["active_sell_volume"] != pending["target_sell_antal"]
+        or post["active_sell_count"] <= pre["active_sell_count"]):
+        raise ValueError("Completion permits only additional active SELL rows exactly closing the gap.")
+    mixed = history[-1]["verified_proof"]
+    replay = proof.get("native_chronology")
+    if (not isinstance(replay, dict) or replay.get("chronology_anchor") != mixed["chronology_anchor"]
+        or proof.get("replay_anchor") != mixed["chronology_anchor"]
+        or proof.get("mixed_review_fingerprint") != history[-1]["fingerprint"]
+        or proof.get("original_fills_sha256") != _digest(mixed["fills"])
+        or replay.get("verified_prior_fills") != mixed["fills"]):
+        raise ValueError("Completion requires unchanged complete native replay from the original mixed anchor.")
+    review = _aware_timestamp(candidate.get("source_snapshot_at"))
+    if not review or not anchor < review <= datetime.now(timezone.utc):
+        raise ValueError("Completion needs an aware, post-anchor reviewed source_snapshot_at.")
+    survivors = {row["stop_loss_id"]: row for row in mixed["current_stops"]}
+    _mixed_current_stops(proof, scope, live, post, anchor, review, survivors=survivors)
+    new_ids = {row["stop_loss_id"] for row in proof["current_stops"]} - survivors.keys()
+    if proof.get("added_stop_ids") != sorted(new_ids):
+        raise ValueError("Completion must name exactly the newly active SELL stop IDs.")
+    if any(row["stop_loss_id"] in new_ids for step in history for field in ("current_stops", "absent_stops")
+           for row in step["verified_proof"][field]):
+        raise ValueError("New SELL stop IDs must not reuse observed historical stop IDs.")
+
+
+def _validate_mixed_history(entry: dict[str, Any]) -> None:
+    if "mixed_reconciliation_history" not in entry:
+        return
+    history = entry["mixed_reconciliation_history"]
+    if not isinstance(history, list) or not history:
+        raise ValueError("Mixed reconciliation history must be a nonempty array.")
+    prefix = []
+    for step in history:
+        payload = {key: step[key] for key in ("prior_plan", "verified_proof", "reviewed_plan")}
+        if "transition_kind" in step:
+            if step["transition_kind"] != "PROTECTION_COMPLETED" or not prefix:
+                raise ValueError("Invalid mixed protection completion history.")
+            payload["transition_kind"] = step["transition_kind"]
+        prior = payload["prior_plan"]
+        proof = payload["verified_proof"]
+        full_prior = {**prior, "mixed_reconciliation_history": prefix} if prefix else prior
+        if (step["fingerprint"] != _digest(payload) or proof["prior_plan_sha256"] != _digest(full_prior)
+            or any(proof[k] != entry[k] for k in ("tenant_session_id", "account_id", "orderbook_id"))):
+            raise ValueError("Mixed reconciliation history scope or fingerprint mismatch.")
+        prefix.append(step)
+    if history[-1]["verified_proof"]["post_fingerprint"] != position_strategy_live_fingerprint(entry):
+        raise ValueError("Mixed reconciliation history differs from the active reviewed state.")
+
+
+def _validate_archive_evidence(
+    prior: dict[str, Any], scope: dict[str, str], closure: Any, sources: Any,
+) -> list[str]:
+    if any(prior.get(k) != v for k, v in scope.items()):
+        raise ValueError("Archive prior plan scope mismatch.")
+    _exact_fingerprint(prior)
+    if any(not isinstance(prior.get(k), str) or not prior[k].strip() for k in _REQUIRED_PLAN_TEXT_FIELDS):
+        raise ValueError("Archive needs a complete prior plan.")
+    _validated_existing_campaign(prior.get("campaign"))
+    history = prior.get("campaign_history", [])
+    if not isinstance(history, list):
+        raise ValueError("Archive requires valid prior campaign_history.")
+    for row in history:
+        if (not isinstance(row, dict) or not isinstance(row.get("prior_plan"), dict)
+            or any(row["prior_plan"].get(k) != v for k, v in scope.items())
+            or not isinstance(row.get("post_fingerprint"), dict)
+            or not row.get("source_transaction_id") or not row.get("transition_id")):
+            raise ValueError("Archive requires exact prior campaign transition history.")
+    if history and history[-1]["post_fingerprint"] != position_strategy_live_fingerprint(prior):
+        raise ValueError("Archive prior campaign history does not match the reviewed fingerprint.")
+    anchor = _aware_timestamp(prior.get("updated_at"))
+    if anchor is None or prior["holding"] <= 0:
+        raise ValueError("Archive needs a dated, positive prior holding.")
+    fields = {*_LIVE_STATE_FIELDS, "fund_order_count", "failed_order_count", "unresolved_order_count"}
+    if not isinstance(closure, dict) or set(closure) != fields:
+        raise ValueError("Archive closure_state must contain every zero-exposure field.")
+    for field, value in closure.items():
+        if field in scope:
+            if value != scope[field]:
+                raise ValueError(f"Archive closure_state {field} mismatch.")
+        elif type(value) not in (int, float) or value != 0:
+            raise ValueError(f"Archive requires explicit zero {field}.")
+    if not isinstance(sources, list) or not sources or not all(isinstance(s, dict) for s in sources):
+        raise ValueError("Archive requires native verified final SELL sources.")
+    ids = [s.get("transaction_id") for s in sources]
+    if _normalized_source_ids(ids) != ids or any(i.lower().startswith("intra-day-") for i in ids):
+        raise ValueError("Archive requires distinct durable final SELL transaction IDs.")
+    total = Decimal(0)
+    now = datetime.now(timezone.utc)
+    for source in sources:
+        if (any(source.get(k) != v for k, v in scope.items())
+            or source.get("side") != "SELL" or source.get("durable") is not True
+            or source.get("chronology_complete") is not True
+            or source.get("chronology_anchor") != prior["updated_at"]
+            or source.get("intervening_source_ids") != ids):
+            raise ValueError("Archive SELL source scope or native chronology mismatch.")
+        _execution_day(source.get("executed_at"), anchor, now, live_readback=True)
+        if source.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS" or not _native_digest(source.get("native_row_sha256")):
+            raise ValueError("Archive requires native SELL row provenance.")
+        for field in ("antal", "source_price", "source_amount"):
+            if _quantity(source.get(field), field) <= 0:
+                raise ValueError(f"Archive SELL source {field} must be positive.")
+        total += Decimal(str(source["antal"]))
+    if total != Decimal(str(prior["holding"])):
+        raise ValueError("Archive final SELL Antal must exactly exhaust prior holding.")
+    return ids
+
+
+def _archive_token(record: dict[str, Any]) -> str:
+    return _digest({key: record[key] for key in (
+        "tenant_session_id", "account_id", "orderbook_id", "prior_plan",
+        "prior_history_fingerprint", "closure_state", "verified_sell_sources",
+    )})
+
+
 def _empty_registry() -> dict[str, Any]:
     now = _utc_timestamp()
     return {
@@ -1231,13 +1671,26 @@ class PositionStrategyRegistry:
         self.path = Path(path)
         self._lock = threading.RLock()
         self.load_error = ""
+        self._file_stamp: tuple[int, int, int] | None = None
         self._data = self._load()
 
-    def _load(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return _empty_registry()
+    @staticmethod
+    def _stamp(info: os.stat_result) -> tuple[int, int, int]:
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _refresh_locked(self) -> None:
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            stamp = self._stamp(self.path.stat())
+        except FileNotFoundError:
+            stamp = None
+        if stamp != self._file_stamp and not self.load_error:
+            self._data = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            with self.path.open(encoding="utf-8") as handle:
+                self._file_stamp = self._stamp(os.fstat(handle.fileno()))
+                payload = json.load(handle)
             if not isinstance(payload, dict):
                 raise ValueError("registry root must be an object")
             if int(payload.get("version", -1)) != REGISTRY_VERSION:
@@ -1247,7 +1700,7 @@ class PositionStrategyRegistry:
             accounts = payload.get("accounts")
             if not isinstance(accounts, dict):
                 raise ValueError("registry accounts must be an object")
-            for account in accounts.values():
+            for account_id, account in accounts.items():
                 if not isinstance(account, dict) or not isinstance(
                     account.get("positions"), dict
                 ):
@@ -1257,7 +1710,33 @@ class PositionStrategyRegistry:
                     for entry in account["positions"].values()
                 ):
                     raise ValueError("registry position entries must be objects")
+                for entry in account["positions"].values():
+                    _validate_mixed_history(entry)
+                archives = account.get("archives", {})
+                if not isinstance(archives, dict):
+                    raise ValueError("registry archives must be an object")
+                for book, rows in archives.items():
+                    if not isinstance(rows, list) or not rows:
+                        raise ValueError("registry archive history must be a nonempty array")
+                    previous = None
+                    for row in rows:
+                        scope = _archive_scope(row["tenant_session_id"], account_id, book)
+                        if (row["archived"] is not True or not _aware_timestamp(row["archived_at"])
+                            or row["trade_authority"] is not False
+                            or any(row.get(k) != v for k, v in scope.items())
+                            or row["prior_history_fingerprint"] != previous
+                            or row["fingerprint"] != _archive_token(row)):
+                            raise ValueError("registry archive scope, fingerprint or history mismatch")
+                        _validate_archive_evidence(
+                            row["prior_plan"], scope, row["closure_state"], row["verified_sell_sources"],
+                        )
+                        _validate_mixed_history(row["prior_plan"])
+                        previous = _digest(row)
             return payload
+        except FileNotFoundError:
+            if self._file_stamp is not None:
+                self.load_error = "Existing registry file disappeared."
+            return _empty_registry()
         except Exception as exc:
             self.load_error = str(exc)
             return _empty_registry()
@@ -1268,6 +1747,30 @@ class PositionStrategyRegistry:
                 "Position strategy registry could not be loaded; refusing to "
                 f"overwrite it: {self.load_error}"
             )
+
+    @contextmanager
+    def _transaction(self, *, write: bool):
+        """Serialize cooperating writers across registry instances and atomically refresh."""
+        with self._lock:
+            self._ensure_writable()
+            fd = None
+            try:
+                if write:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(str(self.path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    self._data = self._load()
+                else:
+                    self._refresh_locked()
+                self._ensure_writable()
+                yield
+            except BaseException:
+                if write:
+                    self._data = self._load()
+                raise
+            finally:
+                if fd is not None:
+                    os.close(fd)
 
     def _save_locked(self) -> None:
         self._ensure_writable()
@@ -1288,8 +1791,10 @@ class PositionStrategyRegistry:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+                stamp = self._stamp(os.fstat(handle.fileno()))
             os.chmod(temporary_path, 0o600)
             os.replace(temporary_path, self.path)
+            self._file_stamp = stamp
         finally:
             temporary_path.unlink(missing_ok=True)
 
@@ -1319,6 +1824,7 @@ class PositionStrategyRegistry:
 
     def health(self) -> dict[str, Any]:
         with self._lock:
+            self._refresh_locked()
             accounts = self._data.get("accounts")
             accounts = accounts if isinstance(accounts, dict) else {}
             entry_count = sum(
@@ -1342,10 +1848,129 @@ class PositionStrategyRegistry:
 
     def lookup(self, account_id: str, orderbook_id: str) -> dict[str, Any] | None:
         with self._lock:
+            self._refresh_locked()
             entry = self._account_positions_locked(account_id).get(
                 str(orderbook_id or "").strip()
             )
             return deepcopy(entry) if isinstance(entry, dict) else None
+
+    def lookup_archive_history(
+        self, *, tenant_session_id: str, account_id: str, orderbook_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return detached, oldest-first local archive records, never active plans."""
+        _archive_scope(tenant_session_id, account_id, orderbook_id)
+        with self._transaction(write=False):
+            account = self._data["accounts"].get(account_id, {})
+            history = account.get("archives", {}).get(orderbook_id, [])
+            return deepcopy([row for row in history if row["tenant_session_id"] == tenant_session_id])
+
+    def archive_closed_position(
+        self, *, tenant_session_id: str, account_id: str, orderbook_id: str,
+        closure_state: dict[str, Any], verified_sell_sources: list[dict[str, Any]],
+        confirm: bool = False, expected_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Retire only this reviewed preimage. Never authorizes trades or credits a sale lot."""
+        scope = _archive_scope(tenant_session_id, account_id, orderbook_id)
+        if type(confirm) is not bool:
+            raise ValueError("Archive confirm must be a boolean.")
+        with self._transaction(write=confirm):
+            prior = self._account_positions_locked(account_id).get(orderbook_id)
+            if prior is None:
+                raise ValueError("Archive requires an active exact prior plan.")
+            account = self._data["accounts"][account_id]
+            history = account.get("archives", {}).get(orderbook_id, [])
+            ids = _validate_archive_evidence(prior, scope, closure_state, verified_sell_sources)
+            _, used_sources = self._allocated_sources_locked()
+            if used_sources.intersection(ids):
+                raise ValueError("Archive final SELL source is already allocated.")
+            record = {
+                **scope, "prior_plan": prior,
+                "prior_history_fingerprint": _digest(history[-1]) if history else None,
+                "closure_state": deepcopy(closure_state),
+                "verified_sell_sources": deepcopy(verified_sell_sources),
+                "trade_authority": False, "archived": confirm,
+            }
+            token = record["fingerprint"] = _archive_token(record)
+            if (confirm or expected_fingerprint is not None) and expected_fingerprint != token:
+                raise ValueError("Archive expected_fingerprint does not match the reviewed closure.")
+            if confirm:
+                record["archived_at"] = _utc_timestamp()
+                account.setdefault("archives", {}).setdefault(orderbook_id, []).append(record)
+                del account["positions"][orderbook_id]
+                self._save_locked()
+            return deepcopy(record)
+
+    def reconcile_mixed_position(
+        self, *, tenant_session_id: str, account_id: str, orderbook_id: str,
+        candidate: dict[str, Any], verified_proof: dict[str, Any], confirm: bool = False,
+        expected_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Record attributable inventory and current exposure only; do not settle sale obligations."""
+        return self._record_mixed_review(
+            tenant_session_id, account_id, orderbook_id, candidate, verified_proof, confirm, expected_fingerprint,
+            completion=False,
+        )
+
+    def complete_mixed_protection(
+        self, *, tenant_session_id: str, account_id: str, orderbook_id: str,
+        candidate: dict[str, Any], verified_proof: dict[str, Any], confirm: bool = False,
+        expected_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Record independently verified existing broker coverage; never create or change a row."""
+        return self._record_mixed_review(
+            tenant_session_id, account_id, orderbook_id, candidate, verified_proof, confirm, expected_fingerprint,
+            completion=True,
+        )
+
+    def _record_mixed_review(
+        self, tenant_session_id, account_id, orderbook_id, candidate, verified_proof, confirm,
+        expected_fingerprint, *, completion: bool,
+    ) -> dict[str, Any]:
+        scope = _archive_scope(tenant_session_id, account_id, orderbook_id)
+        if type(confirm) is not bool:
+            raise ValueError("Mixed reconciliation confirm must be a boolean.")
+        with self._transaction(write=confirm):
+            positions = self._account_positions_locked(account_id)
+            prior = positions.get(orderbook_id)
+            if prior is None:
+                raise ValueError("Mixed reconciliation requires an existing reviewed plan.")
+            if completion:
+                _verify_mixed_completion(prior, scope, candidate, verified_proof)
+            else:
+                ids = _verified_mixed_exposure(prior, scope, candidate, verified_proof)
+                _, allocated = self._allocated_sources_locked()
+                if allocated.intersection(ids):
+                    raise ValueError("Mixed reconciliation source is already allocated.")
+            entry = self._entry_from_candidate(
+                candidate, tenant_session_id=tenant_session_id, source=prior["source"],
+                existing=prior, verified_mixed=True,
+            )
+            # Bind every prior field via the proof digest, without nesting duplicate
+            # copies of the old history. A step's full preimage includes its prefix.
+            history = prior.get("mixed_reconciliation_history", [])
+            entry["campaign_status"] = "BASELINE_UNSET"
+            step = {
+                "prior_plan": {k: v for k, v in prior.items() if k != "mixed_reconciliation_history"},
+                "verified_proof": deepcopy(verified_proof),
+                "reviewed_plan": {k: v for k, v in entry.items() if k not in ("updated_at", "mixed_reconciliation_history")},
+            }
+            if completion:
+                step["transition_kind"] = "PROTECTION_COMPLETED"
+            token = step["fingerprint"] = _digest(step)
+            if (confirm or expected_fingerprint is not None) and token != expected_fingerprint:
+                raise ValueError("Mixed reconciliation expected_fingerprint does not match the reviewed proof.")
+            entry["mixed_reconciliation_history"] = [*history, step]
+            if confirm:
+                positions[orderbook_id] = entry
+                self._save_locked()
+            return deepcopy({
+                "fingerprint": token, "recorded": confirm, "prior_plan": prior,
+                "position_strategy": entry, "verified_proof": step["verified_proof"],
+                "pending_sell_gap_antal": _normalized_number(
+                    entry["pending_protection"]["target_sell_antal"] - entry["active_sell_volume"]
+                ) if not completion else 0.0,
+                "trade_authority": False,
+            })
 
     def _entry_from_candidate(
         self,
@@ -1354,6 +1979,7 @@ class PositionStrategyRegistry:
         tenant_session_id: str | None,
         source: str,
         existing: dict[str, Any] | None,
+        verified_mixed: bool = False,
     ) -> dict[str, Any]:
         live_state = candidate.get("live_state")
         if not isinstance(live_state, dict):
@@ -1387,8 +2013,21 @@ class PositionStrategyRegistry:
             raise ValueError("Existing campaign_history must be an array of objects.")
         campaign_history = deepcopy(prior_history)
         requested_transition = candidate.get("campaign_transition")
+        mixed_history = existing.get("mixed_reconciliation_history", []) if existing else []
+        if "mixed_reconciliation_history" in candidate:
+            raise ValueError("Mixed reconciliation history cannot be supplied or replaced by a review.")
+        if mixed_history and (requested_transition is not None or
+                              str(tenant_session_id or "") != existing.get("tenant_session_id")):
+            raise ValueError("Mixed reconciliation history cannot transfer tenants or credit a campaign transition.")
+        if mixed_history and not verified_mixed and existing.get("pending_protection") is not None:
+            old = existing["pending_protection"]
+            new = candidate.get("pending_protection")
+            if (not isinstance(new, dict) or any(new.get(k) != old[k]
+                                                for k in ("target_sell_antal", "retained_core_antal"))):
+                raise ValueError("Mixed pending target and core cannot change or clear without verified reconciliation.")
         if (
             requested_transition is None
+            and not verified_mixed
             and isinstance(existing, dict)
             and not candidate.get("preserve_audit_exception_fingerprint")
         ):
@@ -1405,7 +2044,8 @@ class PositionStrategyRegistry:
         if (
             requested_transition is None
             and isinstance(existing, dict)
-            and (existing_campaign is not None or prior_history)
+            and not verified_mixed
+            and (existing_campaign is not None or prior_history or mixed_history)
             and position_strategy_live_fingerprint(existing) != live_fingerprint
         ):
             raise ValueError(
@@ -1544,6 +2184,27 @@ class PositionStrategyRegistry:
             if not isinstance(retained, bool) and scalar_number(retained) is not None
             else None
         )
+        pending = candidate.get("pending_protection")
+        if pending is not None:
+            review, issues = _pending_review(pending, live_state)
+            if review != "CURRENT":
+                raise ValueError("Invalid pending_protection: " + "; ".join(issues))
+            if (not isinstance(tenant_session_id, str) or not tenant_session_id.strip()
+                or tenant_session_id != tenant_session_id.strip()
+                or (existing and existing.get("tenant_session_id") != tenant_session_id)):
+                raise ValueError("pending_protection needs exact tenant scope.")
+            if audit_exception or candidate.get("preserve_audit_exception_fingerprint"):
+                raise ValueError("pending_protection cannot acknowledge live drift.")
+            if existing and not requested_transition and not verified_mixed and position_strategy_live_fingerprint(existing) != live_fingerprint:
+                raise ValueError("pending_protection requires a current reviewed live fingerprint.")
+            if existing_campaign:
+                floor = _quantity(existing_campaign["frozen_core_floor_antal"], "frozen core floor")
+                consumed = _quantity(existing_campaign["sale_consumed_before_history_antal"], "consumed sales")
+                consumed += sum(_quantity(row.get("source_antal"), "campaign history sale") for row in campaign_history)
+                allowance = _quantity(existing_campaign["cumulative_sale_allowance_antal"], "sale allowance")
+                if Decimal(str(pending["retained_core_antal"])) < floor or consumed + Decimal(str(pending["target_sell_antal"])) > allowance:
+                    raise ValueError("pending_protection exceeds campaign sale allowance or breaches frozen core floor.")
+            plan["pending_protection"] = {**pending, "evidence_source_ids": _normalized_source_ids(pending["evidence_source_ids"])}
         priority = plan["priority"].upper()
         if priority not in {"A", "B", "C", "D", "E"}:
             raise ValueError("priority must be one of A, B, C, D, or E.")
@@ -1572,9 +2233,10 @@ class PositionStrategyRegistry:
             "campaign_status": (
                 "CURRENT"
                 if existing_campaign is not None
-                else "BASELINE_UNSET" if campaign_history else "NOT_TRACKED"
+                else "BASELINE_UNSET" if campaign_history or mixed_history else "NOT_TRACKED"
             ),
             "campaign_history": campaign_history,
+            **({"mixed_reconciliation_history": mixed_history} if mixed_history else {}),
             "broker_instrument": _row_stock(live_state),
             "proposed_correction": (
                 str(candidate.get("proposed_correction")).strip()
@@ -1595,6 +2257,30 @@ class PositionStrategyRegistry:
             "updated_at": now,
         }
 
+    def _allocated_sources_locked(self) -> tuple[set[str], set[str]]:
+        used_transitions: set[str] = set()
+        used_sources: set[str] = set()
+
+        def reserve_history(entry: dict[str, Any]) -> None:
+            for step in entry.get("mixed_reconciliation_history", []):
+                used_sources.update(row["transaction_id"] for row in step["verified_proof"]["fills"])
+            for transition in entry.get("campaign_history") or []:
+                if not isinstance(transition, dict):
+                    raise ValueError("Existing campaign_history is invalid.")
+                if transition.get("transition_id"):
+                    used_transitions.add(str(transition["transition_id"]))
+                if transition.get("source_transaction_id"):
+                    used_sources.add(str(transition["source_transaction_id"]))
+
+        for account in self._data["accounts"].values():
+            for entry in account["positions"].values():
+                reserve_history(entry)
+            for history in account.get("archives", {}).values():
+                for archive in history:
+                    reserve_history(archive["prior_plan"])
+                    used_sources.update(s["transaction_id"] for s in archive["verified_sell_sources"])
+        return used_transitions, used_sources
+
     def _prepare_many_locked(
         self,
         rows: Iterable[dict[str, Any]],
@@ -1605,21 +2291,7 @@ class PositionStrategyRegistry:
         self._ensure_writable()
         prepared: list[tuple[str, str, dict[str, Any]]] = []
         seen: set[tuple[str, str]] = set()
-        used_transition_ids: set[str] = set()
-        used_source_ids: set[str] = set()
-        for account in self._data.get("accounts", {}).values():
-            if not isinstance(account, dict):
-                continue
-            for entry in account.get("positions", {}).values():
-                if not isinstance(entry, dict):
-                    continue
-                for transition in entry.get("campaign_history") or []:
-                    if not isinstance(transition, dict):
-                        raise ValueError("Existing campaign_history is invalid.")
-                    if transition.get("transition_id"):
-                        used_transition_ids.add(str(transition["transition_id"]))
-                    if transition.get("source_transaction_id"):
-                        used_source_ids.add(str(transition["source_transaction_id"]))
+        used_transition_ids, used_source_ids = self._allocated_sources_locked()
         for candidate in rows:
             live_state = candidate.get("live_state")
             if not isinstance(live_state, dict):
@@ -1660,7 +2332,7 @@ class PositionStrategyRegistry:
         """Validate a reviewed batch without changing the registry file."""
 
         rows = list(candidates)
-        with self._lock:
+        with self._transaction(write=False):
             prepared = self._prepare_many_locked(
                 rows,
                 tenant_session_id=tenant_session_id,
@@ -1678,7 +2350,7 @@ class PositionStrategyRegistry:
         """Validate every reviewed plan, then persist in one atomic write."""
 
         rows = list(candidates)
-        with self._lock:
+        with self._transaction(write=bool(rows)):
             prepared = self._prepare_many_locked(
                 rows,
                 tenant_session_id=tenant_session_id,
@@ -1696,6 +2368,10 @@ class PositionStrategyRegistry:
     def enrich(self, live_state: dict[str, Any]) -> dict[str, Any]:
         enriched = dict(live_state)
         fingerprint = position_strategy_live_fingerprint(live_state)
+        entry = self.lookup(
+            fingerprint["account_id"],
+            fingerprint["orderbook_id"],
+        )
         if self.load_error:
             enriched.update(
                 {
@@ -1708,10 +2384,6 @@ class PositionStrategyRegistry:
             )
             return enriched
 
-        entry = self.lookup(
-            fingerprint["account_id"],
-            fingerprint["orderbook_id"],
-        )
         if entry is None:
             enriched.update(
                 {
@@ -1729,6 +2401,21 @@ class PositionStrategyRegistry:
             for field in _LIVE_STATE_FIELDS
             if entry.get(field) != fingerprint.get(field)
         ]
+        history = entry.get("mixed_reconciliation_history")
+        if history:
+            verified = history[-1]["verified_proof"]["current_stops"]
+            actual = live_state.get("active_sell_rows", [] if not verified else None)
+            if (not isinstance(actual, list) or len(actual) != len(verified)
+                or not all(isinstance(r, dict) and isinstance(r.get("stop_loss_id"), str)
+                           and type(r.get("antal")) in (int, float) for r in actual)
+                or {r["stop_loss_id"]: r["antal"] for r in actual}
+                != {r["stop_loss_id"]: r["antal"] for r in verified}):
+                mismatches.append("active_sell_rows")
+            elif history[-1].get("transition_kind") == "PROTECTION_COMPLETED":
+                expected = {r["stop_loss_id"]: stoploss_strategy_fingerprint(r["reviewed_stop_record"])
+                            for r in verified}
+                if any(r.get("broker_fingerprint") != expected[r["stop_loss_id"]] for r in actual):
+                    mismatches.append("active_sell_rows")
         protection_status, protection_issues = _position_protection_evaluation(
             entry,
             live_state,
@@ -1759,6 +2446,7 @@ class PositionStrategyRegistry:
                     )
                 },
                 "campaign_history_count": len(entry.get("campaign_history") or []),
+                "mixed_reconciliation_count": len(entry.get("mixed_reconciliation_history", [])),
                 "latest_campaign_transition": deepcopy(
                     (entry.get("campaign_history") or [None])[-1]
                 ),
@@ -1808,11 +2496,21 @@ class PositionStrategyRegistry:
             open_orders = (
                 row for row in open_orders if _row_orderbook_id(row) in scope
             )
+        # Completed mixed repairs bind SELL terms, not just aggregate volume.
+        # Retain exact fingerprints only for those books; other audits stay compact.
+        with self._lock:
+            self._refresh_locked()
+            stop_fingerprint_books = frozenset(
+                book for book, plan in self._account_positions_locked(account_token).items()
+                if (scope is None or book in scope) and plan.get("mixed_reconciliation_history")
+                and plan["mixed_reconciliation_history"][-1].get("transition_kind") == "PROTECTION_COMPLETED"
+            )
         states = build_position_strategy_live_states(
             account_token,
             positions,
             stoplosses,
             open_orders,
+            stop_fingerprint_books=stop_fingerprint_books,
         )
         enriched = [self.enrich(state) for state in states]
         for row in enriched:
@@ -1843,7 +2541,9 @@ class PositionStrategyRegistry:
         ]
         live_ids = {row["orderbook_id"] for row in states}
         with self._lock:
-            planned_ids = set(self._account_positions_locked(account_token))
+            self._refresh_locked()
+            planned = self._account_positions_locked(account_token).copy()
+            planned_ids = set(planned)
         if scope is not None:
             planned_ids.intersection_update(scope)
         registry_health = self.health()
@@ -1856,12 +2556,16 @@ class PositionStrategyRegistry:
         stale_ids = sorted(planned_ids - live_ids)
         pruned_ids: list[str] = []
         if prune_stale and stale_ids:
-            with self._lock:
-                self._ensure_writable()
+            with self._transaction(write=True):
                 account_positions = self._account_positions_locked(account_token)
                 for orderbook_id in stale_ids:
-                    entry = account_positions[orderbook_id]
-                    if entry.get("campaign") is not None or entry.get("campaign_history"):
+                    entry = account_positions.get(orderbook_id)
+                    if entry is None or entry != planned[orderbook_id]:
+                        continue
+                    if (entry.get("campaign") is not None or entry.get("campaign_history")
+                        or entry.get("mixed_reconciliation_history")
+                        or entry.get("pending_protection") is not None
+                        or orderbook_id in self._data["accounts"][account_token].get("archives", {})):
                         continue
                     del account_positions[orderbook_id]
                     pruned_ids.append(orderbook_id)
@@ -1881,6 +2585,7 @@ class PositionStrategyRegistry:
             if _STOP_EXPOSURE_FIELDS.intersection(
                 row.get("position_strategy_mismatches", [])
             )
+            or "active_sell_rows" in row.get("position_strategy_mismatches", [])
         ]
         open_order_drift = [
             row
@@ -1942,6 +2647,7 @@ class PositionStrategyRegistry:
             row
             for row in enriched
             if (row.get("campaign_history_count", 0) > 0
+                or row.get("mixed_reconciliation_count", 0) > 0
                 or row in active_sell_positions)
             and (row.get("position_strategy") or {}).get("campaign_status")
             != "CURRENT"
@@ -1999,8 +2705,10 @@ class PositionStrategyRegistry:
         ]
         strategy_target_mismatches = [
             row
-            for row in material_stop_eligible
-            if row["broker_sell_protection"].get("broker_sell_present")
+            for row in enriched
+            if ((row["broker_sell_protection"].get("material_stop_eligible")
+                 and row["broker_sell_protection"].get("broker_sell_present"))
+                or (row.get("position_strategy") or {}).get("pending_protection") is not None)
             and row["broker_sell_protection"].get(
                 "strategy_target_coverage_status"
             )
@@ -2194,6 +2902,10 @@ class PositionStrategyRegistry:
                 ],
                 "per_instrument": [
                     {
+                        **{key: row["broker_sell_protection"][key] for key in (
+                            "pending_protection", "pending_protection_review_status",
+                            "pending_sell_gap_antal", "trade_authority",
+                        ) if key in row["broker_sell_protection"]},
                         "orderbook_id": row.get("orderbook_id"),
                         "holding_antal": row["broker_sell_protection"][
                             "held_antal"

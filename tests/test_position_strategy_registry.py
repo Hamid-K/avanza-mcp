@@ -4,8 +4,10 @@ Public ticker/orderbook values used by legacy contracts are not account holdings
 Explicit private-artifact integration cases retain their ignored-file dependencies.
 """
 
+import hashlib
 import json
 import stat
+from copy import deepcopy
 
 import pytest
 
@@ -2178,3 +2180,688 @@ def test_scoped_position_audit_keeps_holding_only_exception_limits(tmp_path, ext
     assert scoped["unresolved_mismatch_count"] == (1 if extra_exposure else 0)
     assert scoped["positions"][0]["position_strategy"]["audit_exception"]["rebaseline_authorized"] is False
     assert path.read_bytes() == before
+
+
+_REVIEW = {"tenant_session_id": "primary", "source": "synthetic-review"}
+_SCOPE = {"tenant_session_id": "primary", "account_id": "acc-1", "orderbook_id": "ob-1"}
+
+
+def pending_candidate(state):
+    reviewed = candidate(state)
+    for field in ("protection_target_antal", "retained_core_antal", "no_stop_exception_evidence"):
+        reviewed.pop(field, None)
+    return {
+        **reviewed,
+        "protection_classification": "REPAIR_REQUIRED",
+        "pending_protection": {
+            "target_sell_antal": 4,
+            "retained_core_antal": 6,
+            "decision_at": "2020-05-01T10:00:00+00:00",
+            "next_review_at": "2099-05-01T10:00:00+00:00",
+            "evidence_source_ids": ["review:synthetic-gap"],
+        },
+    }
+
+
+@pytest.mark.parametrize("active", [0, 2])
+def test_pending_gap_never_counts_as_broker_coverage_or_trade_authority(tmp_path, active):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    state = live_state(active_sell_volume=active, active_sell_count=int(active > 0))
+    reviewed = pending_candidate(state)
+    registry.register_many_existing([reviewed], **_REVIEW)
+    positions, stops, orders = scoped_live_rows()
+    if not active:
+        stops.pop()
+    restarted = PositionStrategyRegistry(registry.path)
+    for scope in (None, ["ob-1"]):
+        audit = restarted.reconcile_account("acc-1", positions, stops, orders, orderbook_ids=scope)
+        row = audit["positions"][0]
+        assert row["position_strategy"]["pending_protection"] == reviewed["pending_protection"]
+        assert row["position_strategy_status"] == "RECORDED"
+        assert row["position_protection_status"] == "REPAIR_REQUIRED"
+        metrics = audit["broker_sell_protection"]["per_instrument"][0]
+        assert metrics["pending_sell_gap_antal"] == 4 - active
+        assert metrics["protected_antal"] == active
+        assert metrics["protection_target_antal"] == 4 and metrics["retained_core_antal"] == 6
+        assert metrics["strategy_target_coverage_status"] == "UNDERCOVERED"
+        assert metrics["trade_authority"] is False
+        assert audit["strategy_target_coverage_mismatch_orderbook_ids"] == ["ob-1"]
+        assert not audit["complete"] and not audit["governance_complete"]
+    new_stops = [s for s in stops if s["side"] == "BUY"]
+    new_stops.append({"account_id": "acc-1", "orderbook_id": "ob-1", "status": "ACTIVE", "side": "SELL", "volume": 4})
+    moved = restarted.reconcile_account("acc-1", positions, new_stops, orders)
+    assert moved["mismatched_orderbook_ids"] == ["ob-1"]
+    assert moved["positions"][0]["position_strategy"]["protection_classification"] == "REPAIR_REQUIRED"
+    assert moved["positions"][0]["broker_sell_protection"]["strategy_target_coverage_complete"] is False
+    assert not moved["complete"]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("target_sell_antal", 2), ("retained_core_antal", 7), ("target_sell_antal", True),
+    ("evidence_source_ids", ["same", "same"]), ("decision_at", "2020-05-01T10:00:00"),
+    ("next_review_at", "2021-05-01T10:00:00+00:00"), ("unknown_authority", True),
+])
+def test_invalid_pending_decision_preserves_preimage(tmp_path, field, value):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    registry.register_many_existing([candidate()], **_REVIEW)
+    before = registry.path.read_bytes()
+    reviewed = pending_candidate(live_state())
+    reviewed["pending_protection"][field] = value
+    with pytest.raises(ValueError, match="pending_protection"):
+        registry.register_many_existing([reviewed], **_REVIEW)
+    assert registry.path.read_bytes() == before
+
+
+def test_pending_target_cannot_overcommit_or_acknowledge_exposure_drift(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    state = live_state(open_sell_count=1, open_sell_volume=2)
+    reviewed = pending_candidate(state)
+    registry.register_many_existing([reviewed], **_REVIEW)
+    before = registry.path.read_bytes()
+    for new_state, message in (
+        ({**state, "open_sell_volume": 3}, "active and open SELL"),
+        ({**state, "active_buy_volume": 4}, "current reviewed live fingerprint"),
+        ({**state, "active_sell_volume": 5}, "active SELL below target"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            registry.register_many_existing([pending_candidate(new_state)], **_REVIEW)
+    with pytest.raises(ValueError, match="tenant scope"):
+        registry.register_many_existing([reviewed], tenant_session_id="other", source="review")
+    assert registry.path.read_bytes() == before
+
+
+def test_expired_pending_review_remains_a_repair_not_a_new_decision(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    registry.register_many_existing([pending_candidate(live_state())], **_REVIEW)
+    payload = json.loads(registry.path.read_bytes())
+    payload["accounts"]["acc-1"]["positions"]["ob-1"]["pending_protection"]["next_review_at"] = "2021-01-01T00:00:00Z"
+    registry.path.write_text(json.dumps(payload), encoding="utf-8")
+    audit = registry.reconcile_account("acc-1", *scoped_live_rows())
+    row = audit["positions"][0]
+    assert row["position_protection_status"] == "REPAIR_REQUIRED"
+    assert row["broker_sell_protection"]["pending_protection_review_status"] == "EXPIRED"
+    assert row["broker_sell_protection"]["pending_sell_gap_antal"] == 2
+    assert not audit["complete"]
+
+
+def test_pending_respects_remaining_campaign_allowance_and_floor(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    registry.register_many_existing([candidate()], **_REVIEW)
+    payload = json.loads(registry.path.read_bytes())
+    entry = payload["accounts"]["acc-1"]["positions"]["ob-1"]
+    entry["campaign"] = {
+        "campaign_id": "reviewed-sales", "approval_source_id": "approval-a",
+        "approved_baseline_antal": 11, "frozen_core_floor_antal": 6,
+        "sale_consumed_before_history_antal": 1, "cumulative_sale_allowance_antal": 4,
+    }
+    registry.path.write_text(json.dumps(payload), encoding="utf-8")
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="campaign sale allowance"):
+        registry.register_many_existing([pending_candidate(live_state())], **_REVIEW)
+    assert registry.path.read_bytes() == before
+    reviewed = pending_candidate(live_state())
+    reviewed["pending_protection"].update(target_sell_antal=3, retained_core_antal=7)
+    assert registry.register_many_existing([reviewed], **_REVIEW)[0]["campaign"] == entry["campaign"]
+
+
+@pytest.fixture
+def closure_case(tmp_path, monkeypatch):
+    # Keep the fixture chronology independent of the test runner's local date.
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: "2020-06-02T12:00:00Z")
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    prior = live_state(holding=12)
+    state = {**prior, "holding": 10, "active_sell_volume": 0, "active_sell_count": 0}
+    other = {**prior, "orderbook_id": "another-book"}
+    registry.register_many_existing([candidate(prior), candidate(other)], **_REVIEW)
+    reviewed = sale_transition_candidate(registry, prior, state, source_id="earlier-sale")
+    reviewed["campaign_transition"]["source_transaction_at"] = "2020-06-01"
+    reviewed["verified_sell_source"]["executed_at"] = "2020-06-01"
+    reviewed["pending_protection"] = pending_candidate(state)["pending_protection"]
+    registry.register_many_existing([reviewed], **_REVIEW)
+    closure = position_strategy_live_fingerprint({"account_id": "acc-1", "orderbook_id": "ob-1"})
+    closure.update(fund_order_count=0, failed_order_count=0, unresolved_order_count=0)
+    ids = ["final-a", "final-b"]
+    sources = [{
+        **_SCOPE, "transaction_id": key, "antal": amount, "side": "SELL", "durable": True,
+        "chronology_complete": True, "intervening_source_ids": ids,
+        "chronology_anchor": "2020-06-02T12:00:00Z", "executed_at": "2020-06-03",
+        "native_source": "AVANZA_TRANSACTIONS_DETAILS", "native_row_sha256": digit * 64,
+        "source_price": 25, "source_amount": 25 * amount, "source_price_currency": "USD",
+    } for key, amount, digit in zip(ids, [6, 4], ["a", "b"], strict=True)]
+    return registry, {**_SCOPE, "closure_state": closure, "verified_sell_sources": sources}
+
+
+def test_archive_reentry_requires_new_plan_and_preserves_distinct_closures(closure_case):
+    registry, args = closure_case
+    other = registry.lookup("acc-1", "another-book")
+    prior = registry.lookup("acc-1", "ob-1")
+    assert prior["campaign_history"][0]["prior_plan"]["holding"] == 12
+    before = registry.path.read_bytes()
+    stale_client = PositionStrategyRegistry(registry.path)
+    preview = registry.archive_closed_position(**args)
+    assert registry.path.read_bytes() == before
+    assert preview["prior_plan"] == prior and not preview["archived"]
+    token = preview["fingerprint"]
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.archive_closed_position(**args, confirm=True)
+    first = registry.archive_closed_position(**args, confirm=True, expected_fingerprint=token)
+    assert first["prior_plan"] == prior and first["archived"] and not first["trade_authority"]
+    assert stale_client.lookup("acc-1", "ob-1") is None
+    assert stale_client.lookup_archive_history(**_SCOPE) == [first]
+    assert stale_client.lookup_archive_history(**{**_SCOPE, "tenant_session_id": "other"}) == []
+    assert stale_client.lookup("acc-1", "another-book") == other
+    reentry = stale_client.reconcile_account("acc-1", *scoped_live_rows(), orderbook_ids=["ob-1"])
+    assert reentry["missing_orderbook_ids"] == ["ob-1"] and not reentry["scoped_complete"]
+    with pytest.raises(ValueError, match="prior plan"):
+        registry.archive_closed_position(**args, confirm=True, expected_fingerprint=token)
+
+    stale_client.register_many_existing([candidate()], **_REVIEW)
+    assert stale_client.lookup("acc-1", "ob-1")["campaign_history"] == []
+    with pytest.raises(ValueError, match="already allocated"):
+        registry.archive_closed_position(**args)
+    current = {**live_state(), "holding": 8, "active_sell_volume": 0, "active_sell_count": 0}
+    replay = sale_transition_candidate(registry, live_state(), current, source_id="earlier-sale")
+    with pytest.raises(ValueError, match="already allocated"):
+        registry.register_many_existing([replay], **_REVIEW)
+    second_args = deepcopy(args)
+    ids = ["new-sale-a", "new-sale-b"]
+    for row, key, digit in zip(second_args["verified_sell_sources"], ids, ["c", "d"], strict=True):
+        row.update(transaction_id=key, intervening_source_ids=ids, native_row_sha256=digit * 64)
+    second_preview = registry.archive_closed_position(**second_args)
+    assert second_preview["prior_history_fingerprint"] and second_preview["fingerprint"] != token
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.archive_closed_position(**second_args, confirm=True, expected_fingerprint=token)
+    second = registry.archive_closed_position(**second_args, confirm=True, expected_fingerprint=second_preview["fingerprint"])
+    restarted = PositionStrategyRegistry(registry.path)
+    assert restarted.lookup_archive_history(**_SCOPE) == [first, second]
+    assert restarted.lookup("acc-1", "another-book") == other
+
+
+def test_archive_changed_native_evidence_or_preimage_invalidates_preview(closure_case):
+    registry, args = closure_case
+    preview = registry.archive_closed_position(**args)
+    before = registry.path.read_bytes()
+    changed = deepcopy(args)
+    changed["verified_sell_sources"][0]["source_amount_currency"] = "EUR"
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.archive_closed_position(**changed, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert registry.path.read_bytes() == before
+
+    second = PositionStrategyRegistry(registry.path)
+    state = live_state(active_sell_volume=0, active_sell_count=0)
+    edited = pending_candidate(state)
+    edited["thesis"] = "New synthetic thesis with the same live exposure and timestamp."
+    second.register_many_existing([edited], **_REVIEW)
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.archive_closed_position(**args, confirm=True, expected_fingerprint=preview["fingerprint"])
+    assert registry.lookup("acc-1", "ob-1")["thesis"] == edited["thesis"]
+    assert registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("section", "field", "value"), [
+    ("scope", "tenant_session_id", "other"), ("scope", "orderbook_id", ""),
+    ("closure", "account_id", "other"), ("closure", "holding", 1), ("closure", "active_buy_count", 1),
+    ("closure", "active_sell_volume", 1), ("closure", "open_sell_count", 1), ("closure", "open_buy_count", 1),
+    ("closure", "fund_order_count", 1), ("closure", "failed_order_count", 1), ("closure", "unresolved_order_count", None),
+    ("source", "durable", False), ("source", "side", "BUY"), ("source", "antal", 5),
+    ("source", "account_id", "other"), ("source", "transaction_id", "intra-day-1"),
+    ("source", "chronology_complete", False), ("source", "intervening_source_ids", ["third"]),
+    ("source", "chronology_anchor", "other"), ("source", "executed_at", "2020-06-02"),
+    ("source", "native_row_sha256", None), ("source", "source_amount", 0),
+])
+def test_archive_rejects_ambiguous_closure_without_removing_plan(closure_case, section, field, value):
+    registry, args = closure_case
+    before = registry.path.read_bytes()
+    changed = deepcopy(args)
+    target = {"scope": changed, "closure": changed["closure_state"], "source": changed["verified_sell_sources"][0]}[section]
+    if value is None:
+        target.pop(field)
+    else:
+        target[field] = value
+    with pytest.raises(ValueError):
+        registry.archive_closed_position(**changed)
+    assert registry.path.read_bytes() == before
+    assert registry.lookup_archive_history(**_SCOPE) == []
+
+
+def test_archive_date_only_sale_cannot_follow_review_on_same_stockholm_day(closure_case, monkeypatch):
+    registry, args = closure_case
+    anchor = "2020-06-02T23:30:00Z"  # Already June 3 in Stockholm.
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: anchor)
+    state = live_state(active_sell_volume=0, active_sell_count=0)
+    registry.register_many_existing([pending_candidate(state)], **_REVIEW)
+    for source in args["verified_sell_sources"]:
+        source.update(chronology_anchor=anchor, executed_at="2020-06-03")
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="unambiguously follow"):
+        registry.archive_closed_position(**args)
+    assert registry.path.read_bytes() == before
+
+
+def test_archive_failed_replace_preserves_active_plan_history_and_other_books(closure_case, monkeypatch):
+    registry, args = closure_case
+    before = registry.path.read_bytes()
+    prior = registry.lookup("acc-1", "ob-1")
+    other = registry.lookup("acc-1", "another-book")
+    token = registry.archive_closed_position(**args)["fingerprint"]
+
+    def fail_replace(*_):
+        raise OSError("synthetic write failure")
+
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry.os.replace", fail_replace)
+    with pytest.raises(OSError, match="synthetic"):
+        registry.archive_closed_position(**args, confirm=True, expected_fingerprint=token)
+    assert registry.path.read_bytes() == before
+    assert registry.lookup("acc-1", "ob-1") == prior
+    assert registry.lookup("acc-1", "another-book") == other
+    assert registry.lookup_archive_history(**_SCOPE) == []
+
+
+def _proof_digest(row):
+    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+@pytest.fixture
+def mixed_case(tmp_path, monkeypatch):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic-plans.json")
+    anchor = "2021-06-01T10:00:00+00:00"
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: anchor)
+    pre = live_state(holding=12, active_buy_count=0, active_buy_volume=0, active_sell_count=0, active_sell_volume=0)
+    original = candidate(pre)
+    original["source_snapshot_at"] = anchor
+    prior = registry.register_many_existing([original], tenant_session_id="primary", source="MCP_REVIEWED_CLEAN_SHEET")[0]
+    decision = "2021-06-05T15:00:00+00:00"
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: decision)
+    post = {**pre, "holding": 10, "active_sell_volume": 2, "active_sell_count": 1,
+            "active_sell_rows": [{"stop_loss_id": "sell-now", "antal": 2}]}
+    reviewed = pending_candidate(post)
+    reviewed["pending_protection"]["decision_at"] = decision
+    reviewed["source_snapshot_at"] = decision
+    fills = [{
+        **_SCOPE, "transaction_id": key, "side": side, "antal": abs(signed), "signed_antal": signed,
+        "executed_at": "2021-06-02", "durable": True, "source_price": 17,
+        "source_amount": 17 * abs(signed), "signed_amount": -17 * signed,
+        "native_row_sha256": digit * 64, "native_source": "AVANZA_TRANSACTIONS_DETAILS",
+    } for key, side, signed, digit in (("buy-id", "BUY", 2, "a"), ("sell-id", "SELL", -4, "b"))]
+
+    def stop(active):
+        key = "sell-now" if active else "absent-sell"
+        until = "2099-12-01" if active else "2021-06-04"
+        common = {**_SCOPE, "stop_loss_id": key, "side": "SELL", "valid_until": until,
+                  "recorded_at": "2021-06-03T10:00:00Z"}
+        record = {**common, "volume": 2, "trigger_type": "LESS_OR_EQUAL", "trigger_value": 15,
+                  "trigger_value_type": "MONETARY", "order_price": 14, "order_price_type": "MONETARY",
+                  "strategy_intent": "TACTICAL_PROFIT_SLICE", "strategy_reason": "Synthetic review.",
+                  "source": "MCP_REVIEWED_BACKFILL", "updated_at": common["recorded_at"]}
+        return {
+            **common, "antal": 2, "reviewed_stop_record": record,
+            "native_source": "AVANZA_ACTIVE_STOP_AND_REGISTRY" if active else "BROKER_REVIEWED_STOP_REGISTRY",
+            "native_row_sha256": "c" * 64 if active else _proof_digest(record),
+            **({} if active else {"terminal_cause": "UNKNOWN", "observation": "ABSENT_AFTER_RECORDED_VALIDITY"}),
+        }
+
+    proof = {
+        **_SCOPE, "chronology_anchor": anchor, "prior_plan_sha256": _proof_digest(prior),
+        "chronology_complete": True, "stop_evidence_complete": True, "current_orders_verified": True,
+        "intermediate_stop_lifecycle": "UNKNOWN", "pre_fingerprint": position_strategy_live_fingerprint(pre),
+        "post_fingerprint": position_strategy_live_fingerprint(post), "fills": fills,
+        "current_stops": [stop(True)], "absent_stops": [stop(False)], "current_orders": [],
+        "failed_order_count": 0, "unresolved_order_count": 0, "fund_order_count": 0,
+    }
+    return registry, {**_SCOPE, "candidate": reviewed, "verified_proof": proof}
+
+
+@pytest.mark.parametrize("with_observation", [True, False])
+def test_mixed_inventory_review_retains_history_without_inferring_stop_lifecycle(mixed_case, with_observation):
+    registry, args = mixed_case
+    proof, candidate_row = args["verified_proof"], args["candidate"]
+    if not with_observation:
+        proof["absent_stops"] = []
+    prior = registry.lookup("acc-1", "ob-1")
+    before = registry.path.read_bytes()
+    preview = registry.reconcile_mixed_position(**args)
+    assert not preview["recorded"] and registry.path.read_bytes() == before
+    assert preview["prior_plan"] == prior and preview["pending_sell_gap_antal"] == 2
+    assert proof["intermediate_stop_lifecycle"] == "UNKNOWN"
+    change = registry.reconcile_mixed_position(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert change["recorded"] and not change["trade_authority"]
+    restarted = PositionStrategyRegistry(registry.path)
+    stored = restarted.lookup("acc-1", "ob-1")
+    history = stored["mixed_reconciliation_history"]
+    assert history[0]["prior_plan"] == prior
+    assert history[0]["verified_proof"] == proof
+    assert history[0]["reviewed_plan"]["pending_protection"] == candidate_row["pending_protection"]
+    assert history[0]["fingerprint"] == preview["fingerprint"]
+    assert stored["campaign_history"] == [] and stored["campaign"] is None
+    assert stored["recorded_at"] == prior["recorded_at"]
+    positions = [{"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 10}]
+    stops = [{"account_id": "acc-1", "orderbook_id": "ob-1", "volume": 2, "status": "ACTIVE",
+              "side": "SELL", "stop_loss_id": "sell-now"}]
+    audit = restarted.reconcile_account("acc-1", positions, stops, [])
+    assert audit["strict_fingerprint_complete"] and audit["protection_repair_required_orderbook_ids"] == ["ob-1"]
+    assert audit["positions"][0]["broker_sell_protection"]["protected_antal"] == 2
+    assert audit["positions"][0]["mixed_reconciliation_count"] == 1
+    assert audit["campaign_baseline_unset_orderbook_ids"] == ["ob-1"]
+    assert not audit["governance_complete"] and not audit["complete"]
+    before = restarted.path.read_bytes()
+    with pytest.raises(ValueError, match="prior plan digest"):
+        restarted.reconcile_mixed_position(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert restarted.path.read_bytes() == before
+    reviewed = candidate(candidate_row["live_state"])
+    with pytest.raises(ValueError, match="history cannot be supplied"):
+        restarted.register_many_existing([{**reviewed, "mixed_reconciliation_history": []}], **_REVIEW)
+    with pytest.raises(ValueError, match="cannot change or clear"):
+        restarted.register_many_existing([reviewed], **_REVIEW)
+    next_review = restarted.register_many_existing([candidate_row], **_REVIEW)[0]
+    assert next_review["mixed_reconciliation_history"] == history
+    assert next_review["campaign_status"] == "BASELINE_UNSET"
+    assert not restarted.reconcile_account("acc-1", positions, stops, [])["governance_complete"]
+    assert restarted.reconcile_account("acc-1", [], [], [], prune_stale=True)["pruned_count"] == 0
+
+
+@pytest.mark.parametrize(("keys", "value"), [
+    (("tenant_session_id",), "other"),
+    (("verified_proof", "prior_plan_sha256"), "d" * 64),
+    (("verified_proof", "pre_fingerprint", "holding"), 15),
+    (("verified_proof", "post_fingerprint", "holding"), 15),
+    (("verified_proof", "chronology_complete"), False),
+    (("verified_proof", "fills", 0, "durable"), False),
+    (("verified_proof", "fills", 0, "signed_antal"), -2),
+    (("verified_proof", "fills", 1, "signed_amount"), -68),
+    (("verified_proof", "fills", 1, "transaction_id"), "buy-id"),
+    (("verified_proof", "fills", 1, "executed_at"), "2021-06-01"),
+    (("verified_proof", "fills", 1, "side"), "BUY"),
+    (("verified_proof", "intermediate_stop_lifecycle"), "EXPIRED"),
+    (("verified_proof", "current_stops", 0, "reviewed_stop_record", "account_id"), "other"),
+    (("verified_proof", "current_stops", 0, "reviewed_stop_record", "volume"), 3),
+    (("verified_proof", "absent_stops", 0, "terminal_cause"), "EXECUTED"),
+    (("verified_proof", "absent_stops", 0, "valid_until"), "2099-01-01"),
+    (("verified_proof", "absent_stops", 0, "native_row_sha256"), "e" * 64),
+    (("verified_proof", "current_orders"), [{"order_id": "unresolved"}]),
+    (("verified_proof", "fund_order_count"), 1),
+    (("candidate", "live_state", "active_sell_rows", 0, "stop_loss_id"), "different-row"),
+])
+def test_mixed_reconciliation_rejects_unproven_evidence_without_write(mixed_case, keys, value):
+    registry, args = mixed_case
+    before = registry.path.read_bytes()
+    target = args
+    for key in keys[:-1]:
+        target = target[key]
+    target[keys[-1]] = value
+    with pytest.raises(ValueError):
+        registry.reconcile_mixed_position(**args)
+    assert registry.path.read_bytes() == before
+
+
+def test_mixed_reconciliation_binds_reviewed_terms_fills_and_current_stop_preimage(mixed_case):
+    registry, args = mixed_case
+    token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    before = registry.path.read_bytes()
+    for kind in ("native_fill", "terms", "native_stop", "missing_token"):
+        changed = deepcopy(args)
+        if kind == "native_fill":
+            changed["verified_proof"]["fills"][0]["native_row_sha256"] = "e" * 64
+        elif kind == "terms":
+            changed["candidate"]["pending_protection"].update(target_sell_antal=5, retained_core_antal=5)
+        elif kind == "native_stop":
+            changed["verified_proof"]["current_stops"][0]["native_row_sha256"] = "e" * 64
+        with pytest.raises(ValueError, match="fingerprint"):
+            registry.reconcile_mixed_position(**changed, expected_fingerprint=None if kind == "missing_token" else token, confirm=True)
+    assert registry.path.read_bytes() == before
+    first = args["verified_proof"]["fills"][0]
+    first.update(antal=3, signed_antal=3, source_amount=51, signed_amount=-51)
+    with pytest.raises(ValueError, match="holding change"):
+        registry.reconcile_mixed_position(**args)
+    assert registry.path.read_bytes() == before
+
+
+def test_mixed_reconciliation_rejects_changed_prior_and_frozen_campaign(mixed_case):
+    registry, args = mixed_case
+    token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    payload = json.loads(registry.path.read_bytes())
+    prior = payload["accounts"]["acc-1"]["positions"]["ob-1"]
+    prior["campaign"] = {
+        "campaign_id": "campaign-a", "approval_source_id": "review-a", "approved_baseline_antal": 12,
+        "frozen_core_floor_antal": 8, "sale_consumed_before_history_antal": 0, "cumulative_sale_allowance_antal": 4,
+    }
+    registry.path.write_text(json.dumps(payload), encoding="utf-8")
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="prior plan digest"):
+        registry.reconcile_mixed_position(**args, confirm=True, expected_fingerprint=token)
+    args["verified_proof"]["prior_plan_sha256"] = _proof_digest(prior)
+    with pytest.raises(ValueError, match="without campaign or exception"):
+        registry.reconcile_mixed_position(**args)
+    assert registry.path.read_bytes() == before
+
+
+def test_mixed_history_tamper_blocks_reopen_and_registration(mixed_case):
+    registry, args = mixed_case
+    token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    registry.reconcile_mixed_position(**args, confirm=True, expected_fingerprint=token)
+    payload = json.loads(registry.path.read_bytes())
+    entry = payload["accounts"]["acc-1"]["positions"]["ob-1"]
+    entry["mixed_reconciliation_history"][0]["verified_proof"]["fills"][0]["signed_antal"] = 9
+    registry.path.write_text(json.dumps(payload), encoding="utf-8")
+    before = registry.path.read_bytes()
+    reopened = PositionStrategyRegistry(registry.path)
+    assert not reopened.health()["available"]
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        reopened.register_many_existing([candidate()], **_REVIEW)
+    assert registry.path.read_bytes() == before
+
+
+def test_mixed_distinct_reconciliations_append_and_reject_previously_consumed_evidence(mixed_case, monkeypatch):
+    registry, args = mixed_case
+    proof, reviewed = args["verified_proof"], args["candidate"]
+    live = reviewed["live_state"]
+    live.update(active_sell_count=0, active_sell_volume=0, active_sell_rows=[])
+    proof.update(current_stops=[], absent_stops=[], post_fingerprint=position_strategy_live_fingerprint(live))
+    token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    first = registry.reconcile_mixed_position(**args, expected_fingerprint=token, confirm=True)["position_strategy"]
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: "2021-06-08T15:00:00Z")
+    reviewed["source_snapshot_at"] = reviewed["pending_protection"]["decision_at"] = "2021-06-08T15:00:00Z"
+    proof.update(prior_plan_sha256=_proof_digest(first), pre_fingerprint=position_strategy_live_fingerprint(first),
+                 chronology_anchor=first["updated_at"])
+    live["holding"] = 8
+    reviewed["pending_protection"]["retained_core_antal"] = 4
+    proof["post_fingerprint"] = position_strategy_live_fingerprint(live)
+    for row in proof["fills"]:
+        row["executed_at"] = "2021-06-07"
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="already allocated"):
+        registry.reconcile_mixed_position(**args)
+    assert registry.path.read_bytes() == before
+    for row, digit in zip(proof["fills"], ("c", "d"), strict=True):
+        row["transaction_id"] += "-later"
+        row["native_row_sha256"] = digit * 64
+    next_token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.reconcile_mixed_position(**args, expected_fingerprint=token, confirm=True)
+    registry.reconcile_mixed_position(**args, expected_fingerprint=next_token, confirm=True)
+    persisted = PositionStrategyRegistry(registry.path).lookup("acc-1", "ob-1")
+    original, second = persisted["mixed_reconciliation_history"]
+    assert original == first["mixed_reconciliation_history"][0]
+    assert {**second["prior_plan"], "mixed_reconciliation_history": [original]} == first
+    assert second["verified_proof"]["fills"] == proof["fills"]
+    assert persisted["holding"] == 8 and persisted["active_sell_volume"] == 0
+
+
+def test_mixed_failed_replace_does_not_consume_fills_or_drop_prior(mixed_case, monkeypatch):
+    registry, args = mixed_case
+    preview = registry.reconcile_mixed_position(**args)
+    before = registry.path.read_bytes()
+
+    def reject_write(*_):
+        raise OSError("synthetic write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("avanza_mcp.position_strategy_registry.os.replace", reject_write)
+        with pytest.raises(OSError, match="synthetic"):
+            registry.reconcile_mixed_position(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert registry.path.read_bytes() == before
+    assert registry.lookup("acc-1", "ob-1") == preview["prior_plan"]
+    assert registry.reconcile_mixed_position(**args)["fingerprint"] == preview["fingerprint"]
+
+
+def test_mixed_date_only_fill_cannot_predate_a_decision_on_its_own_stockholm_day(mixed_case):
+    registry, args = mixed_case
+    before = registry.path.read_bytes()
+    args["candidate"]["pending_protection"]["decision_at"] = "2021-06-05T22:01:00Z"  # 00:01 in Stockholm.
+    fill = args["verified_proof"]["fills"][0]
+    fill["executed_at"] = "2021-06-06"
+    with pytest.raises(ValueError, match="Execution must unambiguously"):
+        registry.reconcile_mixed_position(**args)
+    fill["executed_at"] = "2021-06-06T00:00:30+02:00"
+    assert registry.reconcile_mixed_position(**args)["pending_sell_gap_antal"] == 2
+    assert registry.path.read_bytes() == before
+
+
+def _completion_args(mixed_case, monkeypatch, *, survivor=True):
+    registry, args = mixed_case
+    mixed = args["verified_proof"]
+    live = args["candidate"]["live_state"]
+    previous_rows = deepcopy(mixed["current_stops"])
+    if not survivor:
+        mixed["current_stops"] = []
+        live.update(active_sell_volume=0, active_sell_count=0, active_sell_rows=[])
+        mixed["post_fingerprint"] = position_strategy_live_fingerprint(live)
+    token = registry.reconcile_mixed_position(**args)["fingerprint"]
+    prior = registry.reconcile_mixed_position(**args, expected_fingerprint=token, confirm=True)["position_strategy"]
+    registered = "2021-06-07T10:00:00Z"
+    reviewed = "2021-06-08T10:00:00Z"
+    monkeypatch.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: reviewed)
+    new = deepcopy(previous_rows[0])
+    new.update(stop_loss_id="added-stop", antal=2 if survivor else 4, recorded_at=registered, native_row_sha256="7" * 64)
+    new["reviewed_stop_record"].update(stop_loss_id="added-stop", volume=new["antal"], recorded_at=registered, updated_at=registered)
+    rows = [*mixed["current_stops"], new]
+    live = {**live, "active_sell_volume": 4, "active_sell_count": len(rows),
+            "active_sell_rows": [{"stop_loss_id": r["stop_loss_id"], "antal": r["antal"]} for r in rows]}
+    calibrated = candidate(live)
+    calibrated["source_snapshot_at"] = reviewed
+    proof = {
+        **mixed, "prior_plan_sha256": _proof_digest(prior), "chronology_anchor": prior["updated_at"],
+        "pre_fingerprint": position_strategy_live_fingerprint(prior), "post_fingerprint": position_strategy_live_fingerprint(live),
+        "no_new_executions": True, "fills": [], "absent_stops": [], "current_stops": rows,
+        "original_fills_sha256": _proof_digest(mixed["fills"]), "replay_anchor": mixed["chronology_anchor"],
+        "mixed_review_fingerprint": token, "added_stop_ids": ["added-stop"],
+        "native_chronology": {"chronology_anchor": mixed["chronology_anchor"], "verified_prior_fills": deepcopy(mixed["fills"])},
+    }
+    return PositionStrategyRegistry(registry.path), prior, {**_SCOPE, "candidate": calibrated, "verified_proof": proof}
+
+
+@pytest.mark.parametrize("survivor", [True, False])
+def test_mixed_completion_binds_broker_rows_and_keeps_history_and_governance(mixed_case, monkeypatch, survivor):
+    registry, prior, args = _completion_args(mixed_case, monkeypatch, survivor=survivor)
+    before = registry.path.read_bytes()
+    preview = registry.complete_mixed_protection(**args)
+    assert preview["prior_plan"] == prior and not preview["recorded"]
+    with pytest.raises(ValueError, match="cannot change or clear"):
+        registry.register_many_existing([args["candidate"]], **_REVIEW)
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.complete_mixed_protection(**args, confirm=True)
+    assert registry.path.read_bytes() == before
+    result = registry.complete_mixed_protection(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert result["pending_sell_gap_antal"] == 0 and result["recorded"] and not result["trade_authority"]
+    restarted = PositionStrategyRegistry(registry.path)
+    entry = restarted.lookup("acc-1", "ob-1")
+    old, closed = entry["mixed_reconciliation_history"]
+    assert old == prior["mixed_reconciliation_history"][0]
+    assert {**closed["prior_plan"], "mixed_reconciliation_history": [old]} == prior
+    assert closed["transition_kind"] == "PROTECTION_COMPLETED"
+    assert closed["fingerprint"] == preview["fingerprint"]
+    assert closed["verified_proof"]["current_stops"] == args["verified_proof"]["current_stops"]
+    assert closed["verified_proof"]["fills"] == [] and entry["campaign_history"] == []
+    assert entry.get("pending_protection") is None
+    assert entry["protection_target_antal"] == 4 and entry["retained_core_antal"] == 6
+    stops = [{**row["reviewed_stop_record"], "status": "ACTIVE"}
+             for row in args["verified_proof"]["current_stops"]]
+    audit = restarted.reconcile_account("acc-1", [{**_SCOPE, "volume": 10}], stops, [])
+    assert audit["strategy_target_coverage_complete"] and audit["strict_fingerprint_complete"]
+    assert audit["positions"][0]["position_protection_status"] == "VALID"
+    assert audit["positions"][0]["broker_sell_protection"]["protected_antal"] == 4
+    assert not audit["governance_complete"] and audit["campaign_baseline_unset_orderbook_ids"] == ["ob-1"]
+    before = restarted.path.read_bytes()
+    with pytest.raises(ValueError, match="prior plan digest"):
+        restarted.complete_mixed_protection(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert restarted.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("keys", "value"), [
+    (("candidate", "protection_target_antal"), 3), (("candidate", "retained_core_antal"), 5),
+    (("candidate", "source_snapshot_at"), "2021-06-01T10:00:00Z"),
+    (("verified_proof", "added_stop_ids"), []),
+    (("verified_proof", "fills"), [{"side": "BUY", "antal": 1}]),
+    (("verified_proof", "no_new_executions"), False),
+    (("verified_proof", "native_chronology", "verified_prior_fills", 0, "source_price"), 99),
+    (("verified_proof", "original_fills_sha256"), "d" * 64),
+    (("verified_proof", "mixed_review_fingerprint"), "f" * 64),
+    (("verified_proof", "current_orders"), [{"id": "test-order"}]),
+    (("verified_proof", "fund_order_count"), 1), (("verified_proof", "failed_order_count"), 1),
+    (("verified_proof", "unresolved_order_count"), 1),
+    (("verified_proof", "current_stops", 0, "reviewed_stop_record", "trigger_value"), 20),
+    (("verified_proof", "current_stops", 0, "native_row_sha256"), "b" * 64),
+    (("verified_proof", "current_stops", 1, "reviewed_stop_record", "recorded_at"), "2021-06-01T10:00:00Z"),
+    (("verified_proof", "current_stops", 1, "reviewed_stop_record", "order_price"), None),
+])
+def test_mixed_completion_rejects_changed_terms_history_or_exposure(mixed_case, monkeypatch, keys, value):
+    registry, prior, args = _completion_args(mixed_case, monkeypatch)
+    before = registry.path.read_bytes()
+    token = registry.complete_mixed_protection(**args)["fingerprint"]
+    target = args
+    for key in keys[:-1]:
+        target = target[key]
+    target[keys[-1]] = value
+    with pytest.raises(ValueError):
+        registry.complete_mixed_protection(**args, expected_fingerprint=token, confirm=True)
+    assert registry.lookup("acc-1", "ob-1") == prior and registry.path.read_bytes() == before
+
+
+def test_mixed_completion_rejects_an_old_absent_id_or_different_native_readback(mixed_case, monkeypatch):
+    registry, prior, args = _completion_args(mixed_case, monkeypatch)
+    before = registry.path.read_bytes()
+    token = registry.complete_mixed_protection(**args)["fingerprint"]
+    new = args["verified_proof"]["current_stops"][1]
+    new["native_row_sha256"] = "6" * 64
+    with pytest.raises(ValueError, match="fingerprint"):
+        registry.complete_mixed_protection(**args, confirm=True, expected_fingerprint=token)
+    old_id = prior["mixed_reconciliation_history"][0]["verified_proof"]["absent_stops"][0]["stop_loss_id"]
+    new["stop_loss_id"] = new["reviewed_stop_record"]["stop_loss_id"] = old_id
+    args["candidate"]["live_state"]["active_sell_rows"][1]["stop_loss_id"] = old_id
+    args["verified_proof"]["added_stop_ids"] = [old_id]
+    with pytest.raises(ValueError, match="reuse observed historical"):
+        registry.complete_mixed_protection(**args)
+    assert registry.path.read_bytes() == before
+
+
+def test_mixed_completed_review_detects_same_quantity_stop_replacement(mixed_case, monkeypatch):
+    registry, _, args = _completion_args(mixed_case, monkeypatch)
+    token = registry.complete_mixed_protection(**args)["fingerprint"]
+    registry.complete_mixed_protection(**args, expected_fingerprint=token, confirm=True)
+    stops = [{**_SCOPE, "side": "SELL", "status": "ACTIVE", "stop_loss_id": stop, "volume": 2}
+             for stop in ("sell-now", "different-stop")]
+    audit = registry.reconcile_account("acc-1", [{**_SCOPE, "volume": 10}], stops, [])
+    row = audit["positions"][0]
+    assert row["position_strategy_mismatches"] == ["active_sell_rows"]
+    assert row["broker_sell_protection"]["strategy_target_coverage_status"] == "ROW_MISMATCH"
+    assert row["broker_sell_protection"]["protected_antal"] == 4
+    assert audit["stop_exposure_drift_count"] == 1 and not audit["strict_fingerprint_complete"]
+
+
+@pytest.mark.parametrize(("field", "changed"), [
+    ("trigger_value", 19), ("order_price", 13), ("valid_until", "2098-01-01"), ("trigger_type", None),
+])
+def test_mixed_completed_review_detects_in_place_stop_amendment(mixed_case, monkeypatch, field, changed):
+    registry, _, args = _completion_args(mixed_case, monkeypatch)
+    token = registry.complete_mixed_protection(**args)["fingerprint"]
+    registry.complete_mixed_protection(**args, expected_fingerprint=token, confirm=True)
+    stops = [{**row["reviewed_stop_record"], "status": "ACTIVE"} for row in args["verified_proof"]["current_stops"]]
+    stops[0][field] = changed
+    before = registry.path.read_bytes()
+    audit = registry.reconcile_account("acc-1", [{**_SCOPE, "volume": 10}], stops, [], orderbook_ids=["ob-1"])
+    row = audit["positions"][0]
+    assert row["position_strategy_mismatches"] == ["active_sell_rows"]
+    assert row["broker_sell_protection"]["strategy_target_coverage_status"] == "ROW_MISMATCH"
+    assert row["broker_sell_protection"]["protected_antal"] == 4
+    assert not audit["scoped_complete"] and not audit["strategy_target_coverage_complete"]
+    assert registry.path.read_bytes() == before

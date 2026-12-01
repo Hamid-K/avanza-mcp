@@ -22,6 +22,7 @@ from avanza_mcp.config import (
     TRADINGVIEW_LOGIN_URL,
     TRADINGVIEW_WATCHLIST_ROW_LIMIT,
 )
+from avanza_mcp.core.position_strategy import evidence_digest, native_account_id, native_book_id, native_id, native_quantity
 from avanza_mcp.external import feeds, tradingview_data as tv_data, zacks as zacks_feed
 from avanza_mcp.external.tradingview_data import (
     tradingview_heatmap_snapshot,
@@ -133,15 +134,38 @@ from avanza_mcp.utils import (
 COURTAGE_MUTATION_LOCK = threading.RLock()
 
 
-def _campaign_cash_withdrawal_source_id(raw: dict[str, Any]) -> str | None:
-    """Recognize one evidenced cash-only shape; never infer cash from no book.
+def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str | None:
+    """Recognize only dated, posted allowlisted cash; absence of a book is not proof.
 
     Account identity and complete raw collection checks remain the caller's
     responsibility. This deliberately does not classify unknown cash types,
     security redemptions, or rows with execution/instrument evidence.
     """
-    if raw.get("type") != "WITHDRAW" or raw.get("backofficeType") != "PARTIAL_REPURCHASE_DATA_CLEARING":
+    kind = (raw.get("type"), raw.get("backofficeType"))
+    deposit = kind == ("DEPOSIT", "DEPOSIT")
+    if kind != ("WITHDRAW", "PARTIAL_REPURCHASE_DATA_CLEARING") and not (
+        mixed and (deposit or kind in {("UNKNOWN", "PENSION_TAX"), ("UNKNOWN", "RISK_COST")})
+    ):
         return None
+    if mixed:
+        # These fields describe independently observed cash posting shapes.
+        # Unknown nonempty fields can carry instrument/execution evidence.
+        cash_fields = {"id", "transactionId", "date", "settlementDate", "availabilityDate", "tradeDate",
+                       "account", "description", "type", "backofficeType", "backofficeTypeText", "amount",
+                       "onCreditAccount", "intraday", "cancelled", "verificationNumber", "status"}
+        if (any(k not in cash_fields and v is not None for k, v in raw.items())
+                or not isinstance(raw.get("account"), dict)
+                or set(raw["account"]) - {"id", "name", "type", "urlParameterId"}
+                or raw.get("onCreditAccount") is not False
+                or not isinstance(raw.get("tradeDate"), str)
+                or not isinstance(raw.get("date"), str) or not raw["date"].endswith("T00:00:00")):
+            return None
+        try:
+            if date.fromisoformat(raw["date"][:-9]).isoformat() != raw["date"][:-9]:
+                return None
+        except ValueError:
+            return None
+        native_id("cash source ID", raw.get("transactionId"), raw.get("id"))
     source_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
     if not source_id or source_id.lower().startswith("intra-day-") or raw.get("intraday") is not False:
         return None
@@ -166,11 +190,14 @@ def _campaign_cash_withdrawal_source_id(raw: dict[str, Any]) -> str | None:
     amount = raw.get("amount")
     if not isinstance(amount, dict) or amount.get("unitType") != "MONETARY":
         return None
+    if mixed and set(amount) - {"value", "unit", "unitType", "decimalPrecision"}:
+        return None
     value = amount.get("value")
     currency = amount.get("unit")
     if (
         isinstance(value, bool) or not isinstance(value, (int, float))
-        or not isfinite(value) or value >= 0
+        or not isfinite(value) or (value <= 0 if deposit else value >= 0)
+        or mixed and currency != "SEK"
         or not isinstance(currency, str) or len(currency) != 3
         or not currency.isascii() or not currency.isupper() or not currency.isalpha()
     ):
@@ -206,6 +233,39 @@ class CoreBridgeMixin:
             raise ValueError("Campaign transition requires an exact broker date and positive Antal.")
         if str(transition.get("stop_terminal_cause") or "").strip().upper() != "UNKNOWN":
             raise ValueError("Stop-parent cause is unverified by this broker source; use UNKNOWN.")
+        rows, excluded, anchor = self._reviewed_plan_chronology(
+            avanza, account_id, orderbook_id, prior_entry
+        )
+        if len(rows) != 1:
+            raise ValueError("MULTI_FILL_TRANSITION_REQUIRED: exactly one intervening SELL is supported.")
+        raw = rows[0]
+        raw_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
+        if raw_id != source_id:
+            raise ValueError("Durable broker SELL source ID must match the sole intervening transaction.")
+        if transaction_trade_day(raw) <= datetime.fromisoformat(anchor).astimezone(ZoneInfo("Europe/Stockholm")).date():
+            raise ValueError("Same-day broker chronology cannot prove pre/post execution order.")
+        if (
+            transaction_account_id(raw) != account_id
+            or transaction_order_book_id(raw) != orderbook_id
+            or transaction_side(raw) != "SELL"
+            or transaction_trade_date(raw) != source_at
+            or abs(transaction_volume(raw)) != float(source_antal)
+        ):
+            raise ValueError("Broker SELL source does not match the exact account, book, date and Antal.")
+        return {
+            "transaction_id": source_id, "tenant_session_id": str(self.active_session_id),
+            "account_id": account_id, "orderbook_id": orderbook_id,
+            "executed_at": source_at, "antal": float(source_antal), "durable": True,
+            "chronology_complete": True, "chronology_anchor": anchor,
+            "intervening_source_ids": [source_id], "excluded_cash_source_ids": excluded,
+            "source_price": transaction_price(raw), "source_amount": transaction_amount(raw),
+        }
+
+    def _reviewed_plan_chronology(
+        self, avanza, account_id, orderbook_id, prior_entry, *, native_evidence=None,
+    ) -> tuple[list[dict[str, Any]], list[str], str]:
+        """Read the complete native window covering the plan's prior broker snapshot."""
+        bounded = native_evidence is not None
 
         tenant = self.tenant_session_by_id(str(self.active_session_id or ""))
         if not any(str(account.get("id")) == account_id for account in tenant.accounts):
@@ -251,17 +311,39 @@ class CoreBridgeMixin:
             recorded_datetime.astimezone(stockholm).date() - timedelta(days=1),
         )
         max_elements = 10000
+        end_day = datetime.now(stockholm).date() if bounded else None
+        types = ["BUY", "SELL", "DIVIDEND", "WITHDRAW", "DEPOSIT", "UNKNOWN"]
         payload = avanza.get_transactions_details(
-            transaction_details_types=parse_transaction_types(
-                ["BUY", "SELL", "DIVIDEND", "WITHDRAW", "DEPOSIT", "UNKNOWN"]
-            ),
+            transaction_details_types=parse_transaction_types(types),
             transactions_from=anchor_day,
-            transactions_to=None,
+            transactions_to=end_day,
             isin=None,
             max_elements=max_elements,
         )
         safe_payload = payload_to_json_safe(payload)
+        if bounded:
+            if not isinstance(safe_payload, dict) or not isinstance(safe_payload.get("transactions"), list):
+                raise ValueError("An exact bounded read requires native transaction filter and count evidence.")
+            actual_filter = safe_payload.get("transactionsFilter")
+            count = safe_payload.get("transactionsAfterFiltering")
+            required_filter = {"accountIds", "transactionTypes", "isin", "dateRange", "includeCancelled", "includeClosedAccounts"}
+            if (not isinstance(actual_filter, dict) or set(actual_filter) != required_filter
+                    or actual_filter["accountIds"] is not None or actual_filter["isin"] is not None
+                    or actual_filter["includeCancelled"] is not False or actual_filter["includeClosedAccounts"] is not False
+                    or not isinstance(actual_filter["transactionTypes"], list)
+                    or not all(isinstance(t, str) for t in actual_filter["transactionTypes"])
+                    or sorted(actual_filter["transactionTypes"]) != sorted(types)
+                    or actual_filter["dateRange"] != {"from": anchor_day.isoformat(), "to": end_day.isoformat()}
+                    or type(count) is not int or count != len(safe_payload["transactions"])):
+                raise ValueError("Native transaction filters or full unfiltered result count do not match the request.")
+            native_evidence.update({"date_range": dict(actual_filter["dateRange"]), "excluded_cash_hashes": {}})
         if isinstance(safe_payload, dict):
+            if bounded:
+                supported = {"transactions", "items", "firstTransactionDate", "hasMore", "nextPage", "nextCursor",
+                             "totalCount", "totalElements", "error", "errors", "transactionsFilter", "transactionsAfterFiltering"}
+                if (set(safe_payload) - supported or safe_payload.get("error") or safe_payload.get("errors")
+                        or "transactions" in safe_payload and "items" in safe_payload):
+                    raise ValueError("Unavailable or ambiguous native transaction collection.")
             raw_collection = safe_payload.get("transactions", safe_payload.get("items"))
             if not isinstance(raw_collection, list):
                 raise ValueError("Native transaction chronology has no raw item collection.")
@@ -276,6 +358,8 @@ class CoreBridgeMixin:
                     raise ValueError("Native transaction total is ambiguous.")
                 try:
                     total_rows = int(safe_payload[total_key])
+                    if bounded and str(total_rows) != str(safe_payload[total_key]):
+                        raise ValueError("Invalid native transaction total.")
                 except (TypeError, ValueError) as exc:
                     raise ValueError("Native transaction total is ambiguous.") from exc
                 if total_rows != len(raw_collection):
@@ -291,16 +375,26 @@ class CoreBridgeMixin:
             raise ValueError("Complete intervening BUY/SELL chronology is truncated.")
         intervening: list[dict[str, Any]] = []
         excluded_cash_source_ids: list[str] = []
+        seen_ids = set()
         for raw in raw_items:
-            raw_account = transaction_account_id(raw)
-            raw_book = transaction_order_book_id(raw)
+            raw_account = native_account_id(raw) if bounded else transaction_account_id(raw)
             if not raw_account:
                 raise ValueError("Broker chronology contains a transaction without exact account ID.")
             if raw_account != account_id:
                 continue
+            if bounded:
+                source_id = native_id("transaction ID", raw.get("transactionId"), raw.get("id"))
+                if source_id in seen_ids:
+                    raise ValueError("Duplicate native source ID in account chronology.")
+                seen_ids.add(source_id)
+            raw_book = native_book_id(raw, required=False) if bounded else transaction_order_book_id(raw)
             if not raw_book:
-                cash_source_id = _campaign_cash_withdrawal_source_id(raw)
+                cash_source_id = _reviewed_cash_source_id(raw, mixed=bounded)
                 if cash_source_id is not None:
+                    if bounded:
+                        if not anchor_day <= date.fromisoformat(raw["tradeDate"]) <= end_day:
+                            raise ValueError("Native cash date outside the verified window.")
+                        native_evidence["excluded_cash_hashes"][cash_source_id] = evidence_digest(raw)
                     excluded_cash_source_ids.append(cash_source_id)
                     continue
                 raise ValueError("Broker chronology contains a same-account transaction without orderbook ID.")
@@ -310,6 +404,8 @@ class CoreBridgeMixin:
             if trade_day is None:
                 raise ValueError("Broker chronology contains an unparseable same-book trade date.")
             if trade_day < anchor_day:
+                if bounded:
+                    raise ValueError("Unexpected same-book execution outside the complete native window.")
                 continue
             if transaction_side(raw) not in {"BUY", "SELL"}:
                 raise ValueError("Broker chronology contains an unclassified same-book execution.")
@@ -326,37 +422,93 @@ class CoreBridgeMixin:
             ):
                 raise ValueError("Intervening broker row lacks execution economics.")
             intervening.append(raw)
-        if len(intervening) != 1:
-            raise ValueError("MULTI_FILL_TRANSITION_REQUIRED: exactly one intervening SELL is supported.")
-        raw = intervening[0]
-        raw_id = str(raw.get("transactionId") or raw.get("id") or "").strip()
-        if raw_id != source_id:
-            raise ValueError("Durable broker SELL source ID must match the sole intervening transaction.")
-        if transaction_trade_day(raw) <= recorded_datetime.astimezone(stockholm).date():
-            raise ValueError("Same-day broker chronology cannot prove pre/post execution order.")
-        if (
-            transaction_account_id(raw) != account_id
-            or transaction_order_book_id(raw) != orderbook_id
-            or transaction_side(raw) != "SELL"
-            or transaction_trade_date(raw) != source_at
-            or abs(transaction_volume(raw)) != float(source_antal)
-        ):
-            raise ValueError("Broker SELL source does not match the exact account, book, date and Antal.")
+        return intervening, excluded_cash_source_ids, recorded_at
+
+    def _verified_fill(self, raw, anchor, scope, *, mixed=False):
+        side = raw.get("type")
+        allowed = {"BUY", "SELL"} if mixed else {"SELL"}
+        if side not in allowed or any(raw.get(key) not in (None, "", side) for key in ("side", "transactionType")):
+            raise ValueError("Contradictory or unsupported native execution side.")
+        if (any(key in raw and raw[key] is not False for key in ("cancelled", "canceled", "intraday"))
+                or raw.get("cancelDate") not in (None, "")
+                or not str(raw.get("status") or "").strip() and not (
+                    raw.get("intraday") is False and raw.get("cancelled") is False)):
+            raise ValueError("Native execution is cancelled, provisional, or lacks confirmed posting evidence.")
+        executed_at = transaction_trade_date(raw)
+        if mixed and not raw.get("tradeDate"):
+            raise ValueError("Mixed reconciliation requires a native tradeDate; booking time cannot substitute.")
+        if len(executed_at) == 10:
+            broker_day = date.fromisoformat(executed_at)
+            prior_day = datetime.fromisoformat(anchor).astimezone(ZoneInfo("Europe/Stockholm")).date()
+            if broker_day <= prior_day:
+                raise ValueError("Same-day date-only execution cannot prove execution after the plan review.")
+        amount = native_quantity(raw.get("amount"))
+        price_field = "priceInTransactionCurrency" if raw.get("priceInTransactionCurrency") is not None else "priceInTradedCurrency"
+        price = native_quantity(raw.get(price_field))
+        signed = native_quantity(raw.get("volume"))
+        if mixed:
+            quantity = raw["volume"]
+            if (not isinstance(quantity, dict) or quantity.get("unitType") != "UNITLESS"
+                    or quantity.get("unit") != "" or raw.get("onCreditAccount") is not False):
+                raise ValueError("Mixed execution lacks native share units or has ambiguous credit scope.")
+            for key in ("amount", price_field):
+                money = raw[key]
+                unit = money.get("unit") if isinstance(money, dict) else None
+                if (not isinstance(unit, str) or not unit.isascii() or not unit.isalpha()
+                        or len(unit) != 3 or unit.upper() != unit
+                        or money.get("unitType") != "MONETARY"):
+                    raise ValueError("Mixed execution lacks native monetary unit evidence.")
+        if (price <= 0 or signed == 0 or (amount >= 0 if side == "BUY" else amount <= 0)
+                or mixed and ((signed > 0) != (side == "BUY"))):
+            raise ValueError("Native execution side, signed quantity or monetary economics are contradictory.")
         return {
-            "transaction_id": source_id,
-            "tenant_session_id": str(self.active_session_id),
-            "account_id": account_id,
-            "orderbook_id": orderbook_id,
-            "executed_at": source_at,
-            "antal": float(source_antal),
-            "durable": True,
-            "chronology_complete": True,
-            "chronology_anchor": recorded_at,
-            "intervening_source_ids": [source_id],
-            "excluded_cash_source_ids": excluded_cash_source_ids,
-            "source_price": transaction_price(raw),
-            "source_amount": transaction_amount(raw),
+            **scope, "transaction_id": native_id("transaction ID", raw.get("transactionId"), raw.get("id")),
+            "executed_at": executed_at, "antal": abs(signed), "side": side, "durable": True,
+            "chronology_complete": True, "chronology_anchor": anchor, "source_price": price, "source_amount": abs(amount),
+            "source_price_currency": utils.nested_value(raw, price_field, "unit") or None,
+            "source_amount_currency": utils.nested_value(raw, "amount", "unit") or None,
+            "native_source": "AVANZA_TRANSACTIONS_DETAILS", "native_row_sha256": evidence_digest(raw),
+            **({"signed_antal": signed, "signed_amount": amount} if mixed else {}),
         }
+
+    def _verified_final_sells(self, avanza, account_id, orderbook_id, prior, final_sells):
+        """Verify every declared final fill without accepting client-supplied proofs."""
+        if not isinstance(final_sells, list) or not final_sells:
+            raise ValueError("final_sells must name every final SELL.")
+        requested = {}
+        for item in final_sells:
+            if not isinstance(item, dict) or set(item) != {"source_transaction_id", "source_transaction_at", "source_antal"}:
+                raise ValueError("Each final SELL needs exactly its native ID, date and Antal.")
+            source_id = item["source_transaction_id"]
+            if not isinstance(source_id, str) or not source_id.strip() or source_id in requested:
+                raise ValueError("Final SELL transaction IDs must be unique nonblank strings.")
+            if type(item["source_antal"]) not in (int, float):
+                raise ValueError("Final SELL source_antal must be a positive number.")
+            requested[source_id] = (item["source_transaction_at"], native_quantity(item["source_antal"]))
+        chronology = {}
+        rows, excluded, anchor = self._reviewed_plan_chronology(
+            avanza, account_id, orderbook_id, prior, native_evidence=chronology,
+        )
+        verified = []
+        seen = set()
+        scope = {"tenant_session_id": self.active_session_id, "account_id": account_id, "orderbook_id": orderbook_id}
+        for raw in rows:
+            proof = self._verified_fill(raw, anchor, scope, mixed=True)
+            source_id = proof["transaction_id"]
+            if proof["side"] != "SELL" or source_id not in requested or source_id in seen:
+                raise ValueError("Intervening chronology must match exactly the named durable final SELLs.")
+            if requested[source_id] != (proof["executed_at"], proof["antal"]):
+                raise ValueError("Final SELL economics must match the native execution date and positive Antal.")
+            seen.add(source_id)
+            verified.append({**proof, "native_chronology": chronology, "excluded_cash_source_ids": sorted(excluded)})
+        if seen != requested.keys():
+            raise ValueError("Missing or incomplete durable final SELL chronology.")
+        # A stable canonical list binds the exact set, not provider row order.
+        verified.sort(key=lambda proof: (proof["executed_at"], proof["transaction_id"]))
+        ids = [row["transaction_id"] for row in verified]
+        for row in verified:
+            row["intervening_source_ids"] = ids
+        return verified
 
     def ensure_mcp_bridge_health(self) -> None:
         if self.mcp_server is None:
@@ -529,6 +681,10 @@ class CoreBridgeMixin:
                     in position_strategy_item_properties
                     and "retained_core_antal" in position_strategy_item_properties
                 ),
+                "position_strategy_pending_protection": "pending_protection" in position_strategy_item_properties,
+                "position_strategy_retire": "avanza_position_strategy_retire" in catalog_by_name,
+                "position_strategy_reconcile_pending": "avanza_position_strategy_reconcile_pending" in catalog_by_name,
+                "position_strategy_complete_pending": "avanza_position_strategy_complete_pending" in catalog_by_name,
             },
             "can_read_quotes": True,
             "can_place_paper_orders": True,
@@ -1883,12 +2039,185 @@ class CoreBridgeMixin:
                 ),
             }
 
+        if tool in {"avanza_position_strategy_reconcile_pending", "avanza_position_strategy_complete_pending"}:
+            completing = tool == "avanza_position_strategy_complete_pending"
+            allowed = {"tenant_session_id", "session_id", "account_id", "orderbook_id", "protection_reason",
+                       "next_gate", "expected_fingerprint", "confirm"}
+            allowed.update(("added_stop_ids", "source_snapshot_at") if completing else ("absent_stop_ids", "pending_protection"))
+            if set(arguments) - allowed:
+                raise ValueError("Reconciliation accepts no caller-supplied native proofs or batch operations.")
+            scope = self.require_exact_position_scope(arguments)
+            book = scope["orderbook_id"] = native_id("orderbook_id", arguments.get("orderbook_id"))
+            confirmed = arguments.get("confirm", False)
+            self.require_mcp_metadata_write(confirmed)
+            expected = arguments.get("expected_fingerprint")
+            if confirmed and (not isinstance(expected, str) or len(expected) != 64):
+                raise ValueError("Confirm requires the exact preview's expected_fingerprint.")
+            if (not completing and not isinstance(arguments.get("pending_protection"), dict)) or any(
+                not isinstance(arguments.get(k), str) or not arguments[k].strip() for k in ("next_gate", "protection_reason")
+            ):
+                raise ValueError("Supply the reviewed pending decision, protection_reason and next_gate.")
+            prior = self.position_strategy_registry.lookup(account_id, book)
+            if not prior or any(prior.get(key) != value for key, value in scope.items()):
+                raise ValueError("Reconciliation requires an existing reviewed plan for this exact scope.")
+            replay_from, previous_step = prior, None
+            if completing:
+                history = prior.get("mixed_reconciliation_history") or []
+                if (not history or not isinstance(prior.get("pending_protection"), dict)
+                        or prior.get("protection_classification") != "REPAIR_REQUIRED"):
+                    raise ValueError("Completion requires the current mixed-history pending protection plan.")
+                added = arguments.get("added_stop_ids")
+                if (not isinstance(added, list) or not added
+                        or not all(isinstance(s, str) and s and s == s.strip() for s in added)
+                        or len(set(added)) != len(added) or not isinstance(arguments.get("source_snapshot_at"), str)):
+                    raise ValueError("Completion requires the reviewed added_stop_ids and aware source_snapshot_at.")
+                previous_step = history[-1]
+                replay_from = previous_step["prior_plan"]
+
+            def capture():
+                inventory, names = {}, {}
+                state = self.exact_position_exposure(avanza, account_id, {book}, require_funds=True,
+                                                     stop_inventory=inventory, instrument_names=names)[book]
+                if (not names.get(book) or names[book] != prior.get("broker_instrument")
+                        or names[book].casefold() != prior["instrument"].casefold()):
+                    raise ValueError("Native holding no longer matches the prior reviewed instrument.")
+                if state["open_buy_count"] or state["open_sell_count"]:
+                    raise ValueError("Mixed pending reconciliation requires zero native regular and fund orders.")
+                current, absent = self.mixed_stop_evidence(scope, inventory, arguments.get("absent_stop_ids", []))
+                chronology = {}
+                rows, cash_ids, anchor = self._reviewed_plan_chronology(
+                    avanza, account_id, book, replay_from, native_evidence=chronology,
+                )
+                fills = [self._verified_fill(row, anchor, scope, mixed=True) for row in rows]
+                # Date-only rows are an unordered daily group; never derive lot or stop causation.
+                fills.sort(key=lambda row: (row["executed_at"], row["transaction_id"]))
+                post = position_strategy_live_fingerprint(state)
+                if any(value != state[key] for key, value in post.items()):
+                    raise ValueError("Native exposure is not exactly representable in the reviewed fingerprint.")
+                proof = {
+                    **scope, "prior_plan_sha256": evidence_digest(prior),
+                    "pre_fingerprint": position_strategy_live_fingerprint(prior), "post_fingerprint": post,
+                    "chronology_anchor": anchor, "chronology_complete": True, "fills": fills,
+                    "native_chronology": chronology,
+                    "excluded_cash_source_ids": sorted(cash_ids), "current_stops": current, "absent_stops": absent,
+                    "stop_evidence_complete": True, "intermediate_stop_lifecycle": "UNKNOWN",
+                    "current_orders_verified": True, "current_orders": [],
+                    **{k: state[k] for k in ("fund_order_count", "failed_order_count", "unresolved_order_count")},
+                }
+                candidate = {key: prior.get(key) for key in (
+                    "instrument", "ticker", "venue", "strategy_class", "horizon", "thesis", "gate", "audit_status",
+                    "recommendation", "priority", "bucket", "stance", "proposed_correction",
+                )}
+                if completing:
+                    initial = previous_step["verified_proof"]
+                    if fills != initial["fills"]:
+                        raise ValueError("Native execution chronology changed since pending review; cannot prove stop-only completion.")
+                    survived = {row["stop_loss_id"] for row in initial["current_stops"]}
+                    live = {row["stop_loss_id"] for row in current}
+                    if not survived <= live or live - survived != set(added):
+                        raise ValueError("Current stops must preserve every original row and add exactly the reviewed IDs.")
+                    chronology.update(chronology_anchor=anchor, verified_prior_fills=fills)
+                    proof.update(
+                        fills=[], chronology_anchor=prior["updated_at"], replay_anchor=anchor, no_new_executions=True,
+                        mixed_review_fingerprint=previous_step["fingerprint"], original_fills_sha256=evidence_digest(fills),
+                        added_stop_ids=sorted(added),
+                    )
+                    pending = prior["pending_protection"]
+                    candidate.update(
+                        live_state={**post, "stock": names[book]}, protection_classification="CALIBRATED_STOP_PROFIT_LADDER",
+                        protection_target_antal=pending["target_sell_antal"], retained_core_antal=pending["retained_core_antal"],
+                        source_snapshot_at=arguments["source_snapshot_at"], protection_reason=arguments["protection_reason"],
+                        next_gate=arguments["next_gate"],
+                    )
+                    return candidate, proof
+                candidate.update({
+                    "live_state": {**post, "stock": names[book]}, "protection_classification": "REPAIR_REQUIRED",
+                    **{k: arguments[k] for k in ("pending_protection", "protection_reason", "next_gate")},
+                })
+                return candidate, proof
+
+            candidate, proof = capture()
+            register = (self.position_strategy_registry.complete_mixed_protection if completing
+                        else self.position_strategy_registry.reconcile_mixed_position)
+            result = register(
+                **scope, candidate=candidate, verified_proof=proof, confirm=confirmed, expected_fingerprint=expected,
+            )
+            response = {**result, "dry_run": not confirmed, "broker_mutation": False, "trade_authority": False,
+                        "registry_write_committed": confirmed, "governance_review_eligible": False, "snapshot_atomic": False,
+                        **({"account_audit_complete": None} if completing else
+                           {"complete": False, "governance_complete": False, "review_required": True})}
+            if not confirmed:
+                return response
+            recorded = False
+            try:
+                entry = self.position_strategy_registry.lookup(account_id, book)
+                recorded = bool(entry and entry == result["position_strategy"])
+                refreshed = capture() == (candidate, proof)
+                return {**response, "registry_readback_confirmed": recorded, "broker_evidence_confirmed": refreshed,
+                        "metadata_readback_confirmed": recorded and refreshed}
+            except Exception as exc:
+                return {**response, "registry_readback_confirmed": recorded, "broker_evidence_confirmed": False,
+                        "metadata_readback_confirmed": False, "post_audit_error": str(exc)}
+
+        if tool == "avanza_position_strategy_retire":
+            allowed = {"tenant_session_id", "session_id", "account_id", "orderbook_id", "final_sells", "expected_fingerprint", "confirm"}
+            if set(arguments) - allowed:
+                raise ValueError("Retirement accepts only exact scope, final_sells, fingerprint and confirm.")
+            scope = self.require_exact_position_scope(arguments)
+            book = native_id("orderbook_id", arguments.get("orderbook_id"))
+            scope["orderbook_id"] = book
+            confirmed = arguments.get("confirm", False)
+            self.require_mcp_metadata_write(confirmed)
+            expected = arguments.get("expected_fingerprint")
+            if confirmed and (not isinstance(expected, str) or len(expected) != 64):
+                raise ValueError("Confirm requires the exact preview's expected_fingerprint.")
+            prior = self.position_strategy_registry.lookup(account_id, book)
+            if not prior:
+                raise ValueError("Retirement requires an existing reviewed plan.")
+
+            def evidence():
+                state = self.exact_position_exposure(avanza, account_id, {book}, require_funds=True)[book]
+                sources = self._verified_final_sells(avanza, account_id, book, prior, arguments.get("final_sells"))
+                return {"closure_state": state, "verified_sell_sources": sources}
+
+            before = evidence()
+            result = self.position_strategy_registry.archive_closed_position(
+                **scope, **before, confirm=confirmed, expected_fingerprint=expected,
+            )
+            response = {
+                **result, "dry_run": not confirmed, "registry_write_committed": confirmed,
+                "broker_mutation": False, "trade_authority": False,
+            }
+            if not confirmed:
+                return response
+            archive_matches = False
+            try:
+                history = self.position_strategy_registry.lookup_archive_history(**scope)
+                archive_matches = bool(history and history[-1] == result
+                                       and self.position_strategy_registry.lookup(account_id, book) is None)
+                refreshed = evidence() == before
+                return {**response, "ok": archive_matches and refreshed,
+                        "archive_readback_confirmed": archive_matches, "broker_evidence_confirmed": refreshed}
+            except Exception as exc:
+                # Committed archive is immutable even if a later read fails.
+                return {**response, "ok": False, "archive_readback_confirmed": archive_matches,
+                        "broker_evidence_confirmed": False, "post_audit_error": str(exc)}
+
         if tool == "avanza_position_strategy_register_batch":
             confirmed = bool(arguments.get("confirm", False))
             self.require_mcp_metadata_write(confirmed)
             requested_items = arguments.get("items")
             if not isinstance(requested_items, list) or not requested_items:
                 raise ValueError("items must be a non-empty array.")
+            pending_books = {
+                native_id("order_book_id", row.get("order_book_id"), row.get("orderbook_id"))
+                for row in requested_items if isinstance(row, dict) and "pending_protection" in row
+            }
+            if pending_books:
+                self.require_exact_position_scope(arguments)
+                if arguments.get("prune_stale"):
+                    raise ValueError("A pending protection review cannot prune other position plans.")
+            exact_pending = self.exact_position_exposure(avanza, account_id, pending_books) if pending_books else {}
 
             live_snapshot = self.position_strategy_live_snapshot(
                 avanza,
@@ -1953,6 +2282,7 @@ class CoreBridgeMixin:
                 "non_stop_eligible_evidence",
                 "protection_target_antal",
                 "retained_core_antal",
+                "pending_protection",
                 "proposed_correction",
                 "audit_exception",
                 "source_snapshot_at",
@@ -2002,6 +2332,14 @@ class CoreBridgeMixin:
                 }
                 expected_fingerprint = position_strategy_live_fingerprint(expected)
                 actual_fingerprint = position_strategy_live_fingerprint(live_state)
+                if orderbook_id in exact_pending:
+                    if not isinstance(requested["pending_protection"], dict):
+                        raise ValueError("pending_protection must be an object.")
+                    if any(type(requested.get(field)) not in (int, float)
+                           or exact_pending[orderbook_id][field] != requested[field]
+                           or exact_pending[orderbook_id][field] != actual_fingerprint[field]
+                           for field in live_fields if field not in {"account_id", "orderbook_id"}):
+                        raise ValueError("Pending protection does not exactly match fresh native position exposure.")
                 mismatches = [
                     field
                     for field in live_fields
@@ -2090,6 +2428,7 @@ class CoreBridgeMixin:
                         "retained_core_antal": requested.get(
                             "retained_core_antal"
                         ),
+                        "pending_protection": requested.get("pending_protection"),
                         "preserve_audit_exception_fingerprint": bool(
                             requested.get(
                                 "preserve_audit_exception_fingerprint",

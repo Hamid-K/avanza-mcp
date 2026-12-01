@@ -429,6 +429,9 @@ replace or govern that path.
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
 | `avanza_position_strategy_register_batch` | Dry-run or atomically register reviewed per-position plans against exact live account state, including closed no-stop/capability evidence and exact calibrated SELL target/retained-core Antal. An opt-in post-fill `campaign_transition` appends verified sale-source history while preserving the prior campaign. Changes only the local registry, never Avanza. |
+| `avanza_position_strategy_reconcile_pending` | Preview or record one evidence-backed mixed-fill reconciliation of a stale plan to `REPAIR_REQUIRED`. Requires exact current order evidence and the preview fingerprint. |
+| `avanza_position_strategy_complete_pending` | Record an independently verified stop-only repair for one mixed-history pending position. Does not place or authorize any order or certify the account. |
+| `avanza_position_strategy_retire` | Preview or archive one exact closed-book plan and preserve its complete preimage and history. Requires independent final SELL and zero-exposure evidence. Private metadata only. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
@@ -585,6 +588,111 @@ order, authorization, protected Antal, or portfolio repair. After deploying
 the code, verify capability discovery reports the new contract revision before
 using the fields operationally; an older running TUI remains authoritative
 until the operator reloads it.
+
+#### Pending protection is not broker protection
+
+For an underprotected position, `avanza_position_strategy_register_batch`
+accepts an opt-in `pending_protection` object only with `REPAIR_REQUIRED`.
+Supply the explicit authenticated tenant and account, exact live fingerprint,
+and `target_sell_antal`, `retained_core_antal`, unique `evidence_source_ids`,
+timezone-aware `decision_at` and future `next_review_at`. For example, a
+10-share holding with 2 active SELL shares, a reviewed SELL target of 4 and
+6 retained shares has 2 shares still missing; only the 2 active shares are
+broker coverage. Active plus regular-open SELLs must not exceed the target.
+Do not also submit the calibrated top-level target/core or a holding exception.
+An existing plan's live fingerprint and campaign constraints still apply;
+holding changes need their own verified transition, not a pending rebaseline.
+If BUY and SELL fills changed the holding and an intermediate stop disappeared, neither ordinary registration nor the single-SELL transition can acknowledge that drift.
+
+Neither elapsed review time nor a later stop placement clears `REPAIR_REQUIRED`.
+Only a separate review against refreshed state can record a calibrated plan;
+its normal active SELL equality rule is unchanged. Check the discovered
+`position_strategy_pending_protection` feature before submitting. Read
+`registry_write_committed` separately from `ok`: an honest repair record is
+persisted while the account audit remains blocked. Never place an order on
+the strength of pending metadata.
+
+#### Reconciling mixed fills to a pending review
+
+Use `avanza_position_strategy_reconcile_pending` only for a prior authenticated
+review of a positive holding with **zero** stop and regular-order exposure,
+no frozen campaign or sale history and no holding exception. The bridge
+refreshes the same tenant/account/book's holdings, complete native transaction
+history, and current stop, regular and fund orders. It checks signed BUY/SELL
+Antal against the new holding; the reviewed position must remain open even if
+all same-day SELLs preceded BUYs. A date-only fill must be strictly after
+the prior review day; native booking midnight does not establish an execution
+time. Only SELL stops matching durable exact-account strategy metadata may
+remain; unresolved, failed, regular or fund exposure is not rebaselined.
+
+Provide `pending_protection`, `protection_reason` and `next_gate` from the
+independent review, plus explicit `tenant_session_id`, `account_id` and
+`orderbook_id`. Preview shows the prior plan, verified fills, current stops,
+remaining gap and `fingerprint`. Confirm with `expected_fingerprint`; MCP R/W
+is required and all evidence is refreshed. Changed evidence invalidates the
+preview. The local record preserves the prior plan and proof, and reports
+post-write metadata and broker readback separately. A failed readback after
+`registry_write_committed=true` is not a rollback.
+
+No evidence of undocumented intermediate manual stops is required or inferred.
+Optional `absent_stop_ids` bind independently recorded validity dates to
+current absence, **not** to cancellation, expiry cause, execution or sale-lot
+credit. The broker evidence does not establish suitability, approved floor or
+authority for the supplied target. A matching inventory does not make the
+pending amount protected: the plan remains `REPAIR_REQUIRED` and governance
+remains incomplete. No broker action is available through this tool.
+
+#### Recording a completed stop-only repair
+
+After an independently authorized broker action and stop-intent readback,
+preview `avanza_position_strategy_complete_pending` for the same exact scope.
+Supply all `added_stop_ids`, `source_snapshot_at` (the aware time of this new
+review), `protection_reason` and `next_gate`. The tool does not accept a new
+target or retained core. The previous mixed-history review must still be
+current; every original stop must survive with the same identity and terms.
+Only additional reviewed active SELL stops can close the gap, and their
+combined quantity with the survivors must equal the exact reviewed target.
+Open or failed orders, holding changes, substitutions and expired decisions
+are not eligible.
+
+The bridge replays the **original** bounded mixed-fill chronology through
+today and compares every durable execution with the stored proof. A change,
+extra fill, or unresolved source blocks completion even if the holding
+remains equal. A date-only event is never placed before or after a review by
+guessing an intraday timestamp. Confirm with the same inputs and the preview
+fingerprint. The confirmed local record appends the completion proof, retains
+the original mixed-history step and reports registry and broker readback
+separately. Check the subsequent position audit for `MATCHED`; a scoped
+completion does not certify the account. Neither tool can place stops, grant
+trade authority, or prove the history of unobserved, unexecuted manual orders.
+
+#### Retiring one closed plan
+
+`avanza_position_strategy_retire` requires `tenant_session_id`, `account_id`,
+`orderbook_id` and `final_sells`, an array naming each durable broker
+`source_transaction_id`, exact native `source_transaction_at` and positive
+`source_antal`. Preview in read-only mode first. The proof scans the prior
+review's complete native transaction window, including the preceding
+Stockholm day; unrelated same-book trades, ambiguous ordering, provisional
+fills, absent source dates, and incomplete history block the operation. The
+final SELLs must account for the entire previous holding. The bridge checks
+fresh holdings, both stop sides and regular and fund order collections.
+Missing or contradictory account/book identity, a nonzero holding, an
+outstanding target-book order, or an unresolved or failed same-account order
+blocks archival. A response without explicit regular and fund collections
+cannot certify retirement.
+
+Inspect the preview's `prior_plan`, `closure_state`, `verified_sell_sources`
+and `fingerprint`. Resubmit the same scope and final SELLs with
+`confirm=true` and `expected_fingerprint` set to that fingerprint. This
+requires MCP R/W, not live authorization. Changes to the plan, archive
+history or evidence invalidate the preview. Only that private plan moves
+to immutable archive history; a reopened position requires its own new
+plan. The tool neither prunes the account nor registers another plan, and
+does not grant trading authority, credit a sale allowance, or cancel orders.
+If the write committed but subsequent non-atomic broker readback disagrees,
+`ok=false` is not a rollback: resolve the discrepancy, do not blindly retry.
+Discover the `position_strategy_retire` feature on the running TUI before use.
 
 ### Post-fill campaign transitions
 

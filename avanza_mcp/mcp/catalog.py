@@ -213,6 +213,20 @@ MCP_POSITION_STRATEGY_ITEM_PROPERTIES = {
     },
     "no_stop_exception_evidence": MCP_NO_STOP_EXCEPTION_EVIDENCE_SCHEMA,
     "non_stop_eligible_evidence": MCP_NON_STOP_ELIGIBLE_EVIDENCE_SCHEMA,
+    "pending_protection": {
+        "type": "object",
+        "description": "Reviewed shortfall only: exact target and retained core, never implemented coverage. Requires explicit tenant_session_id and REPAIR_REQUIRED.",
+        "properties": {
+            "target_sell_antal": {"type": "number", "exclusiveMinimum": 0},
+            "retained_core_antal": {"type": "number", "minimum": 0},
+            "evidence_source_ids": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                    "items": {"type": "string", "minLength": 1}},
+            "decision_at": {"type": "string", "format": "date-time"},
+            "next_review_at": {"type": "string", "format": "date-time"},
+        },
+        "required": ["target_sell_antal", "retained_core_antal", "evidence_source_ids", "decision_at", "next_review_at"],
+        "additionalProperties": False,
+    },
     "protection_target_antal": {
         "type": "number",
         "exclusiveMinimum": 0,
@@ -306,15 +320,10 @@ MCP_POSITION_STRATEGY_ITEM_CONDITIONS = [
             ]
         },
         "then": {
-            "properties": {
-                "protection_classification": {
-                    "const": "CALIBRATED_STOP_PROFIT_LADDER"
-                }
-            },
-            "required": [
-                "protection_classification",
-                "protection_target_antal",
-                "retained_core_antal",
+            "anyOf": [
+                {"properties": {"protection_classification": {"const": "CALIBRATED_STOP_PROFIT_LADDER"}}},
+                {"properties": {"protection_classification": {"const": "REPAIR_REQUIRED"}},
+                 "required": ["pending_protection"]},
             ],
         },
     },
@@ -329,6 +338,14 @@ MCP_POSITION_STRATEGY_ITEM_CONDITIONS = [
         },
         "then": {
             "required": ["protection_target_antal", "retained_core_antal"]
+        },
+    },
+    {
+        "if": {"required": ["pending_protection"]},
+        "then": {
+            "properties": {"protection_classification": {"const": "REPAIR_REQUIRED"}},
+            "not": {"anyOf": [{"required": ["protection_target_antal"]}, {"required": ["retained_core_antal"]},
+                              {"required": ["audit_exception"]}]},
         },
     },
     {
@@ -1079,6 +1096,110 @@ MCP_TOOLS = [
                 },
             },
             "required": ["account_id", "items"],
+            "allOf": [{
+                "if": {"properties": {"items": {"contains": {"required": ["pending_protection"]}}}},
+                "then": {"required": ["tenant_session_id"], "properties": {"prune_stale": {"const": False}}},
+            }],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_position_strategy_reconcile_pending",
+        "description": (
+            "Preview or record one stale zero-prior-order position as REPAIR_REQUIRED, using complete native "
+            "mixed BUY/SELL inventory proof, exact current SELL stop metadata and independently reviewed pending "
+            "target/core. Confirm requires MCP R/W and the preview fingerprint. No broker mutation, trade "
+            "authority, sale-lot credit, or implied stop terminal cause."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string", "minLength": 1},
+                "account_id": {"type": "string", "minLength": 1},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "pending_protection": MCP_POSITION_STRATEGY_ITEM_PROPERTIES["pending_protection"],
+                "protection_reason": {"type": "string", "minLength": 1},
+                "next_gate": {"type": "string", "minLength": 1},
+                "absent_stop_ids": {"type": "array", "uniqueItems": True,
+                                    "items": {"type": "string", "minLength": 1},
+                                    "description": "Optional previously reviewed IDs absent after documented validity, not proof of cause."},
+                "confirm": {"type": "boolean", "default": False},
+                "expected_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["tenant_session_id", "account_id", "orderbook_id", "pending_protection", "protection_reason", "next_gate"],
+            "allOf": [{
+                "if": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "then": {"required": ["expected_fingerprint"]},
+            }],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_position_strategy_complete_pending",
+        "description": (
+            "Review a stop-only repair of one mixed-history pending plan. Binds unchanged native executions, "
+            "the original stop rows and exactly named additional active SELL stops to the original target/core. "
+            "Confirm requires MCP R/W and the preview fingerprint; changes only private metadata, never Avanza."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string", "minLength": 1},
+                "account_id": {"type": "string", "minLength": 1},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "added_stop_ids": {"type": "array", "uniqueItems": True, "minItems": 1,
+                                   "items": {"type": "string", "minLength": 1}},
+                "source_snapshot_at": {"type": "string", "format": "date-time",
+                                       "description": "Time of the independent post-repair review; reuse it for confirmation."},
+                "protection_reason": {"type": "string", "minLength": 1},
+                "next_gate": {"type": "string", "minLength": 1},
+                "confirm": {"type": "boolean", "default": False},
+                "expected_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["tenant_session_id", "account_id", "orderbook_id", "added_stop_ids", "source_snapshot_at",
+                         "protection_reason", "next_gate"],
+            "allOf": [{
+                "if": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "then": {"required": ["expected_fingerprint"]},
+            }],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_position_strategy_retire",
+        "description": (
+            "Preview or archive one private reviewed position plan after all final native SELL fills and zero "
+            "remaining broker exposure are proven for the named tenant/account/book. Confirmation requires MCP R/W "
+            "and the preview fingerprint; all evidence is refreshed. Never prunes other records or changes Avanza."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string", "minLength": 1},
+                "account_id": {"type": "string", "minLength": 1},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "final_sells": {
+                    "type": "array", "minItems": 1, "uniqueItems": True,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_transaction_id": {"type": "string", "minLength": 1},
+                            "source_transaction_at": {"type": "string", "minLength": 1,
+                                                      "description": "Exact native trade date or aware timestamp."},
+                            "source_antal": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                        "required": ["source_transaction_id", "source_transaction_at", "source_antal"],
+                        "additionalProperties": False,
+                    },
+                },
+                "expected_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "confirm": {"type": "boolean", "default": False},
+            },
+            "required": ["tenant_session_id", "account_id", "orderbook_id", "final_sells"],
+            "allOf": [{
+                "if": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "then": {"required": ["expected_fingerprint"]},
+            }],
             "additionalProperties": False,
         },
     },
@@ -1886,6 +2007,9 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_stoploss_strategy_register_batch",
     "avanza_position_strategy_audit",
     "avanza_position_strategy_register_batch",
+    "avanza_position_strategy_reconcile_pending",
+    "avanza_position_strategy_complete_pending",
+    "avanza_position_strategy_retire",
     "avanza_open_orders",
     "avanza_open_orders_raw",
     "avanza_ongoing_orders",
