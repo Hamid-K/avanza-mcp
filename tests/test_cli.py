@@ -6186,10 +6186,12 @@ def test_mcp_reconcile_pending_mixed_native_history(mixed_pending_case):
     assert (broker.positions, broker.stops, broker.orders, broker.tx) == broker_before
 
 
-def test_mcp_reconcile_pending_accepts_non_exposure_portfolio_metadata(mixed_pending_case):
+@pytest.mark.parametrize("with_credit_account", [False, True])
+def test_mcp_reconcile_pending_accepts_non_exposure_portfolio_metadata(mixed_pending_case, with_credit_account):
     app, broker, args, _ = mixed_pending_case
     amount = {"value": 55, "unit": "SEK", "unitType": "MONETARY", "decimalPrecision": 2}
     broker.get_accounts_positions = lambda: {
+        "withCreditAccount": with_credit_account,
         "withOrderbook": broker.positions,
         "withoutOrderbook": [{"account": {"id": "different-account"}, "instrument": {"orderbook": None}}],
         "cashPositions": [{"id": "synthetic-cash", "account": {"id": "acc-1"}, "totalBalance": amount}],
@@ -6204,6 +6206,15 @@ def test_mcp_reconcile_pending_accepts_non_exposure_portfolio_metadata(mixed_pen
 
 @pytest.mark.parametrize(("extension", "missing", "diagnostic"), [
     ({}, "withoutOrderbook", "missing required holding collection (field=withoutOrderbook"),
+    ({"withCreditAccount": True}, "withoutOrderbook", "missing required holding collection (field=withoutOrderbook"),
+    ({"withCreditAccount": False}, "withOrderbook", "missing required holding collection (field=withOrderbook"),
+    ({"withCreditAccount": True, "withoutOrderbook": [{"accountId": "acc-1"}]}, None, "unlisted same-account holding"),
+    ({"withCreditAccount": 1}, None, "expected a boolean annotation (field=withCreditAccount, type=number"),
+    ({"withCreditAccount": "true"}, None, "expected a boolean annotation (field=withCreditAccount, type=text"),
+    ({"withCreditAccount": None}, None, "expected a boolean annotation (field=withCreditAccount, type=null"),
+    ({"withCreditAccount": {}}, None, "expected a boolean annotation (field=withCreditAccount, type=object"),
+    ({"withCreditAccount": []}, None, "expected a boolean annotation (field=withCreditAccount, type=array"),
+    ({"meta": {"withCreditAccount": True}}, None, "unsupported metadata field"),
     ({"withOrderbook": {}}, None, "expected a collection (field=withOrderbook, type=object"),
     ({"withoutOrderbook": ["private-value"]}, None, "expected a holding object (field=withoutOrderbook"),
     ({"withoutOrderbook": [{"accountId": "acc-1"}]}, None, "unlisted same-account holding"),

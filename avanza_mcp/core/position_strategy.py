@@ -114,6 +114,10 @@ def _validate_position_envelope(portfolio: Any) -> None:
         if key in (*_HOLDING_SECTIONS, "cashPositions"):
             if not isinstance(value, list):
                 raise _portfolio_error("expected a collection", key, value)
+        elif key == "withCreditAccount":
+            # Root annotation, never a holding collection or account override.
+            if type(value) is not bool:
+                raise _portfolio_error("expected a boolean annotation", key, value)
         elif key in ("error", "errors"):
             if value is not None and not (key == "errors" and type(value) is list and not value):
                 raise _portfolio_error("provider error or ambiguous error marker", key, value)
