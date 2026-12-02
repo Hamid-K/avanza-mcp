@@ -2865,3 +2865,180 @@ def test_mixed_completed_review_detects_in_place_stop_amendment(mixed_case, monk
     assert row["broker_sell_protection"]["protected_antal"] == 4
     assert not audit["scoped_complete"] and not audit["strategy_target_coverage_complete"]
     assert registry.path.read_bytes() == before
+
+
+def _baseline_request(*states, pct=0.75):
+    return {
+        "tenant_session_id": "primary", "account_id": "acc-1",
+        "items": [{"orderbook_id": s["orderbook_id"], "frozen_core_floor_pct": pct,
+                   "approval_source_id": "synthetic-decision"} for s in states],
+        "live_states": {s["orderbook_id"]: {**s, "fund_order_count": 0, "failed_order_count": 0,
+                                          "unresolved_order_count": 0} for s in states},
+    }
+
+
+def test_campaign_baseline_sale_limits_are_immutable_and_audit_turns_current(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    a = live_state()
+    b = {**a, "orderbook_id": "other", "holding": 11}
+    old = registry.register_many_existing([candidate(a), candidate(b)], **_REVIEW)
+    args = _baseline_request(a, b)
+    args["items"][1]["frozen_core_floor_pct"] = 0.50
+    before = registry.path.read_bytes()
+    audit = registry.reconcile_account("acc-1", *scoped_live_rows(), orderbook_ids=["ob-1"])
+    assert not audit["scoped_complete"] and audit["campaign_baseline_unset_orderbook_ids"] == ["ob-1"]
+    preview = registry.register_campaign_baselines(**args)
+    assert registry.path.read_bytes() == before and not preview["rejections"] and preview["dry_run"]
+    assert [r["campaign"]["frozen_core_floor_antal"] for r in preview["items"]] == [8, 6]
+    with pytest.raises(ValueError, match="expected_fingerprint"):
+        registry.register_campaign_baselines(**args, confirm=True)
+    result = registry.register_campaign_baselines(**args, confirm=True, expected_fingerprint=preview["fingerprint"])
+    assert result["registry_write_committed"] and not result["trade_authority"]
+    reopened = PositionStrategyRegistry(registry.path)
+    for previous, row in zip(old, result["items"], strict=True):
+        stored = reopened.lookup("acc-1", row["orderbook_id"])
+        assert stored == {**previous, "campaign": row["campaign"], "campaign_status": "CURRENT"}
+        assert row["campaign"]["sale_consumed_before_history_antal"] == 0
+    audit = reopened.reconcile_account("acc-1", *scoped_live_rows(), orderbook_ids=["ob-1"])
+    assert audit["scoped_complete"] and audit["positions"][0]["position_strategy"]["campaign_status"] == "CURRENT"
+    assert not audit["governance_review_eligible"]
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="immutable"):
+        reopened.register_campaign_baselines(**args, confirm=True, expected_fingerprint=preview["fingerprint"])
+    assert registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("missing", "No existing"), ("tenant", "scope mismatch"), ("zero", "holding must be positive"),
+    ("holding", "Live fingerprint"), ("orders", "Live fingerprint"), ("active", "SELL exposure"),
+    ("open", "SELL exposure"), ("pending", "Pending protection target"), ("duplicate", "Duplicate"),
+    ("approval", "approval_source_id"), ("pct", "0.50 or 0.75"), ("extra", "Supply only"),
+    ("fund", "unresolved orders"),
+])
+def test_campaign_baseline_refuses_entire_batch_on_any_rejection(tmp_path, problem, reason):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    first = live_state()
+    other = {**first, "orderbook_id": "other"}
+    if problem == "zero":
+        other.update(holding=0, active_sell_volume=0, active_sell_count=0)
+    elif problem == "active":
+        other.update(active_sell_volume=3)
+    elif problem == "open":
+        other.update(open_sell_volume=1, open_sell_count=1)
+    registry.register_many_existing([candidate(first)], **_REVIEW)
+    if problem != "missing":
+        plan = pending_candidate(other) if problem == "pending" else candidate(other)
+        if problem == "zero":
+            plan.pop("no_stop_exception_evidence")
+            plan["protection_classification"] = "REPAIR_REQUIRED"
+        registry.register_many_existing([plan], tenant_session_id="other" if problem == "tenant" else "primary", source="review")
+    args = _baseline_request(first, other)
+    live = args["live_states"]["other"]
+    item = args["items"][1]
+    if problem == "holding":
+        live["holding"] = 12
+    elif problem == "orders":
+        live.update(open_buy_count=1, open_buy_volume=1)
+    elif problem == "duplicate":
+        item["orderbook_id"] = first["orderbook_id"]
+    elif problem == "approval":
+        item["approval_source_id"] = "  "
+    elif problem == "pct":
+        item["frozen_core_floor_pct"] = 75
+    elif problem == "extra":
+        item["approved_baseline_antal"] = 20
+    elif problem == "fund":
+        live["fund_order_count"] = 1
+    before = registry.path.read_bytes()
+    preview = registry.register_campaign_baselines(**args)
+    assert not preview["ok"] and preview["fingerprint"] is None
+    assert preview["items"][0]["orderbook_id"] == first["orderbook_id"]
+    assert len(preview["rejections"]) == 1 and reason in preview["rejections"][0]["reason"]
+    with pytest.raises(ValueError, match=reason):
+        registry.register_campaign_baselines(**args, confirm=True, expected_fingerprint="e" * 64)
+    assert registry.lookup("acc-1", "ob-1")["campaign"] is None
+    assert registry.path.read_bytes() == before
+
+
+def test_campaign_baseline_excludes_previous_sales_and_charges_future_sales_once(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    initial = live_state(holding=8, active_sell_volume=4, active_sell_count=2)
+    first = {**initial, "holding": 5, "active_sell_volume": 1, "active_sell_count": 1}
+    registry.register_many_existing([candidate(initial)], **_REVIEW)
+    update = sale_transition_candidate(registry, initial, first, source_id="before-baseline")
+    del update["protection_target_antal"], update["retained_core_antal"]
+    registry.register_many_existing([update], **_REVIEW)
+    registry.register_many_existing([candidate(first)], **_REVIEW)
+    args = _baseline_request(first)
+    token = registry.register_campaign_baselines(**args)["fingerprint"]
+    result = registry.register_campaign_baselines(**args, confirm=True, expected_fingerprint=token)
+    terms = result["items"][0]["campaign"]
+    assert (terms["approved_baseline_antal"], terms["frozen_core_floor_antal"], terms["cumulative_sale_allowance_antal"]) == (5, 4, 1)
+    assert terms["baseline_history_offset"] == 1 and terms["sale_consumed_before_history_antal"] == 0
+    assert result["items"][0]["historical_sale_antal"] == 3
+    assert registry.enrich(first)["position_strategy"]["campaign_status"] == "CURRENT"
+    second = {**first, "holding": 4, "active_sell_volume": 0, "active_sell_count": 0}
+    after = sale_transition_candidate(registry, first, second, source_id="after-baseline")
+    entry = registry.register_many_existing([after], **_REVIEW)[0]
+    assert [row["source_antal"] for row in entry["campaign_history"]] == [3, 1]
+    assert registry.enrich(second)["position_strategy"]["campaign_status"] == "CURRENT"
+    extra = {**second, "holding": 3}
+    with pytest.raises(ValueError, match="cumulative sale allowance"):
+        registry.register_many_existing([sale_transition_candidate(registry, second, extra, source_id="excess")], **_REVIEW)
+
+
+def test_campaign_baseline_preserves_mixed_pending_completion(mixed_case, monkeypatch):
+    registry, pending, completion = _completion_args(mixed_case, monkeypatch)
+    pre = completion["verified_proof"]["pre_fingerprint"]
+    pre["active_sell_rows"] = [{"stop_loss_id": "sell-now", "antal": 2}]
+    args = _baseline_request(pre, pct=0.50)
+    token = registry.register_campaign_baselines(**args)["fingerprint"]
+    registry.register_campaign_baselines(**args, confirm=True, expected_fingerprint=token)
+    current = registry.lookup("acc-1", "ob-1")
+    assert current["mixed_reconciliation_history"] == pending["mixed_reconciliation_history"]
+    assert current["campaign_status"] == "CURRENT" and current["protection_classification"] == "REPAIR_REQUIRED"
+    completion["verified_proof"]["prior_plan_sha256"] = _proof_digest(current)
+    del pre["active_sell_rows"]  # The native pre-fingerprint remains canonical.
+    approval = registry.complete_mixed_protection(**completion)["fingerprint"]
+    completed = registry.complete_mixed_protection(**completion, expected_fingerprint=approval, confirm=True)["position_strategy"]
+    assert completed["campaign"] == current["campaign"] and completed["campaign_status"] == "CURRENT"
+    assert completed["mixed_reconciliation_history"][0] == current["mixed_reconciliation_history"][0]
+
+
+def test_campaign_baseline_pending_target_uses_only_post_baseline_history(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    before_sale = live_state(holding=10, active_sell_volume=5)
+    held = {**before_sale, "holding": 5, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(before_sale)], **_REVIEW)
+    transitioned = sale_transition_candidate(registry, before_sale, held)
+    registry.register_many_existing([transitioned], **_REVIEW)
+    args = _baseline_request(held)
+    token = registry.register_campaign_baselines(**args)["fingerprint"]
+    registry.register_campaign_baselines(**args, expected_fingerprint=token, confirm=True)
+    pending = pending_candidate(held)
+    pending["pending_protection"].update(target_sell_antal=1, retained_core_antal=4)
+    saved = registry.register_many_existing([pending], **_REVIEW)[0]
+    assert saved["campaign_status"] == "CURRENT" and saved["campaign_history"][0]["source_antal"] == 5
+    before = registry.path.read_bytes()
+    pending["pending_protection"].update(target_sell_antal=2, retained_core_antal=3)
+    with pytest.raises(ValueError, match="sale allowance"):
+        registry.register_many_existing([pending], **_REVIEW)
+    assert registry.path.read_bytes() == before
+
+
+def test_campaign_baseline_preview_cannot_confirm_changed_approval_or_plan(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    state = live_state(holding=9.1)
+    registry.register_many_existing([candidate(state)], **_REVIEW)
+    args = _baseline_request(state)
+    preview = registry.register_campaign_baselines(**args)
+    assert preview["items"][0]["campaign"]["cumulative_sale_allowance_antal"] == 2.1
+    changed = deepcopy(args)
+    changed["items"][0]["approval_source_id"] = "different-review"
+    with pytest.raises(ValueError, match="expected_fingerprint"):
+        registry.register_campaign_baselines(**changed, expected_fingerprint=preview["fingerprint"], confirm=True)
+    registry.register_many_existing([{**candidate(state), "thesis": "New synthetic thesis."}], **_REVIEW)
+    before = registry.path.read_bytes()
+    with pytest.raises(ValueError, match="expected_fingerprint"):
+        registry.register_campaign_baselines(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
+    assert registry.path.read_bytes() == before

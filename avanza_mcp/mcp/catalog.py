@@ -1166,6 +1166,39 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "avanza_position_campaign_baseline_register",
+        "description": (
+            "Preview or atomically initialize one immutable local sale campaign per existing exact reviewed "
+            "position. Freezes 50% or 75% of each fresh holding, rounded up. Requires explicit approval "
+            "sources; confirmation needs MCP R/W and the preview fingerprint, never live authorization. "
+            "Does not trade, refresh plan fingerprints, or change broker orders."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string", "minLength": 1},
+                "account_id": {"type": "string", "minLength": 1},
+                "items": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {
+                    "type": "object", "properties": {
+                        "orderbook_id": {"type": ["string", "integer"]},
+                        "frozen_core_floor_pct": {"type": "number", "enum": [0.50, 0.75]},
+                        "approval_source_id": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["orderbook_id", "frozen_core_floor_pct", "approval_source_id"],
+                    "additionalProperties": False,
+                }},
+                "confirm": {"type": "boolean", "default": False},
+                "expected_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["tenant_session_id", "account_id", "items"],
+            "allOf": [{
+                "if": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "then": {"required": ["expected_fingerprint"]},
+            }],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "avanza_position_strategy_retire",
         "description": (
             "Preview or archive one private reviewed position plan after all final native SELL fills and zero "
@@ -2010,6 +2043,7 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_position_strategy_reconcile_pending",
     "avanza_position_strategy_complete_pending",
     "avanza_position_strategy_retire",
+    "avanza_position_campaign_baseline_register",
     "avanza_open_orders",
     "avanza_open_orders_raw",
     "avanza_ongoing_orders",

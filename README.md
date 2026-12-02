@@ -483,6 +483,7 @@ For multi-session setups:
 | `avanza_position_strategy_reconcile_pending` | Reconcile mixed BUY/SELL fills and current SELL stops for one previously held, zero-order book. Records a pending shortfall, never coverage, trading authority, or a stop’s terminal cause. |
 | `avanza_position_strategy_complete_pending` | Review a later stop-only repair: unchanged executions and original stops, plus the named additional active SELL stops, must match the pending target and retained core exactly. Metadata only. |
 | `avanza_position_strategy_retire` | Preview or archive one closed position’s private plan after exact final SELL, zero holding and order readback. Requires the preview fingerprint for confirmation. No orders, trade authority, or account-wide pruning. |
+| `avanza_position_campaign_baseline_register` | Preview or register immutable sale limits on existing reviewed positions. Freezes 50% or 75% of each fresh holding, rounded up; requires an approval source per book, MCP R/W and the preview fingerprint to confirm. Private metadata only. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |

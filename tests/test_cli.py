@@ -1466,7 +1466,7 @@ def test_mcp_capabilities_and_live_session_authorization():
     status = app.execute_mcp_tool("avanza_capabilities", {})
     assert status["live_trading_allowed_for_this_session"] is False
     assert status["can_place_live_orders"] is False
-    assert status["mcp_contract_revision"] == "2026-09-12.position-protection-v2"
+    assert status["mcp_contract_revision"] == "2026-12-02.position-campaign-baseline-v1"
     assert status["contract_features"] == {
         "account_live_authorization": True,
         "tenant_session_scope": True,
@@ -1479,6 +1479,7 @@ def test_mcp_capabilities_and_live_session_authorization():
         "position_strategy_exact_protection_target": True,
         "position_strategy_pending_protection": True,
         "position_strategy_retire": True,
+        "position_campaign_baseline_register": True,
         "position_strategy_reconcile_pending": True,
         "position_strategy_complete_pending": True,
     }
@@ -6002,6 +6003,36 @@ def position_lifecycle(monkeypatch):
         dated_review.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: review)
         app.execute_mcp_tool(register, {**scope, "items": [plan], "confirm": True})
     return app, broker, scope, plan, sells
+
+
+def test_mcp_campaign_baseline_preview_refresh_and_metadata_only_write(position_lifecycle):
+    app, broker, scope, _, _ = position_lifecycle
+    tool = "avanza_position_campaign_baseline_register"
+    args = {**scope, "items": [{"orderbook_id": "book", "frozen_core_floor_pct": 0.75, "approval_source_id": "approval-1"}]}
+    registry = app.position_strategy_registry
+    original = registry.path.read_bytes()
+    app.mcp_write_enabled = False
+    preview = app.execute_mcp_tool(tool, args)
+    campaign = preview["items"][0]["campaign"]
+    assert (campaign["approved_baseline_antal"], campaign["frozen_core_floor_antal"], campaign["cumulative_sale_allowance_antal"]) == (10, 8, 2)
+    assert registry.path.read_bytes() == original and not preview["rejections"]
+    confirm = {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]}
+    with pytest.raises(PermissionError, match="read-only"):
+        app.execute_mcp_tool(tool, confirm)
+    app.mcp_write_enabled = True
+    broker.positions[0]["volume"]["value"] = 11
+    with pytest.raises(ValueError, match="Live fingerprint"):
+        app.execute_mcp_tool(tool, confirm)
+    assert registry.path.read_bytes() == original
+    broker.positions[0]["volume"]["value"] = 10
+    with pytest.raises(ValueError, match="tenant_session_id"):
+        app.execute_mcp_tool(tool, {k: v for k, v in confirm.items() if k != "tenant_session_id"})
+    assert not app.account_live_trading_authorized(scope["account_id"])
+    result = app.execute_mcp_tool(tool, confirm)
+    assert result["ok"] and result["registry_readback_confirmed"] and result["broker_evidence_confirmed"]
+    assert result["registry_write_committed"] and not result["broker_mutation"] and not result["trade_authority"]
+    assert registry.lookup(scope["account_id"], "book")["campaign"]["campaign_id"] == campaign["campaign_id"]
+    assert app.execute_mcp_tool(tool, args)["rejections"][0]["reason"] == "Campaign already set; baseline is immutable."
 
 
 @pytest.mark.parametrize("active_sell", [0, 2])

@@ -87,6 +87,7 @@ from avanza_mcp.records import (
     parse_optional_iso_date,
     parse_transaction_types,
     position_mcp_dict,
+    stop_loss_mcp_dict,
     stop_loss_order_book_id,
     search_rows_with_market_data,
     transaction_account_id,
@@ -683,6 +684,7 @@ class CoreBridgeMixin:
                 ),
                 "position_strategy_pending_protection": "pending_protection" in position_strategy_item_properties,
                 "position_strategy_retire": "avanza_position_strategy_retire" in catalog_by_name,
+                "position_campaign_baseline_register": "avanza_position_campaign_baseline_register" in catalog_by_name,
                 "position_strategy_reconcile_pending": "avanza_position_strategy_reconcile_pending" in catalog_by_name,
                 "position_strategy_complete_pending": "avanza_position_strategy_complete_pending" in catalog_by_name,
             },
@@ -2158,6 +2160,58 @@ class CoreBridgeMixin:
             except Exception as exc:
                 return {**response, "registry_readback_confirmed": recorded, "broker_evidence_confirmed": False,
                         "metadata_readback_confirmed": False, "post_audit_error": str(exc)}
+
+        if tool == "avanza_position_campaign_baseline_register":
+            if set(arguments) - {"tenant_session_id", "session_id", "account_id", "items", "confirm", "expected_fingerprint"}:
+                raise ValueError("Supply only exact scope, baseline items, confirm and expected_fingerprint.")
+            scope = self.require_exact_position_scope(arguments)
+            confirmed = arguments.get("confirm", False)
+            if type(confirmed) is not bool:
+                raise ValueError("confirm must be a boolean.")
+            self.require_mcp_metadata_write(confirmed)
+            requested = arguments.get("items")
+            if not isinstance(requested, list) or not requested:
+                raise ValueError("items must be a nonempty array of campaign approvals.")
+            items = []
+            for item in requested:
+                if not isinstance(item, dict):
+                    raise ValueError("Campaign approval must be an object.")
+                items.append({**item, "orderbook_id": native_id("orderbook_id", item.get("orderbook_id"))})
+            books = {item["orderbook_id"] for item in items}
+
+            def capture_baselines():
+                inventory = {}
+                states = self.exact_position_exposure(avanza, account_id, books, require_funds=True, stop_inventory=inventory)
+                for state in states.values():
+                    state["active_sell_rows"] = []
+                for sid, raw in sorted(inventory.items()):
+                    if native_account_id(raw) != account_id or native_book_id(raw) not in books:
+                        continue
+                    fp = stoploss_strategy_fingerprint(stop_loss_mcp_dict(raw))
+                    if fp["side"] == "SELL":
+                        states[native_book_id(raw)]["active_sell_rows"].append({
+                            "stop_loss_id": sid, "antal": fp["volume"], "broker_fingerprint": fp,
+                        })
+                return states
+
+            states = capture_baselines()
+            registry = self.position_strategy_registry
+            result = registry.register_campaign_baselines(
+                **scope, items=items, live_states=states, confirm=confirmed,
+                expected_fingerprint=arguments.get("expected_fingerprint"),
+            )
+            if not confirmed:
+                return result
+            recorded = False
+            try:
+                recorded = all((registry.lookup(account_id, row["orderbook_id"]) or {}).get("campaign") == row["campaign"]
+                               for row in result["items"])
+                fresh = capture_baselines() == states
+                return {**result, "ok": recorded and fresh, "registry_readback_confirmed": recorded,
+                        "broker_evidence_confirmed": fresh}
+            except Exception as exc:
+                return {**result, "ok": False, "registry_readback_confirmed": recorded,
+                        "broker_evidence_confirmed": False, "post_audit_error": str(exc)}
 
         if tool == "avanza_position_strategy_retire":
             allowed = {"tenant_session_id", "session_id", "account_id", "orderbook_id", "final_sells", "expected_fingerprint", "confirm"}

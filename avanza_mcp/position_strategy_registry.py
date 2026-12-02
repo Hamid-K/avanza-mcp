@@ -902,13 +902,13 @@ def _validated_existing_campaign(value: Any) -> dict[str, Any] | None:
         value["approval_source_id"] or ""
     ).strip():
         raise ValueError("Existing campaign needs stable identity and approval source.")
-    numbers: dict[str, float] = {}
+    numbers: dict[str, Decimal] = {}
     for field in _CAMPAIGN_REQUIRED_FIELDS[1:5]:
         raw = value[field]
         parsed = scalar_number(raw)
-        if isinstance(raw, bool) or parsed is None or float(parsed) < 0:
+        if isinstance(raw, bool) or parsed is None or not math.isfinite(parsed) or parsed < 0:
             raise ValueError(f"Existing campaign {field} must be nonnegative Antal.")
-        numbers[field] = float(parsed)
+        numbers[field] = Decimal(str(parsed))
     baseline = numbers["approved_baseline_antal"]
     floor = numbers["frozen_core_floor_antal"]
     allowance = numbers["cumulative_sale_allowance_antal"]
@@ -918,6 +918,91 @@ def _validated_existing_campaign(value: Any) -> dict[str, Any] | None:
     return deepcopy(value)
 
 
+def _campaign_consumed(campaign: dict, history: list) -> Decimal:
+    """Charge only sales after this immutable baseline; legacy campaigns start at row zero."""
+    offset = campaign.get("baseline_history_offset", 0)
+    if not isinstance(history, list) or type(offset) is not int or not 0 <= offset <= len(history):
+        raise ValueError("Invalid campaign baseline history offset.")
+    if ("baseline_history_offset" in campaign or "baseline_history_fingerprint" in campaign) and (
+        "baseline_history_offset" not in campaign or campaign.get("baseline_history_fingerprint") != _digest(history[:offset])
+    ):
+        raise ValueError("Campaign history preceding the baseline has changed.")
+    consumed = Decimal(str(campaign["sale_consumed_before_history_antal"]))
+    for i in range(offset, len(history)):
+        row = history[i]
+        if not isinstance(row, dict):
+            raise ValueError("Invalid campaign sale history.")
+        consumed += _quantity(row.get("source_antal"), "campaign history sale")
+    return consumed
+
+
+def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_archive):
+    """Derive, never accept, a campaign's frozen quantities from the reviewed live state."""
+    if not isinstance(prior, dict):
+        raise ValueError("No existing reviewed position plan.")
+    if any(prior.get(k) != v for k, v in scope.items()):
+        raise ValueError("Existing plan tenant/account/orderbook scope mismatch.")
+    if (not _aware_timestamp(prior.get("updated_at")) or not _aware_timestamp(prior.get("recorded_at"))
+        or any(not isinstance(prior.get(k), str) or not prior[k].strip() for k in _REQUIRED_PLAN_TEXT_FIELDS)):
+        raise ValueError("Existing position plan is incomplete or undated.")
+    if prior.get("campaign") is not None:
+        raise ValueError("Campaign already set; baseline is immutable.")
+    if set(item) != {"orderbook_id", "frozen_core_floor_pct", "approval_source_id"}:
+        raise ValueError("Supply only orderbook_id, frozen_core_floor_pct and approval_source_id.")
+    pct = item["frozen_core_floor_pct"]
+    approval = item["approval_source_id"]
+    if type(pct) not in (int, float) or pct not in (0.50, 0.75):
+        raise ValueError("frozen_core_floor_pct must be 0.50 or 0.75.")
+    if not isinstance(approval, str) or not approval.strip():
+        raise ValueError("approval_source_id must be a nonblank string.")
+    if not isinstance(live, dict):
+        raise ValueError("Fresh exact broker exposure is missing.")
+    _exact_fingerprint(live)
+    _exact_fingerprint(prior)
+    if position_strategy_live_fingerprint(prior) != position_strategy_live_fingerprint(live):
+        raise ValueError("Live fingerprint differs; refresh and review the position plan first.")
+    if any(type(live.get(k)) is not int or live[k] != 0 for k in ("fund_order_count", "failed_order_count", "unresolved_order_count")):
+        raise ValueError("Fund, failed or unresolved orders cannot be excluded.")
+    held = _quantity(live["holding"], "holding")
+    if not held:
+        raise ValueError("Baseline holding must be positive.")
+    floor = math.ceil(held * Decimal(str(pct)))
+    allowance = held - floor
+    if allowance < 0:
+        raise ValueError("Rounded core floor exceeds the fresh holding.")
+    history = prior.get("campaign_history", [])
+    if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
+        raise ValueError("Invalid campaign sale history.")
+    sources = [row.get("source_transaction_id") for row in history]
+    if sources and _normalized_source_ids(sources) != sources:
+        raise ValueError("Missing or repeated campaign sale source.")
+    consumed = Decimal(0)
+    for row in history:
+        sold = _quantity(row.get("source_antal"), "historical sale Antal")
+        if not sold:
+            raise ValueError("Historical sale Antal must be positive.")
+        consumed += sold
+    if _quantity(live["active_sell_volume"], "active SELL") + _quantity(live["open_sell_volume"], "open SELL") > allowance:
+        raise ValueError("Active and open SELL exposure exceeds the remaining sale allowance.")
+    pending = prior.get("pending_protection")
+    if pending is not None:
+        if _pending_review(pending, live)[0] != "CURRENT":
+            raise ValueError("Pending protection must be current before baseline approval.")
+        if _quantity(pending["target_sell_antal"], "pending target") > allowance:
+            raise ValueError("Pending protection target exceeds the remaining sale allowance.")
+    campaign = {
+        "campaign_id": _digest([scope, prior["recorded_at"], last_archive, baseline_day]),
+        "approved_baseline_antal": live["holding"], "frozen_core_floor_pct": pct,
+        "frozen_core_floor_antal": floor, "cumulative_sale_allowance_antal": float(allowance),
+        # These sales are already reflected in today's holding. Bind the prefix so it
+        # cannot later be truncated/replaced to manufacture additional allowance.
+        "baseline_history_offset": len(history), "baseline_history_fingerprint": _digest(history),
+        "sale_consumed_before_history_antal": 0, "approval_source_id": approval.strip(),
+        "baseline_at": baseline_at,
+    }
+    return _validated_existing_campaign(campaign), float(consumed)
+
+
 def _campaign_audit_status(entry: dict[str, Any]) -> str:
     """Derive campaign evidence for legacy v1 rows without changing the registry."""
 
@@ -925,6 +1010,8 @@ def _campaign_audit_status(entry: dict[str, Any]) -> str:
     if campaign is not None:
         try:
             _validated_existing_campaign(campaign)
+            if _campaign_consumed(campaign, entry.get("campaign_history", [])) > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
+                return "BASELINE_UNSET"
         except ValueError:
             return "BASELINE_UNSET"
         return "CURRENT"
@@ -1052,10 +1139,8 @@ def _validated_campaign_transition(
     ) != prior_fingerprint:
         raise ValueError("campaign_transition existing history does not match the prior plan.")
     if campaign is not None:
-        sold = float(campaign["sale_consumed_before_history_antal"]) + sum(
-            float(row.get("source_antal") or 0) for row in history
-        ) + float(source_antal)
-        if sold > float(campaign["cumulative_sale_allowance_antal"]):
+        sold = _campaign_consumed(campaign, history) + Decimal(str(source_antal))
+        if sold > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
             raise ValueError("campaign_transition exceeds cumulative sale allowance.")
         if live_fingerprint["holding"] < float(campaign["frozen_core_floor_antal"]):
             raise ValueError("campaign_transition breaches frozen core floor.")
@@ -1358,7 +1443,7 @@ def _execution_day(value: Any, anchor: datetime, as_of: datetime, *, live_readba
     raise ValueError("Execution must unambiguously follow the review and not be future-dated.")
 
 
-def _mixed_review_context(prior, scope, candidate, proof):
+def _mixed_review_context(prior, scope, candidate, proof, *, completing=False):
     """Validate the shared native scope, CAS preimage, and exact exposure measurements."""
     if not isinstance(candidate, dict) or not isinstance(proof, dict):
         raise ValueError("Mixed reconciliation requires a candidate and verified proof.")
@@ -1366,7 +1451,7 @@ def _mixed_review_context(prior, scope, candidate, proof):
         or prior.get("source") != "MCP_REVIEWED_CLEAN_SHEET"
         or proof.get("prior_plan_sha256") != _digest(prior)):
         raise ValueError("Mixed reconciliation scope, origin or prior plan digest mismatch.")
-    if (prior.get("campaign") is not None or prior.get("campaign_history", []) != []
+    if ((not completing and prior.get("campaign") is not None) or prior.get("campaign_history", []) != []
         or prior.get("audit_exception") is not None or candidate.get("campaign") is not None
         or candidate.get("campaign_transition") is not None or candidate.get("audit_exception") is not None
         or candidate.get("preserve_audit_exception_fingerprint")):
@@ -1524,7 +1609,7 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
 
 
 def _verify_mixed_completion(prior, scope, candidate, proof) -> None:
-    live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof)
+    live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof, completing=True)
     history = prior.get("mixed_reconciliation_history") or []
     pending = prior.get("pending_protection")
     if (not history or history[-1].get("transition_kind") == "PROTECTION_COMPLETED"
@@ -1538,6 +1623,13 @@ def _verify_mixed_completion(prior, scope, candidate, proof) -> None:
         or _quantity(candidate.get("retained_core_antal"), "calibrated core")
         != _quantity(pending["retained_core_antal"], "pending core")):
         raise ValueError("Completion requires the exact pending target and retained core.")
+    campaign = _validated_existing_campaign(prior.get("campaign"))
+    if campaign is not None and (
+        Decimal(str(pending["retained_core_antal"])) < Decimal(str(campaign["frozen_core_floor_antal"]))
+        or Decimal(str(pending["target_sell_antal"])) + _campaign_consumed(campaign, prior.get("campaign_history", []))
+        > Decimal(str(campaign["cumulative_sale_allowance_antal"]))
+    ):
+        raise ValueError("Completion would breach the frozen campaign floor or allowance.")
     if (proof.get("no_new_executions") is not True or proof.get("fills") != [] or proof.get("absent_stops") != []
         or any(pre[k] != post[k] for k in _LIVE_STATE_FIELDS if k not in {"active_sell_count", "active_sell_volume"})
         or any(post[k] for k in _OPEN_ORDER_EXPOSURE_FIELDS) or post["active_buy_count"] != 0
@@ -1822,6 +1914,58 @@ class PositionStrategyRegistry:
             account["positions"] = positions
         return positions
 
+    def register_campaign_baselines(
+        self, *, tenant_session_id: str, account_id: str, items: list[dict[str, Any]],
+        live_states: dict[str, dict[str, Any]], confirm: bool = False,
+        expected_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Preview or initialize a batch of immutable local campaigns; never rebaseline a position."""
+        if type(confirm) is not bool or not isinstance(items, list) or not items:
+            raise ValueError("Campaign registration requires a nonempty item array and boolean confirm.")
+        if confirm and not _native_digest(expected_fingerprint):
+            raise ValueError("Confirmation requires the preview's expected_fingerprint.")
+        with self._transaction(write=confirm):
+            positions = self._account_positions_locked(account_id)
+            archives = self._data["accounts"].get(account_id, {}).get("archives", {})
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat()
+            baseline_at = now.isoformat()
+            seen = set()
+            rows, rejected, bindings = [], [], []
+            for index, item in enumerate(items):
+                book = item.get("orderbook_id") if isinstance(item, dict) else None
+                try:
+                    scope = _archive_scope(tenant_session_id, account_id, book)
+                    if book in seen:
+                        raise ValueError("Duplicate orderbook in baseline batch.")
+                    seen.add(book)
+                    prior = positions.get(book)
+                    live = live_states.get(book)
+                    last_archive = (archives.get(book) or [{}])[-1].get("fingerprint")
+                    campaign, consumed = _baseline_terms(scope, prior, live, item, baseline_at, day, last_archive)
+                    if prior.get("mixed_reconciliation_history") and self.enrich(live)["position_strategy_mismatches"]:
+                        raise ValueError("Mixed plan SELL rows differ; review the position first.")
+                except ValueError as exc:
+                    rejected.append({"index": index, "orderbook_id": book, "reason": str(exc)})
+                    continue
+                rows.append({"orderbook_id": book, "campaign": campaign, "historical_sale_antal": consumed})
+                bindings.append([item, _digest(prior), _digest(live), campaign["campaign_id"]])
+            token = None if rejected else _digest([tenant_session_id, account_id, day, bindings])
+            if confirm:
+                if rejected:
+                    raise ValueError("Campaign batch rejected; nothing registered: " + "; ".join(
+                        f"{r['orderbook_id']}: {r['reason']}" for r in rejected
+                    ))
+                if token != expected_fingerprint:
+                    raise ValueError("Campaign expected_fingerprint no longer matches the preview.")
+                for row in rows:
+                    # Preserve the reviewed plan's chronology anchor, fingerprint and full history.
+                    positions[row["orderbook_id"]].update(campaign=row["campaign"], campaign_status="CURRENT")
+                self._save_locked()
+            return {"ok": not rejected, "dry_run": not confirm, "fingerprint": token,
+                    "items": deepcopy(rows), "rejections": rejected, "registry_write_committed": confirm,
+                    "broker_mutation": False, "trade_authority": False}
+
     def health(self) -> dict[str, Any]:
         with self._lock:
             self._refresh_locked()
@@ -1948,7 +2092,7 @@ class PositionStrategyRegistry:
             # Bind every prior field via the proof digest, without nesting duplicate
             # copies of the old history. A step's full preimage includes its prefix.
             history = prior.get("mixed_reconciliation_history", [])
-            entry["campaign_status"] = "BASELINE_UNSET"
+            entry["campaign_status"] = "CURRENT" if entry["campaign"] is not None else "BASELINE_UNSET"
             step = {
                 "prior_plan": {k: v for k, v in prior.items() if k != "mixed_reconciliation_history"},
                 "verified_proof": deepcopy(verified_proof),
@@ -2199,8 +2343,7 @@ class PositionStrategyRegistry:
                 raise ValueError("pending_protection requires a current reviewed live fingerprint.")
             if existing_campaign:
                 floor = _quantity(existing_campaign["frozen_core_floor_antal"], "frozen core floor")
-                consumed = _quantity(existing_campaign["sale_consumed_before_history_antal"], "consumed sales")
-                consumed += sum(_quantity(row.get("source_antal"), "campaign history sale") for row in campaign_history)
+                consumed = _campaign_consumed(existing_campaign, campaign_history)
                 allowance = _quantity(existing_campaign["cumulative_sale_allowance_antal"], "sale allowance")
                 if Decimal(str(pending["retained_core_antal"])) < floor or consumed + Decimal(str(pending["target_sell_antal"])) > allowance:
                     raise ValueError("pending_protection exceeds campaign sale allowance or breaches frozen core floor.")

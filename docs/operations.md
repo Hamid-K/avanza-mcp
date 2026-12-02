@@ -432,6 +432,7 @@ replace or govern that path.
 | `avanza_position_strategy_reconcile_pending` | Preview or record one evidence-backed mixed-fill reconciliation of a stale plan to `REPAIR_REQUIRED`. Requires exact current order evidence and the preview fingerprint. |
 | `avanza_position_strategy_complete_pending` | Record an independently verified stop-only repair for one mixed-history pending position. Does not place or authorize any order or certify the account. |
 | `avanza_position_strategy_retire` | Preview or archive one exact closed-book plan and preserve its complete preimage and history. Requires independent final SELL and zero-exposure evidence. Private metadata only. |
+| `avanza_position_campaign_baseline_register` | Initialize campaign limits exactly once on named, already-reviewed positions. Preview a batch; confirm it atomically against fresh broker evidence. No orders or trading permission. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
@@ -702,6 +703,28 @@ does not grant trading authority, credit a sale allowance, or cancel orders.
 If the write committed but subsequent non-atomic broker readback disagrees,
 `ok=false` is not a rollback: resolve the discrepancy, do not blindly retry.
 Discover the `position_strategy_retire` feature on the running TUI before use.
+
+#### Registering a position campaign baseline
+
+`avanza_position_campaign_baseline_register` takes an exact `tenant_session_id`,
+`account_id` and nonempty `items`. Each item names one `orderbook_id`, a
+`frozen_core_floor_pct` (`0.50` or `0.75`), and the decision's `approval_source_id`.
+For example, a fresh holding of 11 at `0.75` freezes 9 units and permits at most
+2 units of cumulative sales. Earlier sales remain in the immutable history but
+do not use this new allowance: they are already reflected in the baseline holding.
+Only subsequent campaign sales consume it. Neither current SELL exposure
+(including open orders) nor a pending target may exceed the new allowance.
+
+Preview first. Inspect the computed `items` and any `rejections`; a rejected
+batch has no confirmation fingerprint and writes nothing. To accept a clean
+preview, resubmit its items in the same order with `confirm=true` and its
+`fingerprint` as `expected_fingerprint`. Confirmation refreshes holdings, stops
+and orders; a changed plan, changed exposure or new Stockholm date requires a
+new preview. `baseline_at` records the actual write time. Readback failure
+after `registry_write_committed=true` is not a rollback. A registered baseline
+cannot be replaced; an unreviewed or stale book needs a position review first.
+Campaign status becomes `CURRENT`; all protection and other audit checks remain.
+Only private metadata changes. MCP R/W is required, not live authorization.
 
 ### Post-fill campaign transitions
 
