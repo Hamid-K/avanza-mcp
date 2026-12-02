@@ -7,6 +7,7 @@ Explicit private-artifact integration cases retain their ignored-file dependenci
 import hashlib
 import json
 import stat
+from datetime import datetime, timezone
 from copy import deepcopy
 
 import pytest
@@ -2979,12 +2980,24 @@ def test_campaign_baseline_excludes_previous_sales_and_charges_future_sales_once
     assert registry.enrich(first)["position_strategy"]["campaign_status"] == "CURRENT"
     second = {**first, "holding": 4, "active_sell_volume": 0, "active_sell_count": 0}
     after = sale_transition_candidate(registry, first, second, source_id="after-baseline")
+    def set_execution(row, stamp):
+        row["campaign_transition"]["source_transaction_at"] = row["verified_sell_source"]["executed_at"] = stamp
+
+    before = registry.path.read_bytes()
+    for ambiguous in (terms["baseline_at"], terms["baseline_at"][:10]):
+        set_execution(after, ambiguous)
+        with pytest.raises(ValueError, match="Execution must unambiguously"):
+            registry.register_many_existing([after], **_REVIEW)
+        assert registry.path.read_bytes() == before
+    set_execution(after, datetime.now(timezone.utc).isoformat())
     entry = registry.register_many_existing([after], **_REVIEW)[0]
     assert [row["source_antal"] for row in entry["campaign_history"]] == [3, 1]
     assert registry.enrich(second)["position_strategy"]["campaign_status"] == "CURRENT"
     extra = {**second, "holding": 3}
+    later = sale_transition_candidate(registry, second, extra, source_id="excess")
+    set_execution(later, datetime.now(timezone.utc).isoformat())
     with pytest.raises(ValueError, match="cumulative sale allowance"):
-        registry.register_many_existing([sale_transition_candidate(registry, second, extra, source_id="excess")], **_REVIEW)
+        registry.register_many_existing([later], **_REVIEW)
 
 
 def test_campaign_baseline_preserves_mixed_pending_completion(mixed_case, monkeypatch):
@@ -3042,3 +3055,60 @@ def test_campaign_baseline_preview_cannot_confirm_changed_approval_or_plan(tmp_p
     with pytest.raises(ValueError, match="expected_fingerprint"):
         registry.register_campaign_baselines(**args, expected_fingerprint=preview["fingerprint"], confirm=True)
     assert registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("review_date", "expected"), [
+    ("2021-06-07T10:00:00Z", "EXPIRED"), ("2021-06-01T10:00:00Z", "INVALID"),
+])
+def test_mixed_completion_expired_review_still_needs_valid_pending_terms(mixed_case, monkeypatch, review_date, expected):
+    registry, _, args = _completion_args(mixed_case, monkeypatch)
+    data = json.loads(registry.path.read_bytes())
+    plan = data["accounts"]["acc-1"]["positions"]["ob-1"]
+    plan["pending_protection"]["next_review_at"] = review_date
+    registry.path.write_text(json.dumps(data), encoding="utf-8")
+    before = registry.path.read_bytes()
+    args["verified_proof"]["prior_plan_sha256"] = _proof_digest(plan)
+    if expected == "INVALID":
+        with pytest.raises(ValueError, match="valid target and core"):
+            registry.complete_mixed_protection(**args)
+        assert registry.path.read_bytes() == before
+        return
+    token = registry.complete_mixed_protection(**args)["fingerprint"]
+    registry.complete_mixed_protection(**args, expected_fingerprint=token, confirm=True)
+    stored = PositionStrategyRegistry(registry.path).lookup("acc-1", "ob-1")
+    step = stored["mixed_reconciliation_history"][-1]
+    assert step["pending_review_status_at_completion"] == "EXPIRED"
+    assert step["prior_plan"]["pending_protection"] == plan["pending_protection"]
+    assert stored["campaign_status"] == "BASELINE_UNSET" and stored["protection_target_antal"] == 4
+
+
+def test_campaign_history_only_non_sale_refresh_retains_prior_sale_and_allows_later_baseline(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    initial = live_state(holding=10, active_sell_volume=4)
+    held = {**initial, "holding": 6, "active_sell_volume": 0, "active_sell_count": 0}
+    registry.register_many_existing([candidate(initial)], **_REVIEW)
+    original = registry.register_many_existing([sale_transition_candidate(registry, initial, held)], **_REVIEW)[0]
+    live = {**held, "holding": 10, "active_sell_volume": 2, "active_sell_count": 1}
+    today = datetime.now(ZoneInfo("Europe/Stockholm")).date().isoformat()
+    scope = {k: original[k] for k in ("account_id", "orderbook_id", "tenant_session_id")}
+    terms = {**scope, "side": "SELL", "volume": 2, "stop_loss_id": "new-guard"}
+    proof = {**scope, "prior_plan_sha256": _proof_digest(original), "chronology_anchor": original["updated_at"],
+             "chronology_complete": True, "native_chronology": {"date_range": {"from": today, "to": today}},
+             "fills": [{**scope, "transaction_id": "new-buy", "executed_at": datetime.now(timezone.utc).isoformat(),
+                        "side": "BUY", "durable": True, "antal": 4, "signed_antal": 4, "native_row_sha256": "a" * 64,
+                        "native_source": "AVANZA_TRANSACTIONS_DETAILS"}],
+             "sell_count": 0, "pre_fingerprint": position_strategy_live_fingerprint(held),
+             "post_fingerprint": position_strategy_live_fingerprint(live),
+             "current_stops": [{"stop_loss_id": "new-guard", "antal": 2, "reviewed_stop_record": terms}]}
+    registry.register_many_existing([{**candidate(live), "verified_exposure_review": proof}], **_REVIEW)
+    reopened = PositionStrategyRegistry(registry.path)
+    saved = reopened.lookup("acc-1", "ob-1")
+    assert saved["campaign_history"] == original["campaign_history"] and saved["campaign"] is None
+    assert saved["exposure_review_history"][0]["proof"] == proof
+    args = _baseline_request(live)
+    token = reopened.register_campaign_baselines(**args)["fingerprint"]
+    result = reopened.register_campaign_baselines(**args, expected_fingerprint=token, confirm=True)
+    assert result["items"][0]["campaign"]["baseline_history_offset"] == 1
+    assert result["items"][0]["campaign"]["approved_baseline_antal"] == 10

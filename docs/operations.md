@@ -658,12 +658,13 @@ After an independently authorized broker action and stop-intent readback,
 preview `avanza_position_strategy_complete_pending` for the same exact scope.
 Supply all `added_stop_ids`, `source_snapshot_at` (the aware time of this new
 review), `protection_reason` and `next_gate`. The tool does not accept a new
-target or retained core. The previous mixed-history review must still be
-current; every original stop must survive with the same identity and terms.
+target or retained core. The previous mixed-history review may be current or
+past its review deadline. Every original stop must survive with the same identity and terms.
 Only additional reviewed active SELL stops can close the gap, and their
 combined quantity with the survivors must equal the exact reviewed target.
-Open or failed orders, holding changes, substitutions and expired decisions
-are not eligible.
+Open or failed orders, holding changes, substitutions, and contradictory or
+invalid pending decisions are not eligible. Completion preserves whether the
+pending decision had expired; expiry alone never counts as a repair.
 
 The bridge replays the **original** bounded mixed-fill chronology through
 today and compares every durable execution with the stored proof. A change,
@@ -756,6 +757,22 @@ chronology requires separate review; it is not collapsed into one sale fill.
 The bridge-only verified proof binds `chronology_complete`, the exact
 `chronology_anchor`, and `intervening_source_ids` to that sole SELL. The
 caller cannot supply those proof fields.
+
+For a completed mixed-history plan, a newly approved campaign may record a
+later independent SELL without crediting any pre-baseline mixed fill. The
+sale must be provably after both the position review and the new baseline
+(`baseline_at`); an ambiguous same-day date cannot establish this. Surviving
+SELL stops must retain their identities, amounts and terms. The original
+mixed history survives alongside the charged sale.
+
+Without a campaign, a plain batch review can refresh an existing historical
+plan after purchases or order changes without recording a sale. Supply the
+exact tenant and account. The bridge verifies the full native transaction
+window after the previous review, zero SELL executions, and that all new BUY
+quantities explain the entire holding increase (or zero change). A holding
+decrease, ambiguous execution date, intervening SELL, or incomplete native
+window blocks the refresh. The resulting `exposure_review_history` keeps
+these proofs; campaign and mixed history are preserved, not rebaselined.
 
 After a confirmed local registry write, the bridge fetches the same exact
 native chronology again from the saved prior anchor. A new or changed source,

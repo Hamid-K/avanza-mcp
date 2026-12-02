@@ -187,7 +187,7 @@ def _normalize_audit_exception(value: Any) -> dict[str, Any] | None:
 
 
 def _utc_timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _normalized_token(value: Any) -> str:
@@ -1020,6 +1020,96 @@ def _campaign_audit_status(entry: dict[str, Any]) -> str:
     return "NOT_TRACKED"
 
 
+def _review_tip(entry: dict) -> dict | None:
+    """Return a native re-review only while it is the latest exposure checkpoint."""
+    reviews = entry.get("exposure_review_history")
+    if reviews:
+        last = reviews[-1]
+        if (last["campaign_count"] == len(entry.get("campaign_history", []))
+            and last["mixed_count"] == len(entry.get("mixed_reconciliation_history", []))):
+            return last["proof"]
+    return None
+
+
+def _reviewed_sell_rows(entry: dict) -> list:
+    proof = _review_tip(entry)
+    if proof:
+        return proof["current_stops"]
+    mixed = entry.get("mixed_reconciliation_history")
+    return mixed[-1]["verified_proof"]["current_stops"] if mixed else []
+
+
+def _verified_exposure_step(prior, live, proof, tenant, transition):
+    pre, post = position_strategy_live_fingerprint(prior), position_strategy_live_fingerprint(live)
+    scope = {"account_id": pre["account_id"], "orderbook_id": pre["orderbook_id"], "tenant_session_id": tenant}
+    if (not isinstance(proof, dict) or not tenant or any(proof.get(k) != v or prior.get(k) != v for k, v in scope.items())
+        or proof.get("prior_plan_sha256") != _digest(prior) or proof.get("chronology_anchor") != prior["updated_at"]
+        or proof.get("pre_fingerprint") != pre or proof.get("post_fingerprint") != post
+        or proof.get("chronology_complete") is not True or not isinstance(proof.get("native_chronology"), dict)
+        or not isinstance(proof["native_chronology"].get("date_range"), dict)):
+        raise ValueError("Verified native review does not match the exact prior plan, window and current exposure.")
+    _exact_fingerprint(live)
+    fills = proof.get("fills")
+    if not isinstance(fills, list) or not all(isinstance(row, dict) for row in fills):
+        raise ValueError("Verified native review requires the complete execution list.")
+    side = "SELL" if transition else "BUY"
+    anchor = _aware_timestamp(prior["updated_at"])
+    now = datetime.now(timezone.utc)
+    window = proof["native_chronology"]["date_range"]
+    try:
+        first, last = (date.fromisoformat(window[key]) for key in ("from", "to"))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Invalid native transaction window.") from None
+    stockholm = ZoneInfo("Europe/Stockholm")
+    if not anchor or not first <= anchor.astimezone(stockholm).date() <= last or last != now.astimezone(stockholm).date():
+        raise ValueError("Native transaction window does not cover the position review through today.")
+    ids = set()
+    total = Decimal(0)
+    for row in fills:
+        source_id = row.get("transaction_id")
+        if (not isinstance(source_id, str) or not source_id.strip() or source_id in ids
+            or source_id.lower().startswith("intra-day-") or row.get("side") != side or row.get("durable") is not True
+            or any(row.get(k) != v for k, v in scope.items()) or not _native_digest(row.get("native_row_sha256"))
+            or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"):
+            raise ValueError(f"Native review requires only exact, distinct, durable {side} executions.")
+        _execution_day(row.get("executed_at"), anchor, now, live_readback=True)
+        quantity = _quantity(row.get("antal"), "native fill Antal")
+        if quantity <= 0 or row.get("signed_antal") != (row["antal"] if side == "BUY" else -row["antal"]):
+            raise ValueError("Native signed inventory mismatch.")
+        total += quantity
+        ids.add(source_id)
+    delta = Decimal(str(post["holding"])) - Decimal(str(pre["holding"]))
+    if (pre == post or total != (-delta if transition else delta)
+        or type(proof.get("sell_count")) is not int or proof["sell_count"] != (1 if transition else 0)
+        or transition and (ids != {transition.get("source_transaction_id")} or fills[0]["executed_at"] != transition.get("source_transaction_at")
+                           or fills[0]["antal"] != transition.get("source_antal"))):
+        raise ValueError("Native execution history does not explain the exact holding change.")
+    rows = proof.get("current_stops")
+    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+        or len({row.get("stop_loss_id") for row in rows}) != len(rows)
+        or len(rows) != post["active_sell_count"]
+        or sum(_quantity(row.get("antal"), "live SELL Antal") for row in rows) != Decimal(str(post["active_sell_volume"]))):
+        raise ValueError("Native current SELL rows do not match refreshed exposure.")
+    for row in rows:
+        terms = row.get("reviewed_stop_record")
+        if (not isinstance(terms, dict) or any(terms.get(k) != v for k, v in scope.items() if k != "tenant_session_id")
+            or terms.get("side") != "SELL" or not row.get("stop_loss_id")
+            or terms.get("stop_loss_id") != row["stop_loss_id"] or terms.get("volume") != row["antal"]):
+            raise ValueError("Native SELL row identity or terms mismatch.")
+    if transition:
+        originals = {row["stop_loss_id"]: stoploss_strategy_fingerprint(row["reviewed_stop_record"])
+                     for row in _reviewed_sell_rows(prior)}
+        if any(originals.get(row["stop_loss_id"]) != row["reviewed_stop_record"] for row in rows):
+            raise ValueError("Post-sale surviving SELL rows must retain their exact prior terms.")
+    reviews = prior.get("exposure_review_history", [])
+    step = {"kind": "CAMPAIGN_SELL" if transition else "NO_SELL_REFRESH", "proof": deepcopy(proof),
+            "previous": reviews[-1]["fingerprint"] if reviews else None,
+            "mixed_count": len(prior.get("mixed_reconciliation_history", [])),
+            "campaign_count": len(prior.get("campaign_history", [])) + int(bool(transition))}
+    step["fingerprint"] = _digest(step)
+    return step
+
+
 def _validated_campaign_transition(
     requested: Any,
     *,
@@ -1134,11 +1224,16 @@ def _validated_campaign_transition(
         for row in history
     ):
         raise ValueError("campaign_transition duplicates or corrupts existing history.")
-    if history and position_strategy_live_fingerprint(
+    if history and not _review_tip(existing) and position_strategy_live_fingerprint(
         history[-1].get("post_fingerprint") or {}
     ) != prior_fingerprint:
         raise ValueError("campaign_transition existing history does not match the prior plan.")
     if campaign is not None:
+        if "baseline_at" in campaign:
+            baseline = _aware_timestamp(campaign["baseline_at"])
+            if baseline is None:
+                raise ValueError("Campaign requires a dated baseline.")
+            _execution_day(source_at, baseline, datetime.now(timezone.utc), live_readback=True)
         sold = _campaign_consumed(campaign, history) + Decimal(str(source_antal))
         if sold > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
             raise ValueError("campaign_transition exceeds cumulative sale allowance.")
@@ -1608,14 +1703,15 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
             raise ValueError("Mixed current stop IDs or quantities differ from the live snapshot.")
 
 
-def _verify_mixed_completion(prior, scope, candidate, proof) -> None:
+def _verify_mixed_completion(prior, scope, candidate, proof) -> str:
     live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof, completing=True)
     history = prior.get("mixed_reconciliation_history") or []
     pending = prior.get("pending_protection")
+    review_status = _pending_review(pending, prior)[0]
     if (not history or history[-1].get("transition_kind") == "PROTECTION_COMPLETED"
         or prior.get("protection_classification") != "REPAIR_REQUIRED"
-        or _pending_review(pending, prior)[0] != "CURRENT"):
-        raise ValueError("Completion requires a current open mixed pending protection decision.")
+        or review_status not in {"CURRENT", "EXPIRED"}):
+        raise ValueError("Completion requires a prior mixed pending protection decision with valid target and core.")
     if (candidate.get("protection_classification") != "CALIBRATED_STOP_PROFIT_LADDER"
         or candidate.get("pending_protection") is not None
         or _quantity(candidate.get("protection_target_antal"), "calibrated target")
@@ -1655,9 +1751,46 @@ def _verify_mixed_completion(prior, scope, candidate, proof) -> None:
     if any(row["stop_loss_id"] in new_ids for step in history for field in ("current_stops", "absent_stops")
            for row in step["verified_proof"][field]):
         raise ValueError("New SELL stop IDs must not reuse observed historical stop IDs.")
+    return review_status
 
 
 def _validate_mixed_history(entry: dict[str, Any]) -> None:
+    reviews = entry.get("exposure_review_history", [])
+    if not isinstance(reviews, list):
+        raise ValueError("Exposure review history must be an array.")
+    previous = None
+    for step in reviews:
+        if (step["previous"] != previous or step["fingerprint"] != _digest({k: v for k, v in step.items() if k != "fingerprint"})
+            or any(step["proof"][k] != entry[k] for k in ("account_id", "orderbook_id", "tenant_session_id"))):
+            raise ValueError("Exposure review history integrity mismatch.")
+        campaign = entry.get("campaign_history", [])
+        mixed = entry.get("mixed_reconciliation_history", [])
+        c, m = step["campaign_count"], step["mixed_count"]
+        if not (0 <= c <= len(campaign) and 0 <= m <= len(mixed)):
+            raise ValueError("Exposure review history references a missing checkpoint.")
+        if step["kind"] == "CAMPAIGN_SELL":
+            if not c or (campaign[c - 1]["pre_fingerprint"], campaign[c - 1]["post_fingerprint"]) != (
+                step["proof"]["pre_fingerprint"], step["proof"]["post_fingerprint"]
+            ):
+                raise ValueError("Exposure review does not match the recorded campaign sale.")
+        elif step["kind"] != "NO_SELL_REFRESH":
+            raise ValueError("Unknown exposure review kind.")
+        if not previous:
+            checkpoint = (mixed[m - 1]["verified_proof"]["post_fingerprint"] if m else
+                          campaign[c - 1]["post_fingerprint"])
+        elif previous_step["mixed_count"] != m:
+            checkpoint = mixed[m - 1]["verified_proof"]["post_fingerprint"]
+        elif c - (step["kind"] == "CAMPAIGN_SELL") > previous_step["campaign_count"]:
+            checkpoint = campaign[c - 1 - (step["kind"] == "CAMPAIGN_SELL")]["post_fingerprint"]
+        else:
+            checkpoint = previous_step["proof"]["post_fingerprint"]
+        if step["proof"]["pre_fingerprint"] != checkpoint:
+            raise ValueError("Exposure review lost its preceding reviewed fingerprint.")
+        previous_step = step
+        previous = step["fingerprint"]
+    tip = _review_tip(entry)
+    if tip and tip["post_fingerprint"] != position_strategy_live_fingerprint(entry):
+        raise ValueError("Exposure review checkpoint does not match the active position.")
     if "mixed_reconciliation_history" not in entry:
         return
     history = entry["mixed_reconciliation_history"]
@@ -1670,6 +1803,8 @@ def _validate_mixed_history(entry: dict[str, Any]) -> None:
             if step["transition_kind"] != "PROTECTION_COMPLETED" or not prefix:
                 raise ValueError("Invalid mixed protection completion history.")
             payload["transition_kind"] = step["transition_kind"]
+            if "pending_review_status_at_completion" in step:
+                payload["pending_review_status_at_completion"] = step["pending_review_status_at_completion"]
         prior = payload["prior_plan"]
         proof = payload["verified_proof"]
         full_prior = {**prior, "mixed_reconciliation_history": prefix} if prefix else prior
@@ -1677,7 +1812,7 @@ def _validate_mixed_history(entry: dict[str, Any]) -> None:
             or any(proof[k] != entry[k] for k in ("tenant_session_id", "account_id", "orderbook_id"))):
             raise ValueError("Mixed reconciliation history scope or fingerprint mismatch.")
         prefix.append(step)
-    if history[-1]["verified_proof"]["post_fingerprint"] != position_strategy_live_fingerprint(entry):
+    if not tip and history[-1]["verified_proof"]["post_fingerprint"] != position_strategy_live_fingerprint(entry):
         raise ValueError("Mixed reconciliation history differs from the active reviewed state.")
 
 
@@ -1699,7 +1834,7 @@ def _validate_archive_evidence(
             or not isinstance(row.get("post_fingerprint"), dict)
             or not row.get("source_transaction_id") or not row.get("transition_id")):
             raise ValueError("Archive requires exact prior campaign transition history.")
-    if history and history[-1]["post_fingerprint"] != position_strategy_live_fingerprint(prior):
+    if history and not _review_tip(prior) and history[-1]["post_fingerprint"] != position_strategy_live_fingerprint(prior):
         raise ValueError("Archive prior campaign history does not match the reviewed fingerprint.")
     anchor = _aware_timestamp(prior.get("updated_at"))
     if anchor is None or prior["holding"] <= 0:
@@ -2079,7 +2214,7 @@ class PositionStrategyRegistry:
             if prior is None:
                 raise ValueError("Mixed reconciliation requires an existing reviewed plan.")
             if completion:
-                _verify_mixed_completion(prior, scope, candidate, verified_proof)
+                review_status = _verify_mixed_completion(prior, scope, candidate, verified_proof)
             else:
                 ids = _verified_mixed_exposure(prior, scope, candidate, verified_proof)
                 _, allocated = self._allocated_sources_locked()
@@ -2100,6 +2235,7 @@ class PositionStrategyRegistry:
             }
             if completion:
                 step["transition_kind"] = "PROTECTION_COMPLETED"
+                step["pending_review_status_at_completion"] = review_status
             token = step["fingerprint"] = _digest(step)
             if (confirm or expected_fingerprint is not None) and token != expected_fingerprint:
                 raise ValueError("Mixed reconciliation expected_fingerprint does not match the reviewed proof.")
@@ -2160,9 +2296,22 @@ class PositionStrategyRegistry:
         mixed_history = existing.get("mixed_reconciliation_history", []) if existing else []
         if "mixed_reconciliation_history" in candidate:
             raise ValueError("Mixed reconciliation history cannot be supplied or replaced by a review.")
-        if mixed_history and (requested_transition is not None or
-                              str(tenant_session_id or "") != existing.get("tenant_session_id")):
-            raise ValueError("Mixed reconciliation history cannot transfer tenants or credit a campaign transition.")
+        if mixed_history and str(tenant_session_id or "") != existing.get("tenant_session_id"):
+            raise ValueError("Mixed reconciliation history cannot transfer tenants.")
+        proof = candidate.get("verified_exposure_review")
+        reviews = existing.get("exposure_review_history", []) if existing else []
+        if proof is not None:
+            if (not existing or not (prior_history or mixed_history)
+                or (existing_campaign is not None) != (requested_transition is not None)
+                or candidate.get("preserve_audit_exception_fingerprint") or candidate.get("audit_exception")):
+                raise ValueError("Exposure review cannot change campaign, exception or transition semantics.")
+            if requested_transition and (not mixed_history or mixed_history[-1].get("transition_kind") != "PROTECTION_COMPLETED"
+                                         or not _aware_timestamp(existing_campaign.get("baseline_at"))):
+                raise ValueError("Mixed campaign sale requires a completed protection review and approved dated baseline.")
+            step = _verified_exposure_step(existing, live_state, proof, tenant_session_id, requested_transition)
+            reviews = [*reviews, step]
+        if mixed_history and requested_transition is not None and proof is None:
+            raise ValueError("Mixed campaign sale requires a verified native post-baseline exposure review.")
         if mixed_history and not verified_mixed and existing.get("pending_protection") is not None:
             old = existing["pending_protection"]
             new = candidate.get("pending_protection")
@@ -2188,6 +2337,7 @@ class PositionStrategyRegistry:
         if (
             requested_transition is None
             and isinstance(existing, dict)
+            and proof is None
             and not verified_mixed
             and (existing_campaign is not None or prior_history or mixed_history)
             and position_strategy_live_fingerprint(existing) != live_fingerprint
@@ -2339,7 +2489,7 @@ class PositionStrategyRegistry:
                 raise ValueError("pending_protection needs exact tenant scope.")
             if audit_exception or candidate.get("preserve_audit_exception_fingerprint"):
                 raise ValueError("pending_protection cannot acknowledge live drift.")
-            if existing and not requested_transition and not verified_mixed and position_strategy_live_fingerprint(existing) != live_fingerprint:
+            if existing and not requested_transition and not verified_mixed and proof is None and position_strategy_live_fingerprint(existing) != live_fingerprint:
                 raise ValueError("pending_protection requires a current reviewed live fingerprint.")
             if existing_campaign:
                 floor = _quantity(existing_campaign["frozen_core_floor_antal"], "frozen core floor")
@@ -2380,6 +2530,7 @@ class PositionStrategyRegistry:
             ),
             "campaign_history": campaign_history,
             **({"mixed_reconciliation_history": mixed_history} if mixed_history else {}),
+            **({"exposure_review_history": reviews} if reviews else {}),
             "broker_instrument": _row_stock(live_state),
             "proposed_correction": (
                 str(candidate.get("proposed_correction")).strip()
@@ -2405,6 +2556,8 @@ class PositionStrategyRegistry:
         used_sources: set[str] = set()
 
         def reserve_history(entry: dict[str, Any]) -> None:
+            for step in entry.get("exposure_review_history", []):
+                used_sources.update(row["transaction_id"] for row in step["proof"]["fills"])
             for step in entry.get("mixed_reconciliation_history", []):
                 used_sources.update(row["transaction_id"] for row in step["verified_proof"]["fills"])
             for transition in entry.get("campaign_history") or []:
@@ -2455,6 +2608,13 @@ class PositionStrategyRegistry:
                     raise ValueError("campaign_transition ID or source is already allocated.")
                 used_transition_ids.add(transition_id)
                 used_source_ids.add(source_id)
+            review = candidate.get("verified_exposure_review")
+            if isinstance(review, dict) and requested_transition is None:
+                for fill in review.get("fills", []):
+                    source_id = fill.get("transaction_id") if isinstance(fill, dict) else None
+                    if not source_id or source_id in used_source_ids:
+                        raise ValueError("Exposure review source is missing or already allocated.")
+                    used_source_ids.add(source_id)
             current = self._account_positions_locked(key[0]).get(key[1])
             entry = self._entry_from_candidate(
                 candidate,
@@ -2462,6 +2622,8 @@ class PositionStrategyRegistry:
                 source=source,
                 existing=current,
             )
+            if review is not None:
+                _validate_mixed_history(entry)
             prepared.append((key[0], key[1], entry))
         return prepared
 
@@ -2546,7 +2708,7 @@ class PositionStrategyRegistry:
         ]
         history = entry.get("mixed_reconciliation_history")
         if history:
-            verified = history[-1]["verified_proof"]["current_stops"]
+            verified = _reviewed_sell_rows(entry)
             actual = live_state.get("active_sell_rows", [] if not verified else None)
             if (not isinstance(actual, list) or len(actual) != len(verified)
                 or not all(isinstance(r, dict) and isinstance(r.get("stop_loss_id"), str)

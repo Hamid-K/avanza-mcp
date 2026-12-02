@@ -262,6 +262,48 @@ class CoreBridgeMixin:
             "source_price": transaction_price(raw), "source_amount": transaction_amount(raw),
         }
 
+    def verified_position_review(self, avanza, scope, prior):
+        """Bound a fresh native window to the reviewed holding; never infer no sales from a net delta."""
+        book, account = scope["orderbook_id"], scope["account_id"]
+        inventory, chronology = {}, {}
+        state = self.exact_position_exposure(avanza, account, {book}, require_funds=True, stop_inventory=inventory)[book]
+        rows, _, anchor = self._reviewed_plan_chronology(avanza, account, book, prior, native_evidence=chronology)
+        start = datetime.fromisoformat(anchor)
+        stockholm = ZoneInfo("Europe/Stockholm")
+        fills = []
+        prior_ids = []
+        for raw in rows:
+            stamp = raw.get("tradeDate")
+            if not isinstance(stamp, str):
+                raise ValueError("A native execution lacks an unambiguous broker tradeDate.")
+            if len(stamp) == 10:
+                day = date.fromisoformat(stamp)
+                if day == start.astimezone(stockholm).date():
+                    raise ValueError("Date-only execution on the review day cannot establish pre/post order.")
+                earlier = day < start.astimezone(stockholm).date()
+            else:
+                executed = datetime.fromisoformat(stamp)
+                if executed.tzinfo is None or executed == start:
+                    raise ValueError("Ambiguous execution timestamp at the position review boundary.")
+                earlier = executed < start
+            if earlier:
+                prior_ids.append(native_id("transaction ID", raw.get("transactionId"), raw.get("id")))
+            else:
+                fills.append(self._verified_fill(raw, anchor, scope, mixed=True))
+        fills.sort(key=lambda r: (r["executed_at"], r["transaction_id"]))
+        stops = []
+        for sid, raw in sorted(inventory.items()):
+            if native_account_id(raw) == account and native_book_id(raw) == book:
+                fp = stoploss_strategy_fingerprint(stop_loss_mcp_dict(raw))
+                if fp["side"] == "SELL":
+                    stops.append({"stop_loss_id": sid, "antal": fp["volume"], "reviewed_stop_record": fp})
+        return {**scope, "prior_plan_sha256": evidence_digest(prior), "chronology_anchor": anchor,
+                "chronology_complete": True, "native_chronology": chronology,
+                "excluded_pre_review_ids": sorted(prior_ids), "fills": fills,
+                "sell_count": sum(row["side"] == "SELL" for row in fills),
+                "pre_fingerprint": position_strategy_live_fingerprint(prior),
+                "post_fingerprint": position_strategy_live_fingerprint(state), "current_stops": stops}
+
     def _reviewed_plan_chronology(
         self, avanza, account_id, orderbook_id, prior_entry, *, native_evidence=None,
     ) -> tuple[list[dict[str, Any]], list[str], str]:
@@ -2302,6 +2344,7 @@ class CoreBridgeMixin:
             transition_prior_entries: dict[str, dict[str, Any]] = {}
             transition_requests: dict[str, dict[str, Any]] = {}
             transition_proofs: dict[str, dict[str, Any]] = {}
+            no_sale_reviews = {}
             seen_orderbooks: set[str] = set()
             live_fields = (
                 "account_id",
@@ -2427,24 +2470,45 @@ class CoreBridgeMixin:
                         )
                     ),
                 }
+                if "verified_exposure_review" in requested or "exposure_review_history" in requested:
+                    raise ValueError("Native exposure review evidence cannot be supplied by the caller.")
                 transition = requested.get("campaign_transition")
+                has_history = live_state.get("campaign_history_count", 0) or live_state.get("mixed_reconciliation_count", 0)
+                prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id) if transition or has_history else None
+                mixed_sale = bool(transition is not None and prior_entry and prior_entry.get("campaign")
+                                  and prior_entry.get("mixed_reconciliation_history"))
+                refresh_without_sale = bool(has_history and prior_entry and prior_entry.get("campaign") is None and transition is None
+                                            and not requested.get("preserve_audit_exception_fingerprint")
+                                            and position_strategy_live_fingerprint(prior_entry) != actual_fingerprint)
+                if mixed_sale or refresh_without_sale:
+                    exact_scope = {**self.require_exact_position_scope(arguments), "orderbook_id": orderbook_id}
+                    proof = self.verified_position_review(avanza, exact_scope, prior_entry)
+                    if proof["post_fingerprint"] != actual_fingerprint:
+                        raise ValueError("Native exposure changed during the position review.")
+                    if refresh_without_sale and (proof["sell_count"] or actual_fingerprint["holding"] < prior_entry["holding"]):
+                        raise ValueError("Non-sale refresh requires nondecreasing inventory and no intervening SELL.")
+                    candidate["verified_exposure_review"] = proof
+                    if refresh_without_sale:
+                        no_sale_reviews[orderbook_id] = (exact_scope, prior_entry, proof)
                 if transition is not None:
                     if not isinstance(transition, dict):
                         raise ValueError(f"items[{index}].campaign_transition must be an object.")
-                    prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id)
                     if not isinstance(prior_entry, dict):
                         raise ValueError("Campaign transition requires an existing reviewed plan.")
                     transition_prior_entries[orderbook_id] = prior_entry
                     transition_requests[orderbook_id] = transition
                     candidate["campaign_transition"] = transition
-                    candidate["verified_sell_source"] = self.verified_campaign_sell_source(
-                        avanza,
-                        account_id=account_id,
-                        orderbook_id=orderbook_id,
-                        transition=transition,
-                        prior_entry=prior_entry,
-                    )
-                    transition_proofs[orderbook_id] = candidate["verified_sell_source"]
+                    if mixed_sale:
+                        if len(proof["fills"]) != 1 or proof["sell_count"] != 1:
+                            raise ValueError("A mixed campaign transition requires one independent new native SELL.")
+                        candidate["verified_sell_source"] = {**proof["fills"][0],
+                            "intervening_source_ids": [proof["fills"][0]["transaction_id"]]}
+                    else:
+                        candidate["verified_sell_source"] = self.verified_campaign_sell_source(
+                            avanza, account_id=account_id, orderbook_id=orderbook_id,
+                            transition=transition, prior_entry=prior_entry,
+                        )
+                    transition_proofs[orderbook_id] = proof if mixed_sale else candidate["verified_sell_source"]
                 candidates.append(candidate)
                 previews.append(
                     {
@@ -2508,6 +2572,10 @@ class CoreBridgeMixin:
             )
             for preview, entry in zip(previews, validated_entries, strict=True):
                 preview["recorded_holding_after_write"] = entry["holding"]
+                if preview["orderbook_id"] in no_sale_reviews:
+                    proof = no_sale_reviews[preview["orderbook_id"]][2]
+                    preview["non_sale_refresh"] = {"chronology_anchor": proof["chronology_anchor"], "sell_count": 0,
+                                                   "transaction_window": proof["native_chronology"]["date_range"]}
 
             if not confirmed:
                 return {
@@ -2541,6 +2609,7 @@ class CoreBridgeMixin:
                     "registered_count": len(entries),
                     "registry_write_committed": True,
                     "campaign_transition_readback_confirmed": False,
+                    **({"non_sale_refresh_readback_confirmed": False} if no_sale_reviews else {}),
                     "post_audit_available": False,
                     "post_audit_error": str(exc),
                 }
@@ -2549,6 +2618,17 @@ class CoreBridgeMixin:
                 for row in post_audit.get("position_strategy", {}).get("positions", [])
                 if isinstance(row, dict)
             }
+            no_sale_readback = []
+            for book, (scope, prior, proof) in no_sale_reviews.items():
+                try:
+                    recorded = self.position_strategy_registry.lookup(account_id, book)
+                    registry_ok = bool(recorded and recorded.get("exposure_review_history")
+                                       and recorded["exposure_review_history"][-1]["proof"] == proof)
+                    broker_ok = self.verified_position_review(avanza, scope, prior) == proof
+                    no_sale_readback.append({"orderbook_id": book, "confirmed": registry_ok and broker_ok})
+                except Exception as exc:
+                    no_sale_readback.append({"orderbook_id": book, "confirmed": False, "readback_error": str(exc)})
+            no_sale_ok = all(row["confirmed"] for row in no_sale_readback)
             transition_readback = []
             for preview in previews:
                 transition_id = preview.get("campaign_transition_id")
@@ -2567,13 +2647,16 @@ class CoreBridgeMixin:
                     == preview["verified_sell_source_id"]
                 )
                 try:
-                    post_write_proof = self.verified_campaign_sell_source(
-                        avanza,
-                        account_id=account_id,
-                        orderbook_id=orderbook_id,
-                        transition=transition_requests[orderbook_id],
-                        prior_entry=transition_prior_entries[orderbook_id],
-                    )
+                    if "post_fingerprint" in transition_proofs[orderbook_id]:
+                        post_write_proof = self.verified_position_review(
+                            avanza, {**self.require_exact_position_scope(arguments), "orderbook_id": orderbook_id},
+                            transition_prior_entries[orderbook_id],
+                        )
+                    else:
+                        post_write_proof = self.verified_campaign_sell_source(
+                            avanza, account_id=account_id, orderbook_id=orderbook_id,
+                            transition=transition_requests[orderbook_id], prior_entry=transition_prior_entries[orderbook_id],
+                        )
                     chronology_confirmed = (
                         post_write_proof == transition_proofs[orderbook_id]
                     )
@@ -2598,7 +2681,7 @@ class CoreBridgeMixin:
             )
             return {
                 **post_audit,
-                "ok": bool(post_audit["complete"] and transition_readback_confirmed),
+                "ok": bool(post_audit["complete"] and transition_readback_confirmed and no_sale_ok),
                 "dry_run": False,
                 "broker_mutation": False,
                 "account_id": account_id,
@@ -2606,6 +2689,8 @@ class CoreBridgeMixin:
                 "registry_write_committed": True,
                 "campaign_transition_readback": transition_readback,
                 "campaign_transition_readback_confirmed": transition_readback_confirmed,
+                **({"non_sale_refresh_readback": no_sale_readback, "non_sale_refresh_readback_confirmed": no_sale_ok}
+                   if no_sale_reviews else {}),
                 "post_audit_available": True,
                 "prune_stale": bool(arguments.get("prune_stale", False)),
             }
