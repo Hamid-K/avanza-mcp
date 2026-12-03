@@ -74,6 +74,7 @@ from avanza_mcp.paper import (
 )
 from avanza_mcp.position_strategy_registry import (
     build_event_protection_screen,
+    campaign_exposure_anchor,
     position_strategy_live_fingerprint,
 )
 from avanza_mcp.records import (
@@ -262,12 +263,14 @@ class CoreBridgeMixin:
             "source_price": transaction_price(raw), "source_amount": transaction_amount(raw),
         }
 
-    def verified_position_review(self, avanza, scope, prior):
+    def verified_position_review(self, avanza, scope, prior, *, campaign_exposure_only=False):
         """Bound a fresh native window to the reviewed holding; never infer no sales from a net delta."""
         book, account = scope["orderbook_id"], scope["account_id"]
         inventory, chronology = {}, {}
         state = self.exact_position_exposure(avanza, account, {book}, require_funds=True, stop_inventory=inventory)[book]
         rows, _, anchor = self._reviewed_plan_chronology(avanza, account, book, prior, native_evidence=chronology)
+        if campaign_exposure_only:
+            anchor = campaign_exposure_anchor(prior)
         fills, prior_ids = self._post_review_fills(rows, scope, anchor)
         if (prior.get("campaign") is None and prior.get("campaign_history")
             and {r["side"] for r in fills} == {"BUY", "SELL"}):
@@ -2203,7 +2206,7 @@ class CoreBridgeMixin:
             )
             response = {**result, "dry_run": not confirmed, "broker_mutation": False, "trade_authority": False,
                         "registry_write_committed": confirmed, "governance_review_eligible": False, "snapshot_atomic": False,
-                        **({"account_audit_complete": None} if completing else
+                        **({"account_audit_complete": None} if result["position_strategy"]["protection_classification"] == "CALIBRATED_STOP_PROFIT_LADDER" else
                            {"complete": False, "governance_complete": False, "review_required": True})}
             if not confirmed:
                 return response
@@ -2489,15 +2492,18 @@ class CoreBridgeMixin:
                     raise ValueError("Native exposure review evidence cannot be supplied by the caller.")
                 transition = requested.get("campaign_transition")
                 has_history = live_state.get("campaign_history_count", 0) or live_state.get("mixed_reconciliation_count", 0)
-                prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id) if transition or has_history else None
+                has_campaign = (live_state.get("position_strategy") or {}).get("campaign") is not None
+                prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id) if transition or has_history or has_campaign else None
                 mixed_sale = bool(transition is not None and prior_entry and prior_entry.get("campaign")
                                   and prior_entry.get("mixed_reconciliation_history"))
-                refresh_inventory = bool(has_history and prior_entry and prior_entry.get("campaign") is None and transition is None
+                refresh_inventory = bool((has_history or has_campaign) and prior_entry and transition is None
                                          and not requested.get("preserve_audit_exception_fingerprint")
                                          and position_strategy_live_fingerprint(prior_entry) != actual_fingerprint)
                 if mixed_sale or refresh_inventory:
                     exact_scope = {**self.require_exact_position_scope(arguments), "orderbook_id": orderbook_id}
-                    proof = self.verified_position_review(avanza, exact_scope, prior_entry)
+                    proof = self.verified_position_review(
+                        avanza, exact_scope, prior_entry, campaign_exposure_only=refresh_inventory and has_campaign,
+                    )
                     if proof["post_fingerprint"] != actual_fingerprint:
                         raise ValueError("Native exposure changed during the position review.")
                     candidate["verified_exposure_review"] = proof
@@ -2639,7 +2645,7 @@ class CoreBridgeMixin:
                     recorded = self.position_strategy_registry.lookup(account_id, book)
                     registry_ok = bool(recorded and recorded.get("exposure_review_history")
                                        and recorded["exposure_review_history"][-1]["proof"] == proof)
-                    broker_ok = self.verified_position_review(avanza, scope, prior) == proof
+                    broker_ok = self.verified_position_review(avanza, scope, prior, campaign_exposure_only=prior.get("campaign") is not None) == proof
                     refresh_readback.append({"orderbook_id": book, "sell_count": proof["sell_count"], "confirmed": registry_ok and broker_ok})
                 except Exception as exc:
                     refresh_readback.append({"orderbook_id": book, "sell_count": proof["sell_count"], "confirmed": False, "readback_error": str(exc)})

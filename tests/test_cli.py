@@ -6035,6 +6035,68 @@ def test_mcp_campaign_baseline_preview_refresh_and_metadata_only_write(position_
     assert app.execute_mcp_tool(tool, args)["rejections"][0]["reason"] == "Campaign already set; baseline is immutable."
 
 
+@pytest.mark.parametrize("event", ["removed", "holding_change", "sell", "offsetting", "truncated", "overcommitted"])
+def test_campaign_exposure_refresh_after_stop_removal(position_lifecycle, event):
+    from copy import deepcopy
+    from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
+
+    app, broker, scope, plan, _ = position_lifecycle
+    registry = app.position_strategy_registry
+    register = "avanza_position_strategy_register_batch"
+    broker.stops = [{"id": "reviewed-slice", "status": "ACTIVE", "account": {"id": "acc-1"},
+                     "orderbook": {"id": "book", "name": "Synthetic"}, "order": {"type": "SELL", "volume": 2}}]
+    app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
+        "stop_loss_id": "reviewed-slice", "order_book_id": "book", "side": "SELL", "volume": 2,
+        "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Reviewed synthetic slice."}]})
+    app.execute_mcp_tool(register, {**scope, "confirm": True, "items": [{
+        **plan, "active_sell_volume": 2, "active_sell_count": 1, "protection_classification": "CALIBRATED_STOP_PROFIT_LADDER",
+        "protection_target_antal": 2, "retained_core_antal": 8}]})
+    baseline = "avanza_position_campaign_baseline_register"
+    approval = {**scope, "items": [{"orderbook_id": "book", "frozen_core_floor_pct": 0.75, "approval_source_id": "review"}]}
+    token = app.execute_mcp_tool(baseline, approval)["fingerprint"]
+    app.execute_mcp_tool(baseline, {**approval, "confirm": True, "expected_fingerprint": token})
+    prior = registry.lookup("acc-1", "book")
+    broker.stops.clear()
+    sale = deepcopy(broker.tx["transactions"][0])
+    broker.tx["transactions"] = []
+    plan.update(protection_classification="NAMED_EXCEPTION", protection_reason="Reviewed synthetic unprotected holding.",
+                no_stop_exception_evidence=_typed_no_stop_evidence())
+    if event == "holding_change":
+        plan["holding"] = broker.positions[0]["volume"]["value"] = 9
+    elif event in ("sell", "offsetting"):
+        sale.update(transactionId="new-synthetic-sell", tradeDate=datetime.now(timezone.utc).isoformat())
+        broker.tx["transactions"].append(sale)
+        if event == "offsetting":
+            buy = deepcopy(sale)
+            buy.update(type="BUY", transactionId="offsetting-synthetic-buy")
+            buy["volume"]["value"] *= -1
+            buy["amount"]["value"] *= -1
+            broker.tx["transactions"].append(buy)
+    elif event == "truncated":
+        broker.tx["transactionsAfterFiltering"] = 1
+    elif event == "overcommitted":
+        broker.orders["orders"] = [{"id": "unfilled-sell", "accountId": "acc-1", "orderBookId": "book",
+                                     "side": "SELL", "status": "OPEN", "volume": 3}]
+        plan.update(open_sell_count=1, open_sell_volume=3)
+    request = {**scope, "items": [plan]}
+    before = registry.path.read_bytes()
+    if event != "removed":
+        with pytest.raises(ValueError):
+            app.execute_mcp_tool(register, {**request, "confirm": True})
+        assert registry.path.read_bytes() == before
+        return
+    preview = app.execute_mcp_tool(register, request)
+    assert preview["items"][0]["non_sale_refresh"]["sell_count"] == 0 and registry.path.read_bytes() == before
+    result = app.execute_mcp_tool(register, {**request, "confirm": True})
+    saved = PositionStrategyRegistry(registry.path).lookup("acc-1", "book")
+    assert result["non_sale_refresh_readback_confirmed"] and not result["broker_mutation"]
+    assert saved["campaign"] == prior["campaign"] and saved["campaign_history"] == prior["campaign_history"]
+    assert saved["active_sell_volume"] == 0 and saved["protection_classification"] == "NAMED_EXCEPTION"
+    step = saved["exposure_review_history"][-1]
+    assert step["kind"] == "CAMPAIGN_EXPOSURE_ONLY" and step["proof"]["fills"] == []
+    assert step["prior_plan"] == prior and step["proof"]["chronology_anchor"] == saved["campaign"]["baseline_at"]
+
+
 @pytest.mark.parametrize("active_sell", [0, 2])
 def test_mcp_pending_protection_registers_only_a_shortfall(position_lifecycle, active_sell):
     app, broker, scope, plan, _sells = position_lifecycle
@@ -6384,10 +6446,16 @@ def test_mcp_reconcile_pending_reports_committed_write_if_broker_readback_change
 
 
 @pytest.fixture
-def repaired_mixed_position(mixed_pending_case, monkeypatch):
+def repaired_mixed_position(mixed_pending_case, monkeypatch, request):
     from copy import deepcopy
 
     app, broker, args, _ = mixed_pending_case
+    small_slice = getattr(request, "param", None) == "three-unit-slice"
+    if small_slice:
+        broker.positions[0]["volume"]["value"] += 1
+        buy = broker.tx["transactions"][0]
+        buy["volume"]["value"], buy["amount"]["value"] = 7, -70
+        args["pending_protection"].update(target_sell_antal=3, retained_core_antal=10)
     now = datetime.now(timezone.utc)
     mixed = "avanza_position_strategy_reconcile_pending"
     with monkeypatch.context() as dated:
@@ -6398,13 +6466,13 @@ def repaired_mixed_position(mixed_pending_case, monkeypatch):
     # placement, not a trade. No transaction or share quantity changes.
     added = deepcopy(broker.stops[0])
     added["id"] = "additional-guard"
-    added["order"]["volume"] = 3
+    added["order"]["volume"] = 1 if small_slice else 3
     broker.stops.append(added)
     approved_at = (now - timedelta(seconds=15)).isoformat()
     monkeypatch.setattr("avanza_mcp.stoploss_strategy_registry._utc_timestamp", lambda: approved_at)
     scope = {k: args[k] for k in ("account_id", "tenant_session_id")}
     app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
-        "stop_loss_id": added["id"], "order_book_id": "book", "side": "SELL", "volume": 3,
+        "stop_loss_id": added["id"], "order_book_id": "book", "side": "SELL", "volume": added["order"]["volume"],
         "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Independently reviewed additional synthetic SELL.",
     }]})
     request = {
@@ -6509,7 +6577,9 @@ def test_register_closed_campaign_history_after_sell_rebuy(position_lifecycle, e
     assert saved["exposure_review_history"][-1]["kind"] == "MIXED_INVENTORY_REFRESH"
 
 
-@pytest.mark.parametrize("event", ["new_sale", "incomplete", "duplicate", "changed_sale", "matched_not_pending"])
+@pytest.mark.parametrize("repaired_mixed_position", ["three-unit-slice"], indirect=True)
+@pytest.mark.parametrize("event", ["new_sale", "incomplete", "duplicate", "changed_sale", "matched", "lower_core",
+                                   "replenish", "over_target_sale", "overcoverage", "stale_evidence"])
 def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_position, event, monkeypatch):
     from copy import deepcopy
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
@@ -6519,15 +6589,27 @@ def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_posit
     registry = app.position_strategy_registry
     sale = deepcopy(next(row for row in broker.tx["transactions"] if row.get("type") == "SELL"))
     sale.update(id="separate-durable-sale", tradeDate=datetime.now(timezone.utc).isoformat())
-    sale["volume"]["value"], sale["amount"]["value"] = -2, 20
+    sold = {"new_sale": 1, "over_target_sale": 4}.get(event, 2)
+    sale["volume"]["value"], sale["amount"]["value"] = -sold, 10 * sold
     broker.tx["transactions"] = [sale]
     broker.stops.pop(0)
-    broker.positions[0]["volume"]["value"] -= 2
+    broker.positions[0]["volume"]["value"] -= sold
     held, active = broker.positions[0]["volume"]["value"], broker.stops[0]["order"]["volume"]
-    target = active if event == "matched_not_pending" else active + 1
+    target = 3 - sold if event != "over_target_sale" else 1
+    if event == "replenish":
+        target = 3
     review = dict(original["pending_protection"], target_sell_antal=target, retained_core_antal=held - target,
                   decision_at=datetime.now(timezone.utc).isoformat(), evidence_source_ids=[sale["id"], "new-pending-review"])
     args = {**scope, "pending_protection": review, "protection_reason": "New synthetic pending decision.", "next_gate": "Review gap."}
+    if event == "lower_core":
+        review["retained_core_antal"] -= 1
+    elif event == "overcoverage":
+        broker.stops[0]["order"]["volume"] += 1
+        app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
+            "stop_loss_id": broker.stops[0]["id"], "order_book_id": "book", "side": "SELL", "volume": 2,
+            "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Separate synthetic review."}]})
+    elif event == "stale_evidence":
+        review["next_review_at"] = review["decision_at"]
     if event == "duplicate":
         sale["id"] = original["mixed_reconciliation_history"][-1]["verified_proof"]["fills"][0]["transaction_id"]
     elif event == "incomplete":
@@ -6536,7 +6618,7 @@ def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_posit
         sale["volume"]["value"] = -3
     before = registry.path.read_bytes()
     tool = "avanza_position_strategy_reconcile_pending"
-    if event != "new_sale":
+    if event not in {"new_sale", "matched"}:
         with pytest.raises(ValueError):
             app.execute_mcp_tool(tool, args)
         assert registry.path.read_bytes() == before
@@ -6544,11 +6626,21 @@ def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_posit
     preview = app.execute_mcp_tool(tool, args)
     assert registry.path.read_bytes() == before and not preview["trade_authority"]
     result = app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
-    assert result["metadata_readback_confirmed"] and not result["governance_complete"]
+    assert result["metadata_readback_confirmed"] and not result["governance_review_eligible"]
     saved = PositionStrategyRegistry(registry.path).lookup("acc-1", "book")
     assert saved["mixed_reconciliation_history"][:-1] == original["mixed_reconciliation_history"]
     step = saved["mixed_reconciliation_history"][-1]
-    assert step["transition_kind"] == "PENDING_SUPERSEDED" and step["prior_plan"]["pending_protection"] == original["pending_protection"]
+    assert step["prior_plan"]["pending_protection"] == original["pending_protection"]
+    if event == "matched":
+        assert (original["holding"], original["active_sell_volume"]) == (13, 2)
+        assert (saved["holding"], saved["active_sell_volume"], saved["protection_target_antal"], saved["retained_core_antal"]) == (11, 1, 1, 10)
+        assert saved["protection_classification"] == "CALIBRATED_STOP_PROFIT_LADDER" and saved.get("pending_protection") is None
+        assert step["transition_kind"] == "PROTECTION_COMPLETED" and step["post_sale_decision"] == review
+        assert [row["transaction_id"] for row in step["verified_proof"]["fills"]] == [sale["id"]]
+        assert saved["campaign"] is None and not saved["campaign_history"] and result["pending_sell_gap_antal"] == 0
+        assert not result["trade_authority"] and not result["broker_mutation"]
+        return
+    assert step["transition_kind"] == "PENDING_SUPERSEDED" and not result["governance_complete"]
     assert [row["transaction_id"] for row in step["verified_proof"]["fills"]] == [sale["id"]]
     assert saved["holding"] == held and saved["pending_protection"] == review and result["pending_sell_gap_antal"] == 1
     assert saved["campaign"] is None and not saved["campaign_history"] and not result["broker_mutation"]
