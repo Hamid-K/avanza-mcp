@@ -428,11 +428,11 @@ replace or govern that path.
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
-| `avanza_position_strategy_register_batch` | Dry-run or atomically register reviewed per-position plans against exact live account state, including closed no-stop/capability evidence and exact calibrated SELL target/retained-core Antal. An opt-in post-fill `campaign_transition` appends verified sale-source history while preserving the prior campaign. Changes only the local registry, never Avanza. |
-| `avanza_position_strategy_reconcile_pending` | Preview or record one evidence-backed mixed-fill reconciliation of a stale plan to `REPAIR_REQUIRED`. Requires exact current order evidence and the preview fingerprint. |
+| `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |
+| `avanza_position_strategy_reconcile_pending` | Reconcile a stale position or an existing pending plan against native fills and current stops. Record an uncovered residual as pending, or an exactly covered post-sale residual as calibrated. Confirm with the preview fingerprint; private metadata only. |
 | `avanza_position_strategy_complete_pending` | Record an independently verified stop-only repair for one mixed-history pending position. Does not place or authorize any order or certify the account. |
 | `avanza_position_strategy_retire` | Preview or archive one exact closed-book plan and preserve its complete preimage and history. Requires independent final SELL and zero-exposure evidence. Private metadata only. |
-| `avanza_position_campaign_baseline_register` | Initialize campaign limits exactly once on named, already-reviewed positions. Preview a batch; confirm it atomically against fresh broker evidence. No orders or trading permission. |
+| `avanza_position_campaign_baseline_register` | Initialize immutable campaign limits from a fresh holding, or use `pending_review_fingerprint` to replay the original pre-sale holding and charge subsequent gross sales. Confirm atomically against fresh evidence. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
@@ -601,9 +601,9 @@ timezone-aware `decision_at` and future `next_review_at`. For example, a
 6 retained shares has 2 shares still missing; only the 2 active shares are
 broker coverage. Active plus regular-open SELLs must not exceed the target.
 Do not also submit the calibrated top-level target/core or a holding exception.
-An existing plan's live fingerprint and campaign constraints still apply;
-holding changes need their own verified transition, not a pending rebaseline.
-If BUY and SELL fills changed the holding and an intermediate stop disappeared, neither ordinary registration nor the single-SELL transition can acknowledge that drift.
+An existing plan's live fingerprint and campaign constraints still apply. A
+pending decision is not evidence that a broker fill or order change occurred;
+use the applicable native replay path below to establish the change.
 
 Neither elapsed review time nor a later stop placement clears `REPAIR_REQUIRED`.
 Only a separate review against refreshed state can record a calibrated plan;
@@ -613,13 +613,13 @@ its normal active SELL equality rule is unchanged. Check the discovered
 persisted while the account audit remains blocked. Never place an order on
 the strength of pending metadata.
 
-#### Reconciling mixed fills to a pending review
+#### Reconciling fills to a pending or covered target
 
-Use `avanza_position_strategy_reconcile_pending` only for a prior authenticated
-review of a positive holding with **zero** stop and regular-order exposure,
-no frozen campaign or sale history and no holding exception. The bridge
-refreshes the same tenant/account/book's holdings, complete native transaction
-history, and current stop, regular and fund orders. It checks signed BUY/SELL
+For an **initial** pending review, `avanza_position_strategy_reconcile_pending`
+requires a prior authenticated plan for a positive holding with zero stop and
+regular-order exposure, no frozen campaign or sale history, and no holding
+exception. The bridge refreshes holdings, complete native transaction history,
+and current stop, regular and fund orders for that tenant/account/book. It checks signed BUY/SELL
 Antal against the new holding; the reviewed position must remain open even if
 all same-day SELLs preceded BUYs. A date-only fill must be strictly after
 the prior review day; native booking midnight does not establish an execution
@@ -647,10 +647,27 @@ post-write metadata and broker readback separately. A failed readback after
 No evidence of undocumented intermediate manual stops is required or inferred.
 Optional `absent_stop_ids` bind independently recorded validity dates to
 current absence, **not** to cancellation, expiry cause, execution or sale-lot
-credit. The broker evidence does not establish suitability, approved floor or
-authority for the supplied target. A matching inventory does not make the
-pending amount protected: the plan remains `REPAIR_REQUIRED` and governance
-remains incomplete. No broker action is available through this tool.
+credit. A pending quantity is never counted as a broker stop.
+
+For an **existing mixed-history pending plan** without a campaign, use the
+same tool and arguments after a verified sale, optionally followed by
+verified rebuys. Submit `pending_protection` with the **remaining** target
+and updated core: `old target − gross SELL Antal` and `old core + BUY Antal`.
+Native fills must explain the entire live holding. Every SELL must provably
+precede every rebuy: distinct Stockholm trade dates can establish order even
+when the review is later. On the same trade date, overlapping date-only
+evidence is insufficient. A native `tradeDate` clock without an offset is
+Stockholm-local; an ambiguous or nonexistent daylight-saving time needs an
+explicit offset. Provider row order and booking midnight are not execution times.
+
+For example, start with 13 held, target 3 and core 10. After a sale of 2 and
+a later rebuy of 1, the holding is 12, the target is **1** (not 2), and
+the retained core is **11**. A positive residual above the active SELLs
+remains `REPAIR_REQUIRED`. If verified active SELLs exactly equal that
+residual, the tool can record `CALIBRATED_STOP_PROFIT_LADDER` with no pending
+gap. Overcoverage, excess sales or a lowered core are rejected. This records
+existing broker coverage; it places no order, settles no recovery lot and
+does not certify account-wide governance.
 
 #### Recording a completed stop-only repair
 
@@ -662,6 +679,8 @@ target or retained core. The previous mixed-history review may be current or
 past its review deadline. Every original stop must survive with the same identity and terms.
 Only additional reviewed active SELL stops can close the gap, and their
 combined quantity with the survivors must equal the exact reviewed target.
+Moving quotes or observation timestamps on trailing stops are not changes to
+order terms; amendments to the reviewed trigger, order or validity are.
 Open or failed orders, holding changes, substitutions, and contradictory or
 invalid pending decisions are not eligible. Completion preserves whether the
 pending decision had expired; expiry alone never counts as a repair.
@@ -710,19 +729,39 @@ Discover the `position_strategy_retire` feature on the running TUI before use.
 `avanza_position_campaign_baseline_register` takes an exact `tenant_session_id`,
 `account_id` and nonempty `items`. Each item names one `orderbook_id`, a
 `frozen_core_floor_pct` (`0.50` or `0.75`), and the decision's `approval_source_id`.
-For example, a fresh holding of 11 at `0.75` freezes 9 units and permits at most
-2 units of cumulative sales. Earlier sales remain in the immutable history but
-do not use this new allowance: they are already reflected in the baseline holding.
-Only subsequent campaign sales consume it. Neither current SELL exposure
-(including open orders) nor a pending target may exceed the new allowance.
+By default the baseline is the fresh live holding, the floor is the approved
+fraction rounded up, and the allowance is the baseline minus the floor.
+Earlier sales are already reflected in that holding and do not consume the
+new allowance. Use this default only for a genuinely new campaign.
+
+**Do not use the post-sale holding to rebase a partially sold campaign.**
+That can lower the floor and replenish spent allowance. For an eligible
+pending-plan lineage, read `original_pending_review_fingerprint` from the exact
+book's `position_strategy.positions` row in a fresh, non-compact
+`avanza_position_strategy_audit`. Pass that value as the item's
+`pending_review_fingerprint`, together with the approved fraction and genuine
+approval source. It identifies the original pending review, not a later
+review, arbitrary date or current live fingerprint.
+
+The bridge replays the complete native window from that review through
+today and compares the fills and current SELL terms to the stored evidence.
+In the 13-share example above, a 75% baseline freezes **10**, permits **3**
+sales in total, and charges **2**, leaving **1**. The later BUY raises the
+holding, not the allowance. Inspect `sale_consumed_before_history_antal` in
+the campaign and `remaining_sale_allowance_antal` on the preview item.
+Missing or changed executions, ambiguous ordering, a lower floor, or active
+plus open SELLs (or a pending target) exceeding the remainder block registration.
 
 Preview first. Inspect the computed `items` and any `rejections`; a rejected
 batch has no confirmation fingerprint and writes nothing. To accept a clean
 preview, resubmit its items in the same order with `confirm=true` and its
 `fingerprint` as `expected_fingerprint`. Confirmation refreshes holdings, stops
 and orders; a changed plan, changed exposure or new Stockholm date requires a
-new preview. `baseline_at` records the actual write time. Readback failure
-after `registry_write_committed=true` is not a rollback. A registered baseline
+new preview. Do not use the item's pending-review fingerprint as the batch
+confirmation fingerprint. For a fresh baseline `baseline_at` is the write time;
+for an anchored one it is the original checkpoint and `registered_at` is the
+write time. A failed readback after `registry_write_committed=true` is not a
+rollback. A registered baseline
 cannot be replaced; an unreviewed or stale book needs a position review first.
 Campaign status becomes `CURRENT`; all protection and other audit checks remain.
 Only private metadata changes. MCP R/W is required, not live authorization.
@@ -736,10 +775,11 @@ the exact same-account transaction has a durable raw broker source ID and the
 live holding, stop and open-order state has been refreshed. The request binds
 `transition_id`, `source_transaction_id`, `source_transaction_at`,
 `source_antal`, `pre_fingerprint`, `post_fingerprint`,
-`stop_terminal_cause`, and `evidence_source_ids`. A broker date in
-`YYYY-MM-DD` form is a date, not a fabricated execution time; a timestamp
-must include its timezone. Dry-run verifies the source and both fingerprints
-before any private metadata write.
+`stop_terminal_cause`, and `evidence_source_ids`. Supply `source_transaction_at`
+as the exact native trade date (`YYYY-MM-DD`) or a timezone-aware execution
+timestamp. Do not send a naive timestamp or turn a date into midnight.
+Stockholm-local clock interpretation applies to native replay, not this request
+field. Dry-run verifies the source and both fingerprints before any write.
 
 The bridge obtains the source itself from a full, nontruncated raw transaction
 history for the exact authenticated tenant, account and orderbook. The
@@ -765,14 +805,24 @@ sale must be provably after both the position review and the new baseline
 SELL stops must retain their identities, amounts and terms. The original
 mixed history survives alongside the charged sale.
 
-Without a campaign, a plain batch review can refresh an existing historical
-plan after purchases or order changes without recording a sale. Supply the
-exact tenant and account. The bridge verifies the full native transaction
-window after the previous review, zero SELL executions, and that all new BUY
-quantities explain the entire holding increase (or zero change). A holding
-decrease, ambiguous execution date, intervening SELL, or incomplete native
-window blocks the refresh. The resulting `exposure_review_history` keeps
-these proofs; campaign and mixed history are preserved, not rebaselined.
+For **non-sale campaign drift**, use plain `register_batch` with an explicit
+tenant and account and a complete reviewed item matching current exposure.
+If a stop disappeared without a fill, the holding must be unchanged and the
+verified execution window empty. If BUYs filled, the window must contain only
+durable BUYs and their summed Antal must equal the holding increase. Either
+way the campaign baseline, absolute floor, cumulative sale allowance and
+consumption remain unchanged. Current active plus open SELLs must fit the
+remaining allowance; any intervening SELL rejects this refresh, even if a BUY
+offsets it. Inspect the preview's `non_sale_refresh` and, after confirmation,
+`non_sale_refresh_readback_confirmed`.
+
+Without a campaign, plain registration also supports a historical plan with
+verified no-sale drift. For a plan with prior sale history but no campaign,
+mixed-history decision, or pending target, a complete signed SELL/BUY replay
+can support a fresh calibrated target: inventory must reconcile without
+possible closure/reopening and active SELL rows must match reviewed terms.
+This is `mixed_inventory_refresh`, **not** a new sale transition or sale-lot
+credit. Both refresh types retain the evidence in `exposure_review_history`.
 
 After a confirmed local registry write, the bridge fetches the same exact
 native chronology again from the saved prior anchor. A new or changed source,

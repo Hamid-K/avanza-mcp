@@ -418,9 +418,30 @@ whose payload lacks ticker and market: authenticated exact-book metadata must
 resolve them or leave them unknown, and any orderbook mismatch must fail closed.
 Do not label an unsupported market as an unsupported calendar year.
 
-`avanza_position_strategy_register_batch` retains its default dry-run and
-ordinary registry behavior. The optional `campaign_transition` path is only
-for a durable exact-account posted SELL source. The bridge independently scans
+`avanza_position_strategy_register_batch` is dry-run by default. Keep the
+following evidence paths distinct; they are not interchangeable ways to clear
+a stale fingerprint:
+
+- With a frozen campaign and no executions, only order exposure can change.
+  BUY-only replay must explain the entire holding increase. Preserve the
+  campaign, including its **absolute** floor, sale allowance and amount
+  consumed; check active plus open SELLs against the remainder.
+- Without a frozen campaign, a calibrated plan with closed sale history can
+  be refreshed after a complete mixed-inventory replay. This records the
+  executions and current reviewed stops, not campaign sale or recovery credit.
+- For an existing mixed pending decision, `reconcile_pending` deducts gross
+  sales from the original target and adds provably later rebuys to core. Only
+  actual active SELLs count as coverage; equality with the positive residual
+  target can complete protection. An ambiguous same-day SELL/BUY sequence
+  must not pass. `complete_pending` is the separate stop-only path: executions
+  must remain unchanged.
+- Anchored campaign initialization binds the original pending review, complete
+  replay and surviving stop terms. It freezes the pre-sale holding and charges
+  subsequent SELLs exactly once; a BUY never restores allowance. See
+  [Registering a position campaign baseline](operations.md#registering-a-position-campaign-baseline).
+
+The optional `campaign_transition` path is only for a durable exact-account
+posted SELL source. The bridge independently scans
 nontruncated same-account/book raw BUY+SELL history from the existing plan's
 system `updated_at` anchor (or an earlier valid source snapshot), requiring
 one later executed SELL with price and amount and no other intervening source.

@@ -479,11 +479,11 @@ For multi-session setups:
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans; optional `orderbook_id(s)` and `compact` reduce unrelated/repeated data. Fresh by default; explicit cached monitoring and instrument-only results never certify whole-account governance. |
-| `avanza_position_strategy_register_batch` | Dry-run or atomically register reviewed per-position plans and instrument-specific protection reasons against exact live account state. Material no-SELL exceptions use closed, expiring evidence; calibrated active SELL plans carry exact target and retained-core Antal; verified non-stop eligibility uses dated capability evidence. An explicit preservation flag can update semantics without rebaselining a holding-only exception. An opt-in, verified post-fill `campaign_transition` preserves the prior fingerprint, frozen campaign terms, and sale-source history. This changes only the local registry, never Avanza. |
-| `avanza_position_strategy_reconcile_pending` | Reconcile mixed BUY/SELL fills and current SELL stops for one previously held, zero-order book. Records a pending shortfall, never coverage, trading authority, or a stop’s terminal cause. |
+| `avanza_position_strategy_register_batch` | Preview or register reviewed plans against exact live exposure. For a frozen campaign, verify order changes or BUY-only fills without resetting sale limits; a new campaign SELL requires an explicit verified `campaign_transition`. Private metadata only. |
+| `avanza_position_strategy_reconcile_pending` | Reconcile native fills and current SELL stops. Record a shortfall as `REPAIR_REQUIRED`, or record calibrated protection when verified stops exactly cover an existing pending target remaining after sales and any ordered rebuys. |
 | `avanza_position_strategy_complete_pending` | Review a later stop-only repair: unchanged executions and original stops, plus the named additional active SELL stops, must match the pending target and retained core exactly. Metadata only. |
 | `avanza_position_strategy_retire` | Preview or archive one closed position’s private plan after exact final SELL, zero holding and order readback. Requires the preview fingerprint for confirmation. No orders, trade authority, or account-wide pruning. |
-| `avanza_position_campaign_baseline_register` | Preview or register immutable sale limits on existing reviewed positions. Freezes 50% or 75% of each fresh holding, rounded up; requires an approval source per book, MCP R/W and the preview fingerprint to confirm. Private metadata only. |
+| `avanza_position_campaign_baseline_register` | Initialize immutable sale limits on a reviewed position. Use fresh holdings for a new campaign, or supply `pending_review_fingerprint` to recover the pre-sale holding and charge verified sales since that decision. Preview before confirming; no orders or trade authority. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
@@ -587,24 +587,28 @@ completion. A valid acknowledged holding-only exception can therefore remain
 strictly fingerprint-incomplete while still being governance-complete, without
 silently changing its stored fingerprint.
 
-Post-fill campaign repair is a separate opt-in path. Supply
-`campaign_transition` only with a durable exact-account SELL transaction,
-its source ID and Antal, a fresh post-fill position fingerprint, and the
-reviewed prior fingerprint. The bridge scans the complete same-account,
-same-instrument raw transaction chronology from at least the day before the
-existing plan's recorded review and accepts only one durable executed SELL
-with no intervening BUY, second SELL, or same-book nontrade event. Same-day
-date-only ordering and unposted provisional sales remain
-blocked. A dry-run checks the source and proposed transition;
-a confirmed registry write appends history while retaining the original
-campaign baseline, absolute floor, cumulative sale allowance, and any existing
-approved target.
+Use `avanza_position_strategy_register_batch` with the exact tenant, account
+and reviewed live state when campaign exposure changes. If only orders or
+stops changed, native history must show no executions and the holding must
+be unchanged. If only BUYs filled, their total must explain the entire
+holding increase. Neither refresh changes the campaign baseline, frozen core
+floor, cumulative sale allowance or amount already consumed. Active and open
+SELLs must still fit the remaining allowance.
+
+To charge a new campaign sale, supply `campaign_transition` with the durable
+SELL ID, date, Antal and reviewed pre/post fingerprints. This path requires
+one independently verified SELL, not a net change hiding other fills.
+For a pending plan without a campaign, use `reconcile_pending` instead:
+subtract **gross sales** from the old target and add any verified later
+rebuys to retained core. A shortfall remains pending; exact active SELL
+coverage of the positive residual target can be recorded as calibrated.
+An ambiguous same-day SELL/BUY sequence cannot be used for this repair.
 Provisional intraday IDs, rejected/cancelled rows, duplicate sale sources,
-changed baselines, or missing source parity fail closed. A legacy row without
-an approved campaign baseline
-remains `BASELINE_UNSET`; a recorded transition does not make
-`REPAIR_REQUIRED` complete. This local metadata repair does not place an order,
-change an Avanza position, or grant live trading authority. See
+changed baselines, or missing source parity fail closed. Do not initialize a
+partially sold campaign from its smaller current holding. Use the
+[anchored baseline procedure](docs/operations.md#registering-a-position-campaign-baseline)
+to preserve the original floor and charge sales already made. A registry
+review neither places an order nor grants trading authority. See
 [Post-fill campaign transitions](docs/operations.md#post-fill-campaign-transitions).
 
 Contract revision `2026-09-12.position-protection-v2` adds three fail-closed
