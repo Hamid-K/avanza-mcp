@@ -366,14 +366,30 @@ class CorePositionStrategyMixin:
             }
             if sid in inventory:
                 raw = inventory[sid]
-                fingerprint = stoploss_strategy_fingerprint(stop_loss_mcp_dict(raw))
+                normalized = stop_loss_mcp_dict(raw)
+                fingerprint = stoploss_strategy_fingerprint(normalized)
                 if (any(entry.get(k) != value for k, value in fingerprint.items())
                         or native_quantity(nested_value(raw, "trigger", "value")) != entry["trigger_value"]
                         or native_quantity(nested_value(raw, "order", "price")) != entry["order_price"]
                         or native_quantity(nested_value(raw, "order", "volume")) != entry["volume"]):
                     raise ValueError("Native surviving stop does not match its durable reviewed fingerprint.")
+                # Raw trailing stops also contain moving quotes and broker timestamps.
+                # Bind the freshly verified active order, not its market observation.
+                order = raw["order"]
+                validity = order.get("validDays", order.get("valid_days"))
+                if ("validDays" in order and "valid_days" in order and order["validDays"] != order["valid_days"]
+                    or validity is not None and (type(validity) is not int or validity < 0)):
+                    raise ValueError("Invalid or conflicting native triggered order validity.")
+                units = [nested_value(raw, "orderbook", "currency"), nested_value(raw, "instrument", "currency"), raw.get("currency")]
+                for block, value_key, type_key in (("order", "price", "priceType"), ("trigger", "value", "valueType")):
+                    if str(nested_value(raw, block, type_key)).upper() == "MONETARY":
+                        units.append(nested_value(raw, block, value_key, "unit"))
+                if normalized["currency"] is None and any(unit not in ("", None) for unit in units):
+                    raise ValueError("Invalid or conflicting native stop currency.")
+                execution_terms = {"order_valid_days": validity, "currency": normalized["currency"]}
                 current.append({**proof, "native_source": "AVANZA_ACTIVE_STOP_AND_REGISTRY",
-                                "native_row_sha256": evidence_digest(raw)})
+                                "native_execution_terms": execution_terms,
+                                "native_row_sha256": evidence_digest({"status": "ACTIVE", **fingerprint, **execution_terms})})
             else:
                 absent.append({**proof, "native_source": "BROKER_REVIEWED_STOP_REGISTRY",
                                "native_row_sha256": evidence_digest(entry), "terminal_cause": "UNKNOWN",
