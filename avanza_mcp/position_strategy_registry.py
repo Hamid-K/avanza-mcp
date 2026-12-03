@@ -975,17 +975,16 @@ def _anchored_campaign_inventory(prior, scope, live, fingerprint, replay):
     if first > start.astimezone(stockholm).date() or last != now.astimezone(stockholm).date():
         raise ValueError("Native baseline window must span the anchor through today.")
     fills = replay.get("fills")
-    ids = _mixed_inventory(fills, scope, anchor, live, start, now, sides={"SELL"}, live_readback=True)
+    ids, sold, _ = _sale_inventory(fills, scope, anchor, live, start, now, live_readback=True)
     # Compare immutable provider row digests, not the differing chronology
     # anchors of successive reviews. No missing or previously unseen sale.
     reviewed_fills = [fill for step in prior["mixed_reconciliation_history"][1:]
                       for fill in step["verified_proof"]["fills"]]
     verified = {r["transaction_id"]: r["native_row_sha256"] for r in fills}
     if (len(reviewed_fills) != len(ids)
-        or any(r["side"] != "SELL" for r in reviewed_fills)
         or {r["transaction_id"]: r["native_row_sha256"] for r in reviewed_fills} != verified):
         raise ValueError("Native baseline replay differs from the verified post-anchor SELL history.")
-    return anchor, sum(_quantity(r["antal"], "post-anchor SELL") for r in fills)
+    return anchor, sold
 
 
 def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_archive):
@@ -1121,8 +1120,8 @@ def campaign_exposure_anchor(prior: dict) -> str:
 def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     pre, post = position_strategy_live_fingerprint(prior), position_strategy_live_fingerprint(live)
     scope = {"account_id": pre["account_id"], "orderbook_id": pre["orderbook_id"], "tenant_session_id": tenant}
-    exposure_only = prior.get("campaign") is not None and transition is None
-    expected_anchor = campaign_exposure_anchor(prior) if exposure_only else prior["updated_at"]
+    campaign_review = prior.get("campaign") is not None and transition is None
+    expected_anchor = campaign_exposure_anchor(prior) if campaign_review else prior["updated_at"]
     if (not isinstance(proof, dict) or not tenant or any(proof.get(k) != v or prior.get(k) != v for k, v in scope.items())
         or proof.get("prior_plan_sha256") != _digest(prior) or proof.get("chronology_anchor") != expected_anchor
         or proof.get("pre_fingerprint") != pre or proof.get("post_fingerprint") != post
@@ -1144,9 +1143,9 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     stockholm = ZoneInfo("Europe/Stockholm")
     if not anchor or not first <= anchor.astimezone(stockholm).date() <= last or last != now.astimezone(stockholm).date():
         raise ValueError("Native transaction window does not cover the position review through today.")
-    if exposure_only:
-        if pre["holding"] != post["holding"] or fills or prior.get("audit_exception"):
-            raise ValueError("Campaign exposure-only refresh requires unchanged holding and zero new executions.")
+    if campaign_review:
+        if any(row.get("side") != "BUY" for row in fills) or prior.get("audit_exception"):
+            raise ValueError("A campaign inventory refresh accepts no SELL; use a verified sale transition.")
         campaign = prior["campaign"]
         consumed = _campaign_consumed(campaign, prior.get("campaign_history", []))
         outstanding = _quantity(post["active_sell_volume"], "active SELL") + _quantity(post["open_sell_volume"], "open SELL")
@@ -1185,13 +1184,13 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
         if any(originals.get(row["stop_loss_id"]) != row["reviewed_stop_record"] for row in rows):
             raise ValueError("Post-sale surviving SELL rows must retain their exact prior terms.")
     reviews = prior.get("exposure_review_history", [])
-    kind = ("CAMPAIGN_EXPOSURE_ONLY" if exposure_only else "CAMPAIGN_SELL" if transition
-            else "MIXED_INVENTORY_REFRESH" if mixed_replay else "NO_SELL_REFRESH")
+    kind = (("CAMPAIGN_BUY_REFRESH" if fills else "CAMPAIGN_EXPOSURE_ONLY") if campaign_review
+            else "CAMPAIGN_SELL" if transition else "MIXED_INVENTORY_REFRESH" if mixed_replay else "NO_SELL_REFRESH")
     step = {"kind": kind, "proof": deepcopy(proof),
             "previous": reviews[-1]["fingerprint"] if reviews else None,
             "mixed_count": len(prior.get("mixed_reconciliation_history", [])),
             "campaign_count": len(prior.get("campaign_history", [])) + int(bool(transition))}
-    if exposure_only and not reviews and not step["campaign_count"] and not step["mixed_count"]:
+    if campaign_review and not reviews and not step["campaign_count"] and not step["mixed_count"]:
         # A first review can have no preceding mixed or sale history. Keep its actual
         # preimage so the history can validate the first link after a restart.
         step["prior_plan"] = deepcopy(prior)
@@ -1700,12 +1699,12 @@ def _verified_mixed_exposure(prior, scope, candidate, proof) -> tuple[set[str], 
         or not isinstance(candidate.get("pending_protection"), dict)):
         raise ValueError("Mixed reconciliation requires a pending REPAIR_REQUIRED review.")
     superseding = bool(prior.get("mixed_reconciliation_history") and prior.get("pending_protection")
-                       and pre["active_sell_count"] and post["holding"] < pre["holding"])
+                       and pre["active_sell_count"] and any(isinstance(r, dict) and r.get("side") == "SELL" for r in proof.get("fills") or []))
     if superseding and (prior.get("protection_classification") != "REPAIR_REQUIRED"
                         or _pending_review(prior["pending_protection"], prior)[0] not in {"CURRENT", "EXPIRED"}
                         or prior["mixed_reconciliation_history"][-1].get("transition_kind") == "PROTECTION_COMPLETED"):
         raise ValueError("Supersession requires an independently reviewed pending plan.")
-    if (pre == post
+    if (pre == post and not superseding
         or min(pre["holding"], post["holding"]) <= 0
         or any(pre[k] for k in _OPEN_ORDER_EXPOSURE_FIELDS) or pre["active_buy_count"]
         or pre["active_sell_count"] and not superseding
@@ -1716,23 +1715,24 @@ def _verified_mixed_exposure(prior, scope, candidate, proof) -> tuple[set[str], 
     if not decision or not anchor < decision <= datetime.now(timezone.utc):
         raise ValueError("Mixed reconciliation needs a fresh post-anchor pending decision.")
 
-    ids = _mixed_inventory(proof.get("fills"), scope, pre, post, anchor, decision,
-                           sides={"SELL"} if superseding else {"BUY", "SELL"})
+    fills = proof.get("fills")
     matched_after_sale = False
     if superseding:
+        ids, sold, bought = _sale_inventory(fills, scope, pre, post, anchor, decision)
         old = prior["pending_protection"]
         new = candidate["pending_protection"]
-        sold = sum(_quantity(row["antal"], "SELL Antal") for row in proof["fills"])
         remaining = _quantity(old["target_sell_antal"], "original target") - sold
         if remaining <= 0 or _quantity(post["active_sell_volume"], "active SELL") > remaining:
             raise ValueError("Native sales or active SELL exposure exhaust or exceed the remaining target.")
         if (_quantity(new.get("target_sell_antal"), "reviewed remaining target") != remaining
-            or _quantity(new.get("retained_core_antal"), "reviewed retained core") != _quantity(old["retained_core_antal"], "original retained core")):
-            raise ValueError("Post-sale review must preserve the original retained core and deduct every sale from the original target.")
+            or _quantity(new.get("retained_core_antal"), "reviewed retained core") != _quantity(old["retained_core_antal"], "original retained core") + bought):
+            raise ValueError("Post-sale review must deduct gross sales from the target and add rebuys only to the retained core.")
         matched_after_sale = _quantity(post["active_sell_volume"], "active SELL") == remaining
         status, issues = _pending_review(new, live, post_sale_matched=matched_after_sale)
         if status != "CURRENT":
             raise ValueError("Invalid post-sale decision: " + "; ".join(issues))
+    else:
+        ids = _mixed_inventory(fills, scope, pre, post, anchor, decision)
     previous = {r["stop_loss_id"]: r for r in _reviewed_sell_rows(prior)} if superseding else {}
     survivors = {r["stop_loss_id"]: previous[r["stop_loss_id"]] for r in proof.get("current_stops", [])
                  if isinstance(r, dict) and r.get("stop_loss_id") in previous}
@@ -1740,7 +1740,39 @@ def _verified_mixed_exposure(prior, scope, candidate, proof) -> tuple[set[str], 
     return ids, matched_after_sale
 
 
-def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, live_readback=False) -> set[str]:
+def _sale_inventory(fills, scope, pre, post, anchor, as_of, *, live_readback=False):
+    """Prove gross sales and optional subsequent rebuys, never net them against sale allowance."""
+    has_buy = isinstance(fills, list) and any(isinstance(r, dict) and r.get("side") == "BUY" for r in fills)
+    ids = _mixed_inventory(fills, scope, pre, post, anchor, as_of, sides={"BUY", "SELL"} if has_buy else {"SELL"},
+                           live_readback=live_readback, date_only_rebuy=has_buy)
+    sold = bought = Decimal(0)
+    latest_sale = earliest_buy = None
+    stockholm = ZoneInfo("Europe/Stockholm")
+    for row in fills:
+        selling = row["side"] == "SELL"
+        qty = Decimal(str(row["antal"]))
+        if selling:
+            sold += qty
+        else:
+            bought += qty
+        if has_buy:
+            stamp = row["executed_at"]
+            instant = _aware_timestamp(stamp)
+            if instant is None:
+                # Date-only rows are intervals, not a fictional execution timestamp.
+                day = date.fromisoformat(stamp)
+                instant = datetime.combine(day, datetime.max.time() if selling else datetime.min.time(), stockholm)
+            instant = instant.astimezone(timezone.utc)
+            if selling:
+                latest_sale = instant if latest_sale is None else max(latest_sale, instant)
+            else:
+                earliest_buy = instant if earliest_buy is None else min(earliest_buy, instant)
+    if has_buy and latest_sale >= earliest_buy:
+        raise ValueError("Every native sale must unambiguously precede every rebuy.")
+    return ids, sold, bought
+
+
+def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, live_readback=False, date_only_rebuy=False) -> set[str]:
     """Prove inventory parity without assigning commissions, lot credit, or intraday order."""
     if not isinstance(fills, list) or not all(isinstance(row, dict) for row in fills):
         raise ValueError("Mixed reconciliation requires durable BUY and SELL fills.")
@@ -1754,7 +1786,8 @@ def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, l
             or row.get("durable") is not True or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
             or not _native_digest(row.get("native_row_sha256"))):
             raise ValueError("Mixed fill scope or native execution evidence mismatch.")
-        day = _execution_day(row.get("executed_at"), anchor, decision, live_readback=live_readback)
+        day = _execution_day(row.get("executed_at"), anchor, decision,
+                             live_readback=live_readback or (date_only_rebuy and row["side"] == "BUY"))
         antal = _quantity(row.get("antal"), "fill Antal")
         amount = _quantity(row.get("source_amount"), "fill amount")
         price = _quantity(row.get("source_price"), "fill price")
@@ -1924,11 +1957,11 @@ def _validate_mixed_history(entry: dict[str, Any]) -> None:
                 step["proof"]["pre_fingerprint"], step["proof"]["post_fingerprint"]
             ):
                 raise ValueError("Exposure review does not match the recorded campaign sale.")
-        elif step["kind"] not in {"NO_SELL_REFRESH", "MIXED_INVENTORY_REFRESH", "CAMPAIGN_EXPOSURE_ONLY"}:
+        elif step["kind"] not in {"NO_SELL_REFRESH", "MIXED_INVENTORY_REFRESH", "CAMPAIGN_EXPOSURE_ONLY", "CAMPAIGN_BUY_REFRESH"}:
             raise ValueError("Unknown exposure review kind.")
         if not previous and not c and not m:
             prior = step.get("prior_plan")
-            if (step["kind"] != "CAMPAIGN_EXPOSURE_ONLY" or not isinstance(prior, dict)
+            if (step["kind"] not in {"CAMPAIGN_EXPOSURE_ONLY", "CAMPAIGN_BUY_REFRESH"} or not isinstance(prior, dict)
                 or prior.get("campaign") != entry.get("campaign") or _digest(prior) != step["proof"]["prior_plan_sha256"]):
                 raise ValueError("Campaign exposure review does not bind the existing baseline and plan.")
             checkpoint = position_strategy_live_fingerprint(prior)
@@ -2408,7 +2441,7 @@ class PositionStrategyRegistry:
             elif matched_after_sale:
                 step["transition_kind"] = "PROTECTION_COMPLETED"
                 step["post_sale_decision"] = deepcopy(decision)
-            elif history and prior.get("pending_protection") and prior["active_sell_count"] and entry["holding"] < prior["holding"]:
+            elif history and prior.get("pending_protection") and prior["active_sell_count"] and any(r["side"] == "SELL" for r in verified_proof["fills"]):
                 step["transition_kind"] = "PENDING_SUPERSEDED"
             token = step["fingerprint"] = _digest(step)
             if (confirm or expected_fingerprint is not None) and token != expected_fingerprint:

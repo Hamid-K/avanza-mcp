@@ -6035,6 +6035,98 @@ def test_mcp_campaign_baseline_preview_refresh_and_metadata_only_write(position_
     assert app.execute_mcp_tool(tool, args)["rejections"][0]["reason"] == "Campaign already set; baseline is immutable."
 
 
+@pytest.mark.parametrize("clock", ["2026-03-29T02:30:00.000", "2026-10-25T02:30:00.000"])
+def test_campaign_buy_refresh_rejects_nonunique_stockholm_clock(clock):
+    from avanza_mcp.core.bridge import _native_trade_datetime
+
+    with pytest.raises(ValueError, match="native UTC offset"):
+        _native_trade_datetime(clock)
+
+
+@pytest.mark.parametrize("event", ["one_buy", "two_buys", "sell", "offsetting", "mismatch", "over_allowance", "truncated", "compact_date_sell"])
+def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, event):
+    from copy import deepcopy
+    from zoneinfo import ZoneInfo
+    from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
+
+    app, broker, scope, plan, _ = position_lifecycle
+    registry = app.position_strategy_registry
+    register = "avanza_position_strategy_register_batch"
+    broker.positions[0]["volume"]["value"] = 5
+    broker.stops = [{"id": side, "status": "ACTIVE", "account": {"id": "acc-1"},
+                     "orderbook": {"id": "book", "name": "Synthetic"}, "order": {"type": side, "volume": 1}}
+                    for side in ("SELL", "BUY")]
+    app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [
+        {"stop_loss_id": s, "order_book_id": "book", "side": s, "volume": 1,
+         "strategy_intent": intent, "strategy_reason": "Independent synthetic review."}
+        for s, intent in (("SELL", "TACTICAL_HARVEST"), ("BUY", "TACTICAL_RECOVERY"))]})
+    plan.update(holding=5, active_sell_volume=1, active_sell_count=1, active_buy_volume=1, active_buy_count=1,
+                protection_classification="CALIBRATED_STOP_PROFIT_LADDER", protection_target_antal=1, retained_core_antal=4)
+    app.execute_mcp_tool(register, {**scope, "confirm": True, "items": [plan]})
+    baseline = "avanza_position_campaign_baseline_register"
+    req = {**scope, "items": [{"orderbook_id": "book", "approval_source_id": "synthetic-approval", "frozen_core_floor_pct": 0.75}]}
+    token = app.execute_mcp_tool(baseline, req)["fingerprint"]
+    app.execute_mcp_tool(baseline, {**req, "expected_fingerprint": token, "confirm": True})
+    prior = registry.lookup("acc-1", "book")
+    broker.stops.pop()
+    buy = deepcopy(broker.tx["transactions"][0])
+    native_local_time = datetime.now(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None).isoformat()
+    buy.update(transactionId="buy-1", type="BUY", tradeDate=native_local_time)
+    buy["volume"]["value"], buy["amount"]["value"] = 1, -10
+    qty = 1
+    broker.tx["transactions"] = [buy]
+    if event == "two_buys":
+        qty += 1
+        broker.tx["transactions"].append({**deepcopy(buy), "transactionId": "buy-2"})
+    elif event in ("sell", "offsetting"):
+        sale = deepcopy(buy)
+        sale.update(type="SELL", transactionId="new-sale")
+        sale["volume"]["value"], sale["amount"]["value"] = -1, 10
+        broker.tx["transactions"] = [sale, buy] if event == "offsetting" else [sale]
+        qty = 0 if event == "offsetting" else -1
+    elif event == "compact_date_sell":
+        sale = deepcopy(buy)
+        sale.update(type="SELL", transactionId="ambiguous-sale",
+                    tradeDate=datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(ZoneInfo("Europe/Stockholm")).strftime("%Y%m%d"))
+        sale["volume"]["value"], sale["amount"]["value"] = -1, 10
+        broker.tx["transactions"].append(sale)
+    elif event == "mismatch":
+        qty += 1
+    elif event == "truncated":
+        broker.tx["transactionsAfterFiltering"] = 9
+    elif event == "over_allowance":
+        broker.stops[0]["order"]["volume"] = 2
+        app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
+            "stop_loss_id": "SELL", "order_book_id": "book", "side": "SELL", "volume": 2,
+            "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Separately reviewed synthetic broker change."}]})
+    held = broker.positions[0]["volume"]["value"] = 5 + qty
+    active = broker.stops[0]["order"]["volume"]
+    plan.update(holding=held, retained_core_antal=held - active, protection_target_antal=active,
+                active_buy_volume=0, active_buy_count=0, active_sell_volume=active)
+    args = {**scope, "items": [plan]}
+    before = registry.path.read_bytes()
+    if event not in {"one_buy", "two_buys"}:
+        with pytest.raises(ValueError):
+            app.execute_mcp_tool(register, {**args, "confirm": True})
+        assert registry.path.read_bytes() == before
+        return
+    preview = app.execute_mcp_tool(register, args)
+    assert preview["items"][0]["non_sale_refresh"]["sell_count"] == 0 and registry.path.read_bytes() == before
+    result = app.execute_mcp_tool(register, {**args, "confirm": True})
+    saved = PositionStrategyRegistry(registry.path).lookup("acc-1", "book")
+    assert result["non_sale_refresh_readback_confirmed"] and not result["broker_mutation"]
+    campaign = saved["campaign"]
+    assert campaign == prior["campaign"] and saved["campaign_history"] == prior["campaign_history"]
+    assert (campaign["approved_baseline_antal"], campaign["frozen_core_floor_antal"],
+            campaign["cumulative_sale_allowance_antal"], campaign["sale_consumed_before_history_antal"]) == (5, 4, 1, 0)
+    assert (saved["holding"], saved["active_sell_volume"], saved["active_buy_volume"]) == (5 + qty, 1, 0)
+    step = saved["exposure_review_history"][-1]
+    assert step["kind"] == "CAMPAIGN_BUY_REFRESH" and step["prior_plan"] == prior
+    assert [r["transaction_id"] for r in step["proof"]["fills"]] == [f"buy-{n+1}" for n in range(qty)]
+    instant = datetime.fromisoformat(step["proof"]["fills"][0]["executed_at"])
+    assert instant.astimezone(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None).isoformat() == native_local_time
+
+
 @pytest.mark.parametrize("event", ["removed", "holding_change", "sell", "offsetting", "truncated", "overcommitted"])
 def test_campaign_exposure_refresh_after_stop_removal(position_lifecycle, event):
     from copy import deepcopy
@@ -6450,9 +6542,9 @@ def repaired_mixed_position(mixed_pending_case, monkeypatch, request):
     from copy import deepcopy
 
     app, broker, args, _ = mixed_pending_case
-    slice_terms = {"three-unit-slice": (3, 1), "four-unit-slice": (4, 2), "five-unit-slice": (5, 1)}.get(
-        getattr(request, "param", None)
-    )
+    variant = getattr(request, "param", None)
+    slice_terms = {"three-unit-slice": (3, 1), "four-unit-slice": (4, 2), "five-unit-slice": (5, 1),
+                   "dated-rebuy": (3, 1)}.get(variant)
     if slice_terms:
         broker.positions[0]["volume"]["value"] += 1
         buy = broker.tx["transactions"][0]
@@ -6461,7 +6553,8 @@ def repaired_mixed_position(mixed_pending_case, monkeypatch, request):
     now = datetime.now(timezone.utc)
     mixed = "avanza_position_strategy_reconcile_pending"
     with monkeypatch.context() as dated:
-        dated.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: (now - timedelta(seconds=40)).isoformat())
+        age = timedelta(days=4) if variant == "dated-rebuy" else timedelta(seconds=40)
+        dated.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: (now - age).isoformat())
         token = app.execute_mcp_tool(mixed, args)["fingerprint"]
         pending = app.execute_mcp_tool(mixed, {**args, "confirm": True, "expected_fingerprint": token})["position_strategy"]
     # External synthetic broker state after an independently authorized stop
@@ -6667,8 +6760,12 @@ def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_posit
 
 @pytest.mark.parametrize(("repaired_mixed_position", "event", "reason"), [
     ("three-unit-slice", "approve", None),
+    ("dated-rebuy", "dated_rebuy", None),
+    ("dated-rebuy", "same_day_unordered", "ordered"),
+    ("dated-rebuy", "reversed_days", "ordered"),
+    ("three-unit-slice", "precise_rebuy", None),
     ("three-unit-slice", "truncated", "count"),
-    ("three-unit-slice", "buy", "expected sides"),
+    ("three-unit-slice", "buy", "holding change"),
     ("three-unit-slice", "later_anchor", "original pre-sale pending"),
     ("three-unit-slice", "future_anchor", "future pre-sale"),
     ("three-unit-slice", "before_anchor", "expected sides"),
@@ -6679,6 +6776,7 @@ def test_reconcile_pending_supersedes_after_new_native_sale(repaired_mixed_posit
 ], indirect=["repaired_mixed_position"])
 def test_campaign_baseline_anchored_pending_replay(repaired_mixed_position, event, reason, monkeypatch):
     from copy import deepcopy
+    from zoneinfo import ZoneInfo
     from avanza_mcp.position_strategy_registry import position_strategy_live_fingerprint
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
 
@@ -6693,14 +6791,44 @@ def test_campaign_baseline_anchored_pending_replay(repaired_mixed_position, even
     broker.tx["transactions"] = [native]
     broker.stops.pop(0)
     broker.positions[0]["volume"]["value"] -= sold
+    rebuy_case = event in {"dated_rebuy", "same_day_unordered", "reversed_days", "precise_rebuy"}
+    if rebuy_case:
+        today = datetime.now(ZoneInfo("Europe/Stockholm")).date()
+        buy = deepcopy(native)
+        buy.update(id="ordered-rebuy", type="BUY")
+        buy["volume"]["value"], buy["amount"]["value"] = 1, -10
+        if event == "precise_rebuy":
+            local = datetime.now(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None)
+            native["tradeDate"] = (local - timedelta(seconds=2)).isoformat()
+            buy["tradeDate"] = (local - timedelta(seconds=1)).isoformat()
+        else:
+            native["tradeDate"] = (today - timedelta(days=2)).isoformat()
+            buy["tradeDate"] = (today - timedelta(days=1)).isoformat()
+            if event == "same_day_unordered":
+                buy["tradeDate"] = native["tradeDate"]
+            elif event == "reversed_days":
+                native["tradeDate"], buy["tradeDate"] = buy["tradeDate"], native["tradeDate"]
+        broker.tx["transactions"].insert(0, buy)  # Provider order is not execution order.
+        broker.positions[0]["volume"]["value"] += 1
     remaining = original_decision["target_sell_antal"] - sold
     new_decision = {**original_decision, "decision_at": datetime.now(timezone.utc).isoformat(),
                     "target_sell_antal": remaining, "evidence_source_ids": [native["id"], "synthetic-baseline-review"]}
+    if rebuy_case:
+        new_decision["retained_core_antal"] += 1
+        new_decision["evidence_source_ids"].append(buy["id"])
     reviewed = {**scope, "orderbook_id": "book", "pending_protection": new_decision,
                 "protection_reason": "Verified remaining synthetic slice.", "next_gate": "Review only."}
     reconcile = "avanza_position_strategy_reconcile_pending"
+    if event in {"same_day_unordered", "reversed_days"}:
+        before = registry.path.read_bytes()
+        with pytest.raises(ValueError, match="unambiguously precede"):
+            app.execute_mcp_tool(reconcile, reviewed)
+        assert registry.path.read_bytes() == before
+        return
     token = app.execute_mcp_tool(reconcile, reviewed)["fingerprint"]
     saved = app.execute_mcp_tool(reconcile, {**reviewed, "expected_fingerprint": token, "confirm": True})["position_strategy"]
+    if rebuy_case:
+        assert (saved["holding"], saved["protection_target_antal"], saved["retained_core_antal"]) == (12, 1, 11)
     audit = app.execute_mcp_tool("avanza_position_strategy_audit", {**scope, "orderbook_id": "book", "compact": False})
     anchor = audit["position_strategy"]["positions"][0]["original_pending_review_fingerprint"]
     assert anchor == original["mixed_reconciliation_history"][0]["fingerprint"]
@@ -6740,12 +6868,12 @@ def test_campaign_baseline_anchored_pending_replay(repaired_mixed_position, even
         assert registry.path.read_bytes() == before
         return
     fresh = app.execute_mcp_tool(tool, {**scope, "items": [item]})["items"][0]["campaign"]
-    assert fresh["approved_baseline_antal"] == 11 and fresh["sale_consumed_before_history_antal"] == 0
+    assert fresh["approved_baseline_antal"] == saved["holding"] and fresh["sale_consumed_before_history_antal"] == 0
     terms = preview["items"][0]["campaign"]
     assert (terms["approved_baseline_antal"], terms["frozen_core_floor_antal"], terms["cumulative_sale_allowance_antal"],
             terms["sale_consumed_before_history_antal"], preview["items"][0]["remaining_sale_allowance_antal"]) == (13, 10, 3, 2, 1)
     assert terms["baseline_at"] == original["updated_at"] and terms["pending_review_fingerprint"] == anchor
-    assert [r["transaction_id"] for r in terms["baseline_replay"]["fills"]] == [native["id"]]
+    assert {r["transaction_id"] for r in terms["baseline_replay"]["fills"]} == ({native["id"], buy["id"]} if rebuy_case else {native["id"]})
     # Even identical quantity and date cannot substitute different execution economics on confirm.
     native["priceInTransactionCurrency"]["value"] += 1
     confirm = {**request, "confirm": True, "expected_fingerprint": preview["fingerprint"]}
@@ -6776,9 +6904,9 @@ def test_campaign_baseline_anchored_pending_replay(repaired_mixed_position, even
         remaining_sale.update(id="separate-later-sale", tradeDate=datetime.now(timezone.utc).isoformat())
         remaining_sale["volume"]["value"], remaining_sale["amount"]["value"] = -next_sale, 10 * next_sale
         broker.tx["transactions"] = [remaining_sale]
-        broker.positions[0]["volume"]["value"] = 11 - next_sale
+        broker.positions[0]["volume"]["value"] = saved["holding"] - next_sale
         pre = position_strategy_live_fingerprint(stored)
-        post = {**pre, "holding": 11 - next_sale, "active_sell_volume": 0, "active_sell_count": 0}
+        post = {**pre, "holding": saved["holding"] - next_sale, "active_sell_volume": 0, "active_sell_count": 0}
         transition = {"transition_id": "separate-later-step", "source_transaction_id": remaining_sale["id"],
                       "source_transaction_at": remaining_sale["tradeDate"], "source_antal": next_sale,
                       "pre_fingerprint": pre, "post_fingerprint": post, "stop_terminal_cause": "UNKNOWN",

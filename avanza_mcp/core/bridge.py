@@ -137,6 +137,20 @@ from avanza_mcp.utils import (
 COURTAGE_MUTATION_LOCK = threading.RLock()
 
 
+def _native_trade_datetime(stamp: str) -> datetime:
+    """Avanza native tradeDate clocks without an offset are Stockholm-local, not UTC."""
+    if len(stamp) < 13 or stamp[10] not in ("T", " ") or not stamp[11:13].isdigit():
+        raise ValueError("Native execution timestamp requires a dated clock, not an implied midnight.")
+    parsed = datetime.fromisoformat(stamp)
+    if parsed.tzinfo is not None:
+        return parsed
+    stockholm = ZoneInfo("Europe/Stockholm")
+    local = parsed.replace(tzinfo=stockholm)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError("Nonexistent or ambiguous Stockholm execution time; a native UTC offset is required.")
+    return local
+
+
 def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str | None:
     """Recognize only dated, posted allowlisted cash; absence of a book is not proof.
 
@@ -264,13 +278,13 @@ class CoreBridgeMixin:
             "source_price": transaction_price(raw), "source_amount": transaction_amount(raw),
         }
 
-    def verified_position_review(self, avanza, scope, prior, *, campaign_exposure_only=False):
+    def verified_position_review(self, avanza, scope, prior, *, campaign_review=False):
         """Bound a fresh native window to the reviewed holding; never infer no sales from a net delta."""
         book, account = scope["orderbook_id"], scope["account_id"]
         inventory, chronology = {}, {}
         state = self.exact_position_exposure(avanza, account, {book}, require_funds=True, stop_inventory=inventory)[book]
         rows, _, anchor = self._reviewed_plan_chronology(avanza, account, book, prior, native_evidence=chronology)
-        if campaign_exposure_only:
+        if campaign_review:
             anchor = campaign_exposure_anchor(prior)
         fills, prior_ids = self._post_review_fills(rows, scope, anchor)
         if (prior.get("campaign") is None and prior.get("campaign_history")
@@ -307,8 +321,8 @@ class CoreBridgeMixin:
                     raise ValueError("Date-only execution on the review day cannot establish pre/post order.")
                 earlier = day < start.astimezone(stockholm).date()
             else:
-                executed = datetime.fromisoformat(stamp)
-                if executed.tzinfo is None or executed == start:
+                executed = _native_trade_datetime(stamp)
+                if executed == start:
                     raise ValueError("Ambiguous execution timestamp at the position review boundary.")
                 earlier = executed < start
             if earlier:
@@ -494,6 +508,11 @@ class CoreBridgeMixin:
         executed_at = transaction_trade_date(raw)
         if mixed and not raw.get("tradeDate"):
             raise ValueError("Mixed reconciliation requires a native tradeDate; booking time cannot substitute.")
+        if mixed and len(executed_at) > 10:
+            if datetime.fromisoformat(executed_at).tzinfo is None:
+                # Preserve the exact native spelling of already-aware timestamps so
+                # immutable historical proofs still replay (e.g. Z, millisecond precision).
+                executed_at = _native_trade_datetime(executed_at).isoformat()
         if len(executed_at) == 10:
             broker_day = date.fromisoformat(executed_at)
             prior_day = datetime.fromisoformat(anchor).astimezone(ZoneInfo("Europe/Stockholm")).date()
@@ -2523,7 +2542,7 @@ class CoreBridgeMixin:
                 if mixed_sale or refresh_inventory:
                     exact_scope = {**self.require_exact_position_scope(arguments), "orderbook_id": orderbook_id}
                     proof = self.verified_position_review(
-                        avanza, exact_scope, prior_entry, campaign_exposure_only=refresh_inventory and has_campaign,
+                        avanza, exact_scope, prior_entry, campaign_review=refresh_inventory and has_campaign,
                     )
                     if proof["post_fingerprint"] != actual_fingerprint:
                         raise ValueError("Native exposure changed during the position review.")
@@ -2666,7 +2685,7 @@ class CoreBridgeMixin:
                     recorded = self.position_strategy_registry.lookup(account_id, book)
                     registry_ok = bool(recorded and recorded.get("exposure_review_history")
                                        and recorded["exposure_review_history"][-1]["proof"] == proof)
-                    broker_ok = self.verified_position_review(avanza, scope, prior, campaign_exposure_only=prior.get("campaign") is not None) == proof
+                    broker_ok = self.verified_position_review(avanza, scope, prior, campaign_review=prior.get("campaign") is not None) == proof
                     refresh_readback.append({"orderbook_id": book, "sell_count": proof["sell_count"], "confirmed": registry_ok and broker_ok})
                 except Exception as exc:
                     refresh_readback.append({"orderbook_id": book, "sell_count": proof["sell_count"], "confirmed": False, "readback_error": str(exc)})

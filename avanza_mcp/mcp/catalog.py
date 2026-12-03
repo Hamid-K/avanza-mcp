@@ -1186,7 +1186,7 @@ MCP_TOOLS = [
                         "approval_source_id": {"type": "string", "minLength": 1},
                         "pending_review_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$",
                             "description": "Optional original_pending_review_fingerprint from the exact position audit. "
-                                           "Use the pre-sale holding and consume all verified post-anchor sales; no post-anchor BUY is allowed."},
+                                           "Use the pre-sale holding and charge gross verified sales. Later ordered rebuys raise holdings, not allowance."},
                     },
                     "required": ["orderbook_id", "frozen_core_floor_pct", "approval_source_id"],
                     "additionalProperties": False,
