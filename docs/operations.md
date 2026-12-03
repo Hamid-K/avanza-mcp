@@ -816,6 +816,15 @@ remaining allowance; any intervening SELL rejects this refresh, even if a BUY
 offsets it. Inspect the preview's `non_sale_refresh` and, after confirmation,
 `non_sale_refresh_readback_confirmed`.
 
+For a BUY-only campaign refresh, a posted execution can have just a date on
+the checkpoint’s Stockholm day. It counts only if **all** same-book executions
+that day are date-only BUYs and the full native window proves that the verified
+checkpoint holding plus every such BUY and every later BUY equals the live
+holding exactly. No subset may be selected. A SELL, a mixture of dated and
+timed rows on the checkpoint day, or an unexplained difference blocks the
+refresh. The proof preserves the date; it does not invent an execution time
+or use the booking timestamp or provider row order.
+
 Without a campaign, plain registration also supports a historical plan with
 verified no-sale drift. For a plan with prior sale history but no campaign,
 mixed-history decision, or pending target, a complete signed SELL/BUY replay

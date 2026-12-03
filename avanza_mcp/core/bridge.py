@@ -5,6 +5,7 @@ import threading
 import time
 import webbrowser
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -284,9 +285,15 @@ class CoreBridgeMixin:
         inventory, chronology = {}, {}
         state = self.exact_position_exposure(avanza, account, {book}, require_funds=True, stop_inventory=inventory)[book]
         rows, _, anchor = self._reviewed_plan_chronology(avanza, account, book, prior, native_evidence=chronology)
+        inventories = None
         if campaign_review:
             anchor = campaign_exposure_anchor(prior)
-        fills, prior_ids = self._post_review_fills(rows, scope, anchor)
+            checkpoint = (prior["campaign"]["approved_baseline_antal"] if anchor == prior["campaign"]["baseline_at"]
+                          else prior["holding"])
+            if checkpoint != prior["holding"]:
+                raise ValueError("Campaign checkpoint holding conflicts with the reviewed plan.")
+            inventories = checkpoint, state["holding"]
+        fills, prior_ids = self._post_review_fills(rows, scope, anchor, buy_inventory=inventories)
         if (prior.get("campaign") is None and prior.get("campaign_history")
             and {r["side"] for r in fills} == {"BUY", "SELL"}):
             # Compare the new calibrated rows to current durable SELL metadata.
@@ -305,10 +312,13 @@ class CoreBridgeMixin:
                 "pre_fingerprint": position_strategy_live_fingerprint(prior),
                 "post_fingerprint": position_strategy_live_fingerprint(state), "current_stops": stops}
 
-    def _post_review_fills(self, rows, scope, anchor):
-        """Classify native fills against an exact reviewed checkpoint, never by net holding."""
+    def _post_review_fills(self, rows, scope, anchor, *, buy_inventory=None):
+        """Classify native fills; only campaign BUYs can use exact inventory instead of clock precision."""
         start = datetime.fromisoformat(anchor)
         stockholm = ZoneInfo("Europe/Stockholm")
+        anchor_day = start.astimezone(stockholm).date()
+        dated_buys = []
+        timed_anchor_day = False
         fills = []
         prior_ids = []
         for raw in rows:
@@ -317,11 +327,16 @@ class CoreBridgeMixin:
                 raise ValueError("A native execution lacks an unambiguous broker tradeDate.")
             if len(stamp) == 10:
                 day = date.fromisoformat(stamp)
-                if day == start.astimezone(stockholm).date():
-                    raise ValueError("Date-only execution on the review day cannot establish pre/post order.")
-                earlier = day < start.astimezone(stockholm).date()
+                if day == anchor_day:
+                    if buy_inventory is None or raw.get("type") != "BUY" or stamp != anchor_day.isoformat():
+                        raise ValueError("Date-only execution on the review day cannot establish pre/post order.")
+                    dated_buys.append(raw)
+                    continue
+                earlier = day < anchor_day
             else:
                 executed = _native_trade_datetime(stamp)
+                if executed.astimezone(stockholm).date() == anchor_day:
+                    timed_anchor_day = True
                 if executed == start:
                     raise ValueError("Ambiguous execution timestamp at the position review boundary.")
                 earlier = executed < start
@@ -329,6 +344,16 @@ class CoreBridgeMixin:
                 prior_ids.append(native_id("transaction ID", raw.get("transactionId"), raw.get("id")))
             else:
                 fills.append(self._verified_fill(raw, anchor, scope, mixed=True))
+        if dated_buys:
+            if timed_anchor_day or any(row["side"] != "BUY" for row in fills):
+                raise ValueError("Anchor-day inference requires exclusively date-only BUYs on that day and no later SELL.")
+            for raw in dated_buys:
+                row = self._verified_fill(raw, anchor, scope, mixed=True, anchor_day_buy_candidate=True)
+                row["chronology_basis"] = "COMPLETE_BUY_INVENTORY_PARITY"
+                fills.append(row)
+            held, live = (Decimal(str(q)) for q in buy_inventory)
+            if held <= 0 or held + sum(Decimal(str(r["antal"])) for r in fills) != live:
+                raise ValueError("All anchor-day BUYs plus later BUYs must explain the exact holding increase.")
         fills.sort(key=lambda r: (r["executed_at"], r["transaction_id"]))
         return fills, prior_ids
 
@@ -495,7 +520,7 @@ class CoreBridgeMixin:
             intervening.append(raw)
         return intervening, excluded_cash_source_ids, recorded_at
 
-    def _verified_fill(self, raw, anchor, scope, *, mixed=False):
+    def _verified_fill(self, raw, anchor, scope, *, mixed=False, anchor_day_buy_candidate=False):
         side = raw.get("type")
         allowed = {"BUY", "SELL"} if mixed else {"SELL"}
         if side not in allowed or any(raw.get(key) not in (None, "", side) for key in ("side", "transactionType")):
@@ -516,7 +541,7 @@ class CoreBridgeMixin:
         if len(executed_at) == 10:
             broker_day = date.fromisoformat(executed_at)
             prior_day = datetime.fromisoformat(anchor).astimezone(ZoneInfo("Europe/Stockholm")).date()
-            if broker_day <= prior_day:
+            if broker_day < prior_day or broker_day == prior_day and not (anchor_day_buy_candidate and side == "BUY"):
                 raise ValueError("Same-day date-only execution cannot prove execution after the plan review.")
         amount = native_quantity(raw.get("amount"))
         price_field = "priceInTransactionCurrency" if raw.get("priceInTransactionCurrency") is not None else "priceInTradedCurrency"

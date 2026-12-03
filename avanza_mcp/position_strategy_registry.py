@@ -1144,6 +1144,9 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     if not anchor or not first <= anchor.astimezone(stockholm).date() <= last or last != now.astimezone(stockholm).date():
         raise ValueError("Native transaction window does not cover the position review through today.")
     if campaign_review:
+        if (expected_anchor == prior["campaign"].get("baseline_at")
+            and prior["campaign"]["approved_baseline_antal"] != pre["holding"]):
+            raise ValueError("Campaign checkpoint holding conflicts with the reviewed plan.")
         if any(row.get("side") != "BUY" for row in fills) or prior.get("audit_exception"):
             raise ValueError("A campaign inventory refresh accepts no SELL; use a verified sale transition.")
         campaign = prior["campaign"]
@@ -1162,7 +1165,7 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
             raise ValueError("Mixed inventory refresh requires closed sale history and an exact calibrated SELL plan.")
         _mixed_inventory(fills, scope, pre, post, anchor, now, live_readback=True)
     else:
-        _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side)
+        _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side, campaign_review=campaign_review)
     rows = proof.get("current_stops")
     if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
         or len({row.get("stop_loss_id") for row in rows}) != len(rows)
@@ -1198,10 +1201,13 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     return step
 
 
-def _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side):
+def _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side, *, campaign_review):
     """Prove an unchanged/BUY-only inventory or a single approved campaign SELL."""
     ids = set()
     total = Decimal(0)
+    inferred = any("chronology_basis" in row for row in fills)
+    stockholm = ZoneInfo("Europe/Stockholm")
+    anchor_day = anchor.astimezone(stockholm).date()
     for row in fills:
         source_id = row.get("transaction_id")
         if (not isinstance(source_id, str) or not source_id.strip() or source_id in ids
@@ -1209,7 +1215,15 @@ def _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition,
             or any(row.get(k) != v for k, v in scope.items()) or not _native_digest(row.get("native_row_sha256"))
             or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"):
             raise ValueError(f"Native review requires only exact, distinct, durable {side} executions.")
-        _execution_day(row.get("executed_at"), anchor, now, live_readback=True)
+        if "chronology_basis" in row:
+            if (not campaign_review or side != "BUY" or row["chronology_basis"] != "COMPLETE_BUY_INVENTORY_PARITY"
+                or row.get("executed_at") != anchor_day.isoformat() or anchor > now
+                or _quantity(pre["holding"], "reviewed holding") <= 0):
+                raise ValueError("Unverified anchor-day inventory inference.")
+        else:
+            day = _execution_day(row.get("executed_at"), anchor, now, live_readback=True)
+            if inferred and day == anchor_day:
+                raise ValueError("A timed fill cannot share the anchor day with an inferred date-only BUY.")
         quantity = _quantity(row.get("antal"), "native fill Antal")
         if quantity <= 0 or row.get("signed_antal") != (row["antal"] if side == "BUY" else -row["antal"]):
             raise ValueError("Native signed inventory mismatch.")

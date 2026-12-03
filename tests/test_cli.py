@@ -6043,13 +6043,29 @@ def test_campaign_buy_refresh_rejects_nonunique_stockholm_clock(clock):
         _native_trade_datetime(clock)
 
 
-@pytest.mark.parametrize("event", ["one_buy", "two_buys", "sell", "offsetting", "mismatch", "over_allowance", "truncated", "compact_date_sell"])
-def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, event):
+@pytest.mark.parametrize("event", ["one_buy", "two_buys", "sell", "offsetting", "mismatch", "over_allowance", "truncated", "compact_date_sell",
+                                   "anchor_buy", "anchor_multiple", "anchor_partial", "anchor_mixed", "anchor_sell",
+                                   "anchor_timed_mix", "anchor_truncated", "anchor_plus_later"])
+def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, event, monkeypatch):
     from copy import deepcopy
     from zoneinfo import ZoneInfo
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
 
     app, broker, scope, plan, _ = position_lifecycle
+    clock = datetime
+    stockholm = ZoneInfo("Europe/Stockholm")
+    if event == "anchor_plus_later":
+        # A broker-verified baseline on an earlier day, followed by a later review.
+        class ReviewClock(datetime):
+            instant = datetime.now(timezone.utc) - timedelta(days=2)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz)
+
+        clock = ReviewClock
+        monkeypatch.setattr("avanza_mcp.position_strategy_registry.datetime", clock)
+        monkeypatch.setattr("avanza_mcp.core.bridge.datetime", clock)
     registry = app.position_strategy_registry
     register = "avanza_position_strategy_register_batch"
     broker.positions[0]["volume"]["value"] = 5
@@ -6068,6 +6084,8 @@ def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, eve
     token = app.execute_mcp_tool(baseline, req)["fingerprint"]
     app.execute_mcp_tool(baseline, {**req, "expected_fingerprint": token, "confirm": True})
     prior = registry.lookup("acc-1", "book")
+    if event == "anchor_plus_later":
+        clock.instant = datetime.now(timezone.utc)
     broker.stops.pop()
     buy = deepcopy(broker.tx["transactions"][0])
     native_local_time = datetime.now(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None).isoformat()
@@ -6099,13 +6117,36 @@ def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, eve
         app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
             "stop_loss_id": "SELL", "order_book_id": "book", "side": "SELL", "volume": 2,
             "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Separately reviewed synthetic broker change."}]})
+    anchor_day = datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(stockholm).date()
+    if event.startswith("anchor_"):
+        buy["tradeDate"] = anchor_day.isoformat()
+        if event == "anchor_truncated":
+            broker.tx["transactionsAfterFiltering"] = 2
+        elif event == "anchor_sell":
+            buy.update(type="SELL")
+            buy["volume"]["value"], buy["amount"]["value"] = -1, 10
+        elif event != "anchor_buy":
+            extra = {**deepcopy(buy), "transactionId": "buy-2"}
+            broker.tx["transactions"].insert(0, extra)
+            if event == "anchor_multiple":
+                qty = 2
+            elif event == "anchor_plus_later":
+                extra["tradeDate"] = (anchor_day + timedelta(days=1)).isoformat()
+                qty = 2
+            elif event == "anchor_timed_mix":
+                extra["tradeDate"] = native_local_time
+                qty = 2
+            elif event == "anchor_mixed":
+                extra.update(type="SELL")
+                extra["volume"]["value"], extra["amount"]["value"] = -1, 10
+                qty = 0
     held = broker.positions[0]["volume"]["value"] = 5 + qty
     active = broker.stops[0]["order"]["volume"]
     plan.update(holding=held, retained_core_antal=held - active, protection_target_antal=active,
                 active_buy_volume=0, active_buy_count=0, active_sell_volume=active)
     args = {**scope, "items": [plan]}
     before = registry.path.read_bytes()
-    if event not in {"one_buy", "two_buys"}:
+    if event not in {"one_buy", "two_buys", "anchor_buy", "anchor_multiple", "anchor_plus_later"}:
         with pytest.raises(ValueError):
             app.execute_mcp_tool(register, {**args, "confirm": True})
         assert registry.path.read_bytes() == before
@@ -6123,8 +6164,14 @@ def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, eve
     step = saved["exposure_review_history"][-1]
     assert step["kind"] == "CAMPAIGN_BUY_REFRESH" and step["prior_plan"] == prior
     assert [r["transaction_id"] for r in step["proof"]["fills"]] == [f"buy-{n+1}" for n in range(qty)]
-    instant = datetime.fromisoformat(step["proof"]["fills"][0]["executed_at"])
-    assert instant.astimezone(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None).isoformat() == native_local_time
+    fills = step["proof"]["fills"]
+    if event.startswith("anchor_"):
+        inferred = [r for r in fills if r.get("chronology_basis") == "COMPLETE_BUY_INVENTORY_PARITY"]
+        assert [r["transaction_id"] for r in inferred] == (["buy-1", "buy-2"] if event == "anchor_multiple" else ["buy-1"])
+        assert all(r["executed_at"] == anchor_day.isoformat() for r in inferred)
+    else:
+        instant = datetime.fromisoformat(fills[0]["executed_at"])
+        assert instant.astimezone(stockholm).replace(tzinfo=None).isoformat() == native_local_time
 
 
 @pytest.mark.parametrize("event", ["removed", "holding_change", "sell", "offsetting", "truncated", "overcommitted"])
