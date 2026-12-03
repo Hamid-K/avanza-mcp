@@ -75,6 +75,7 @@ from avanza_mcp.paper import (
 from avanza_mcp.position_strategy_registry import (
     build_event_protection_screen,
     campaign_exposure_anchor,
+    campaign_pending_anchor,
     position_strategy_live_fingerprint,
 )
 from avanza_mcp.records import (
@@ -2252,6 +2253,26 @@ class CoreBridgeMixin:
                         states[native_book_id(raw)]["active_sell_rows"].append({
                             "stop_loss_id": sid, "antal": fp["volume"], "broker_fingerprint": fp,
                         })
+                for item in items:
+                    if "pending_review_fingerprint" not in item:
+                        continue
+                    book = item["orderbook_id"]
+                    exact = {**scope, "orderbook_id": book}
+                    key = item["pending_review_fingerprint"]
+                    try:
+                        anchor = campaign_pending_anchor(self.position_strategy_registry.lookup(account_id, book), key, exact)
+                        current_stops, _ = self.mixed_stop_evidence(exact, inventory, [])
+                        chronology = {}
+                        rows, _, stamp = self._reviewed_plan_chronology(avanza, account_id, book, anchor, native_evidence=chronology)
+                        fills, earlier = self._post_review_fills(rows, exact, stamp)
+                        states[book]["baseline_replay"] = {
+                            **exact, "pending_review_fingerprint": key, "chronology_anchor": stamp, "fills": fills,
+                            "chronology_complete": True,
+                            "current_stops": current_stops,
+                            "excluded_pre_review_ids": sorted(earlier), "native_chronology": chronology,
+                        }
+                    except ValueError as exc:
+                        states[book]["baseline_replay_error"] = str(exc)
                 return states
 
             states = capture_baselines()

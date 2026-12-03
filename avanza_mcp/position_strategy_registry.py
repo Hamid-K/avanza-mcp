@@ -936,6 +936,58 @@ def _campaign_consumed(campaign: dict, history: list) -> Decimal:
     return consumed
 
 
+def campaign_pending_anchor(prior, fingerprint, scope):
+    """Resolve the original pending plan from the immutable preimage of its next review."""
+    history = prior.get("mixed_reconciliation_history", []) if isinstance(prior, dict) else []
+    if (not _native_digest(fingerprint) or len(history) < 2 or history[0]["fingerprint"] != fingerprint
+        or any(prior.get(k) != v for k, v in scope.items())):
+        raise ValueError("Anchor must name the original pre-sale pending review for this exact position.")
+    anchor = history[1]["prior_plan"]
+    reviewed = history[0]["reviewed_plan"]
+    stamp = _aware_timestamp(anchor.get("updated_at"))
+    if (any(anchor.get(k) != v for k, v in scope.items()) or not stamp or stamp > datetime.now(timezone.utc)
+        or anchor.get("protection_classification") != "REPAIR_REQUIRED" or anchor.get("campaign") is not None
+        or anchor.get("campaign_history") or prior.get("campaign_history")
+        or {k: v for k, v in anchor.items() if k != "updated_at"} != reviewed
+        or not isinstance(anchor.get("pending_protection"), dict)):
+        raise ValueError("Missing, changed or future pre-sale pending anchor.")
+    return anchor
+
+
+def _anchored_campaign_inventory(prior, scope, live, fingerprint, replay):
+    anchor = campaign_pending_anchor(prior, fingerprint, scope)
+    if (not isinstance(replay, dict) or replay.get("chronology_anchor") != anchor["updated_at"]
+        or replay.get("chronology_complete") is not True or replay.get("pending_review_fingerprint") != fingerprint
+        or any(replay.get(k) != v for k, v in scope.items())):
+        raise ValueError("Fresh native baseline replay is missing or belongs to a different anchor.")
+    reviewed_stops = _reviewed_sell_rows(prior)
+    if (replay.get("current_stops") != reviewed_stops or len(reviewed_stops) != live["active_sell_count"]
+        or any("native_execution_terms" not in row for row in reviewed_stops)):
+        raise ValueError("Current SELL stop identity or execution terms differ from the latest reviewed evidence.")
+    start = _aware_timestamp(anchor["updated_at"])
+    now = datetime.now(timezone.utc)
+    try:
+        window = replay["native_chronology"]["date_range"]
+        first, last = (date.fromisoformat(window[k]) for k in ("from", "to"))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Missing or invalid bounded native baseline window.") from None
+    stockholm = ZoneInfo("Europe/Stockholm")
+    if first > start.astimezone(stockholm).date() or last != now.astimezone(stockholm).date():
+        raise ValueError("Native baseline window must span the anchor through today.")
+    fills = replay.get("fills")
+    ids = _mixed_inventory(fills, scope, anchor, live, start, now, sides={"SELL"}, live_readback=True)
+    # Compare immutable provider row digests, not the differing chronology
+    # anchors of successive reviews. No missing or previously unseen sale.
+    reviewed_fills = [fill for step in prior["mixed_reconciliation_history"][1:]
+                      for fill in step["verified_proof"]["fills"]]
+    verified = {r["transaction_id"]: r["native_row_sha256"] for r in fills}
+    if (len(reviewed_fills) != len(ids)
+        or any(r["side"] != "SELL" for r in reviewed_fills)
+        or {r["transaction_id"]: r["native_row_sha256"] for r in reviewed_fills} != verified):
+        raise ValueError("Native baseline replay differs from the verified post-anchor SELL history.")
+    return anchor, sum(_quantity(r["antal"], "post-anchor SELL") for r in fills)
+
+
 def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_archive):
     """Derive, never accept, a campaign's frozen quantities from the reviewed live state."""
     if not isinstance(prior, dict):
@@ -947,8 +999,9 @@ def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_ar
         raise ValueError("Existing position plan is incomplete or undated.")
     if prior.get("campaign") is not None:
         raise ValueError("Campaign already set; baseline is immutable.")
-    if set(item) != {"orderbook_id", "frozen_core_floor_pct", "approval_source_id"}:
-        raise ValueError("Supply only orderbook_id, frozen_core_floor_pct and approval_source_id.")
+    required = {"orderbook_id", "frozen_core_floor_pct", "approval_source_id"}
+    if not required <= set(item) <= required | {"pending_review_fingerprint"}:
+        raise ValueError("Supply only baseline terms and an optional pending_review_fingerprint.")
     pct = item["frozen_core_floor_pct"]
     approval = item["approval_source_id"]
     if type(pct) not in (int, float) or pct not in (0.50, 0.75):
@@ -966,8 +1019,23 @@ def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_ar
     held = _quantity(live["holding"], "holding")
     if not held:
         raise ValueError("Baseline holding must be positive.")
+    charged = Decimal(0)
+    anchor_terms = {}
+    if "pending_review_fingerprint" in item:
+        if live.get("baseline_replay_error"):
+            raise ValueError(live["baseline_replay_error"])
+        key = item["pending_review_fingerprint"]
+        anchor, charged = _anchored_campaign_inventory(prior, scope, live, key, live.get("baseline_replay"))
+        held = _quantity(anchor["holding"], "anchor holding")
+        anchor_terms = {"pending_review_fingerprint": key, "baseline_at": anchor["updated_at"], "registered_at": baseline_at,
+                        "baseline_replay": deepcopy(live["baseline_replay"])}
     floor = math.ceil(held * Decimal(str(pct)))
     allowance = held - floor
+    if anchor_terms and floor < _quantity(anchor["pending_protection"]["retained_core_antal"], "reviewed original floor"):
+        raise ValueError("Anchored baseline cannot lower the original retained core.")
+    if charged > allowance:
+        raise ValueError("Post-anchor SELLs exceed the cumulative sale allowance.")
+    remaining = allowance - charged
     if allowance < 0:
         raise ValueError("Rounded core floor exceeds the fresh holding.")
     history = prior.get("campaign_history", [])
@@ -982,23 +1050,23 @@ def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_ar
         if not sold:
             raise ValueError("Historical sale Antal must be positive.")
         consumed += sold
-    if _quantity(live["active_sell_volume"], "active SELL") + _quantity(live["open_sell_volume"], "open SELL") > allowance:
+    if _quantity(live["active_sell_volume"], "active SELL") + _quantity(live["open_sell_volume"], "open SELL") > remaining:
         raise ValueError("Active and open SELL exposure exceeds the remaining sale allowance.")
     pending = prior.get("pending_protection")
     if pending is not None:
         if _pending_review(pending, live)[0] != "CURRENT":
             raise ValueError("Pending protection must be current before baseline approval.")
-        if _quantity(pending["target_sell_antal"], "pending target") > allowance:
+        if _quantity(pending["target_sell_antal"], "pending target") > remaining:
             raise ValueError("Pending protection target exceeds the remaining sale allowance.")
     campaign = {
-        "campaign_id": _digest([scope, prior["recorded_at"], last_archive, baseline_day]),
-        "approved_baseline_antal": live["holding"], "frozen_core_floor_pct": pct,
+        "campaign_id": _digest([scope, prior["recorded_at"], last_archive, item.get("pending_review_fingerprint") or baseline_day]),
+        "approved_baseline_antal": float(held), "frozen_core_floor_pct": pct,
         "frozen_core_floor_antal": floor, "cumulative_sale_allowance_antal": float(allowance),
         # These sales are already reflected in today's holding. Bind the prefix so it
         # cannot later be truncated/replaced to manufacture additional allowance.
         "baseline_history_offset": len(history), "baseline_history_fingerprint": _digest(history),
-        "sale_consumed_before_history_antal": 0, "approval_source_id": approval.strip(),
-        "baseline_at": baseline_at,
+        "sale_consumed_before_history_antal": float(charged), "approval_source_id": approval.strip(),
+        "baseline_at": baseline_at, **anchor_terms,
     }
     return _validated_existing_campaign(campaign), float(consumed)
 
@@ -2175,6 +2243,10 @@ class PositionStrategyRegistry:
                     rejected.append({"index": index, "orderbook_id": book, "reason": str(exc)})
                     continue
                 rows.append({"orderbook_id": book, "campaign": campaign, "historical_sale_antal": consumed})
+                if "pending_review_fingerprint" in item:
+                    rows[-1]["remaining_sale_allowance_antal"] = _normalized_number(
+                        campaign["cumulative_sale_allowance_antal"] - campaign["sale_consumed_before_history_antal"]
+                    )
                 bindings.append([item, _digest(prior), _digest(live), campaign["campaign_id"]])
             token = None if rejected else _digest([tenant_session_id, account_id, day, bindings])
             if confirm:
@@ -2855,6 +2927,8 @@ class PositionStrategyRegistry:
                 },
                 "campaign_history_count": len(entry.get("campaign_history") or []),
                 "mixed_reconciliation_count": len(entry.get("mixed_reconciliation_history", [])),
+                **({"original_pending_review_fingerprint": history[0]["fingerprint"]}
+                   if history and len(history) > 1 and history[0]["reviewed_plan"].get("pending_protection") else {}),
                 "latest_campaign_transition": deepcopy(
                     (entry.get("campaign_history") or [None])[-1]
                 ),

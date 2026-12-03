@@ -1169,7 +1169,8 @@ MCP_TOOLS = [
         "name": "avanza_position_campaign_baseline_register",
         "description": (
             "Preview or atomically initialize one immutable local sale campaign per existing exact reviewed "
-            "position. Freezes 50% or 75% of each fresh holding, rounded up. Requires explicit approval "
+            "position. Freezes 50% or 75% of each fresh holding, rounded up, or replays an original pending "
+            "baseline and charges its subsequent verified native SELLs. Requires explicit approval "
             "sources; confirmation needs MCP R/W and the preview fingerprint, never live authorization. "
             "Does not trade, refresh plan fingerprints, or change broker orders."
         ),
@@ -1183,6 +1184,9 @@ MCP_TOOLS = [
                         "orderbook_id": {"type": ["string", "integer"]},
                         "frozen_core_floor_pct": {"type": "number", "enum": [0.50, 0.75]},
                         "approval_source_id": {"type": "string", "minLength": 1},
+                        "pending_review_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$",
+                            "description": "Optional original_pending_review_fingerprint from the exact position audit. "
+                                           "Use the pre-sale holding and consume all verified post-anchor sales; no post-anchor BUY is allowed."},
                     },
                     "required": ["orderbook_id", "frozen_core_floor_pct", "approval_source_id"],
                     "additionalProperties": False,
