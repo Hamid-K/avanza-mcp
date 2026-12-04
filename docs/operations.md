@@ -771,11 +771,16 @@ Only private metadata changes. MCP R/W is required, not live authorization.
 A SELL fill can leave a saved position plan's prior holding and active-SELL
 fingerprint in honest contradiction with the broker. Use the opt-in
 `campaign_transition` on `avanza_position_strategy_register_batch` only after
-the exact same-account transaction has a durable raw broker source ID and the
-live holding, stop and open-order state has been refreshed. The request binds
-`transition_id`, `source_transaction_id`, `source_transaction_at`,
-`source_antal`, `pre_fingerprint`, `post_fingerprint`,
-`stop_terminal_cause`, and `evidence_source_ids`. Supply `source_transaction_at`
+each same-account SELL has a durable native source ID and the
+live holding, stop and open-order state has been refreshed. Supply `transition_id`,
+`pre_fingerprint`, `post_fingerprint`, `stop_terminal_cause: "UNKNOWN"`,
+`evidence_source_ids` and total `source_antal`. For one SELL keep the existing
+`source_transaction_id` and `source_transaction_at`. For a split sale, replace
+those two fields with `source_transactions`: a list of at least two objects,
+each with its own `source_transaction_id`, `source_transaction_at`, and positive
+`source_antal`. The sum must equal both the outer total and the holding reduction.
+List each fill's exact ID in `evidence_source_ids`, either raw or prefixed with `native:`.
+Supply `source_transaction_at`
 as the exact native trade date (`YYYY-MM-DD`) or a timezone-aware execution
 timestamp. Do not send a naive timestamp or turn a date into midnight.
 Stockholm-local clock interpretation applies to native replay, not this request
@@ -787,16 +792,17 @@ existing reviewed plan must belong to that tenant and have a system-recorded
 `updated_at` anchor; an earlier `source_snapshot_at` can widen the scan but
 cannot narrow it. For legacy plans the scan also includes at least the full
 preceding Stockholm date to cover a capture/write midnight crossing. The
-supported transition has exactly one intervening
-durable SELL after the anchor date, with confirmed execution economics and
-the same source ID, date and Antal as the request. It rejects any intervening
-BUY, second SELL, or same-book nontrade event, missing source identity,
-rejected or cancelled rows, or a date-only sale on the recorded review day
-whose sequence cannot be proved. More complex
-chronology requires separate review; it is not collapsed into one sale fill.
-The bridge-only verified proof binds `chronology_complete`, the exact
-`chronology_anchor`, and `intervening_source_ids` to that sole SELL. The
-caller cannot supply those proof fields.
+single-source path requires one durable SELL. The split path requires every
+intervening execution to be a declared SELL; it rejects a BUY, missing or extra
+ID, duplicate, provisional or changed posting, or incomplete native window.
+Multiple SELLs can carry the same date without establishing their intraday order.
+Only the split path may classify a date-only SELL on the checkpoint day by
+inventory parity: all same-book rows on that day must be the declared SELLs,
+and their quantities together with any later declared SELLs must account for
+the entire drop from the verified holding. No booking time is invented.
+The proof binds `chronology_complete`, the exact `chronology_anchor`, and
+the full set of `intervening_source_ids`.
+The caller cannot supply those proof fields.
 
 For a completed mixed-history plan, a newly approved campaign may record a
 later independent SELL without crediting any pre-baseline mixed fill. The

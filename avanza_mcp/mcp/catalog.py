@@ -140,7 +140,7 @@ MCP_NON_STOP_ELIGIBLE_EVIDENCE_SCHEMA = {
 MCP_CAMPAIGN_TRANSITION_SCHEMA = {
     "type": "object",
     "description": (
-        "Opt-in, append-only review of one durable same-account SELL fill. "
+        "Opt-in, append-only review of one or more exact durable same-account SELL executions. "
         "The server independently verifies the broker source and exact pre/post "
         "fingerprints; this is registry metadata, never a broker mutation."
     ),
@@ -149,6 +149,15 @@ MCP_CAMPAIGN_TRANSITION_SCHEMA = {
         "source_transaction_id": {"type": "string", "minLength": 1},
         "source_transaction_at": {"type": "string", "minLength": 1},
         "source_antal": {"type": "number", "exclusiveMinimum": 0},
+        "source_transactions": {
+            "type": "array", "minItems": 2, "uniqueItems": True,
+            "description": "All split executions, instead of singular source ID/date. The outer source_antal is their total.",
+            "items": {"type": "object", "properties": {
+                "source_transaction_id": {"type": "string", "minLength": 1},
+                "source_transaction_at": {"type": "string", "minLength": 1},
+                "source_antal": {"type": "number", "exclusiveMinimum": 0},
+            }, "required": ["source_transaction_id", "source_transaction_at", "source_antal"], "additionalProperties": False},
+        },
         "pre_fingerprint": {"type": "object"},
         "post_fingerprint": {"type": "object"},
         "stop_terminal_cause": {"type": "string", "enum": ["UNKNOWN"]},
@@ -161,13 +170,17 @@ MCP_CAMPAIGN_TRANSITION_SCHEMA = {
     },
     "required": [
         "transition_id",
-        "source_transaction_id",
-        "source_transaction_at",
         "source_antal",
         "pre_fingerprint",
         "post_fingerprint",
         "stop_terminal_cause",
         "evidence_source_ids",
+    ],
+    "oneOf": [
+        {"required": ["source_transaction_id", "source_transaction_at"], "not": {"required": ["source_transactions"]}},
+        {"required": ["source_transactions"], "not": {"anyOf": [
+            {"required": ["source_transaction_id"]}, {"required": ["source_transaction_at"]},
+        ]}},
     ],
     "additionalProperties": False,
 }

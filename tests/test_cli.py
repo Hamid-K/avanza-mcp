@@ -6005,6 +6005,149 @@ def position_lifecycle(monkeypatch):
     return app, broker, scope, plan, sells
 
 
+@pytest.mark.parametrize("scenario,message", [
+    ("later_day", None), ("anchor_day", None), ("legacy", None),
+    ("wrong_total", "Antal sum"), ("wrong_delta", "holding delta"), ("wrong_amount", "economics mismatch"),
+    ("extra_buy", "review day"), ("later_buy", "intervening BUY"), ("intraday", "durable transaction ID"),
+    ("extra_id", "source set"), ("duplicate_id", "unique durable"), ("partial_history", "count"),
+    ("stale_native_price", None), ("conflicting_shape", "singular ID/date"),
+    ("overlapping_evidence", "every exact sale source"),
+])
+def test_campaign_transition_split_sell_sources(position_lifecycle, monkeypatch, scenario, message):
+    from copy import deepcopy
+    from zoneinfo import ZoneInfo
+    from avanza_mcp.position_strategy_registry import PositionStrategyRegistry, position_strategy_live_fingerprint
+
+    app, broker, scope, plan, _ = position_lifecycle
+    registry = app.position_strategy_registry
+    register = "avanza_position_strategy_register_batch"
+    now = datetime.now(timezone.utc)
+    prior_time = now - timedelta(days=3) if scenario in ("later_day", "legacy", "later_buy") else now
+    stockholm_day = now.astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat()
+    broker.positions[0]["volume"]["value"] = 24
+    broker.stops = [{"id": "slice", "status": "ACTIVE", "account": {"id": "acc-1"},
+                     "orderbook": {"id": "book", "name": "Synthetic"}, "order": {"type": "SELL", "volume": 6}}]
+    app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
+        "stop_loss_id": "slice", "order_book_id": "book", "side": "SELL", "volume": 6,
+        "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Reviewed synthetic slice."}]})
+    class BaselineClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return prior_time.astimezone(tz)
+
+    with monkeypatch.context() as dated:
+        dated.setattr("avanza_mcp.position_strategy_registry.datetime", BaselineClock)
+        app.execute_mcp_tool(register, {**scope, "confirm": True, "items": [{
+            **plan, "holding": 24, "active_sell_volume": 6, "active_sell_count": 1,
+            "protection_classification": "CALIBRATED_STOP_PROFIT_LADDER", "protection_target_antal": 6, "retained_core_antal": 18,
+        }]})
+        baseline = "avanza_position_campaign_baseline_register"
+        request = {**scope, "items": [{"orderbook_id": "book", "frozen_core_floor_pct": 0.75, "approval_source_id": "review"}]}
+        token = app.execute_mcp_tool(baseline, request)["fingerprint"]
+        app.execute_mcp_tool(baseline, {**request, "confirm": True, "expected_fingerprint": token})
+    prior = registry.lookup("acc-1", "book")
+    broker.stops.clear()
+    native = broker.tx["transactions"]
+    parts = []
+    for row, qty in zip(native, (4, 2), strict=True):
+        sid = "intra-day-123" if scenario == "intraday" and qty == 2 else f"posted-{qty}"
+        if scenario == "overlapping_evidence" and qty == 2:
+            sid = "posted-40"
+        row.update(transactionId=sid, tradeDate=stockholm_day, date=stockholm_day + "T00:00:00")
+        row["volume"]["value"], row["amount"]["value"] = -qty, 10 * qty
+        parts.append({"source_transaction_id": sid, "source_transaction_at": stockholm_day, "source_antal": qty})
+    if scenario == "legacy":
+        native.pop()
+        parts.pop()
+    if scenario in ("extra_buy", "later_buy"):
+        buy = deepcopy(native[0])
+        buy.update(transactionId="opposing", type="BUY")
+        buy["volume"]["value"], buy["amount"]["value"] = 1, -10
+        native.append(buy)
+    elif scenario == "extra_id":
+        parts.append({**parts[1], "source_transaction_id": "unposted"})
+    elif scenario == "wrong_amount":
+        parts[0]["source_antal"] = 5
+    elif scenario == "duplicate_id":
+        parts[1]["source_transaction_id"] = parts[0]["source_transaction_id"]
+    elif scenario == "partial_history":
+        broker.tx["transactionsAfterFiltering"] = len(native) + 1
+    held = broker.positions[0]["volume"]["value"] = 20 if scenario == "legacy" else 19 if scenario == "wrong_delta" else 18
+    pre = position_strategy_live_fingerprint(prior)
+    transition = {"transition_id": "synthetic-sale", "source_antal": 4 if scenario == "legacy" else 7 if scenario == "wrong_total" else 6,
+                  "pre_fingerprint": pre, "post_fingerprint": {**pre, "holding": held, "active_sell_volume": 0, "active_sell_count": 0},
+                  "stop_terminal_cause": "UNKNOWN", "evidence_source_ids": [p["source_transaction_id"] for p in parts]}
+    if scenario == "legacy":
+        transition.update(parts[0])
+    else:
+        transition["source_transactions"] = list(reversed(parts))
+    if scenario == "conflicting_shape":
+        transition["source_transaction_id"] = parts[0]["source_transaction_id"]
+    if scenario == "overlapping_evidence":
+        transition["evidence_source_ids"] = ["native:posted-40"]
+    elif scenario == "anchor_day":
+        transition["evidence_source_ids"] = [f"native:{sid}" for sid in transition["evidence_source_ids"]]
+    args = {**scope, "items": [{**plan, "holding": held, "campaign_transition": transition}]}
+    before = registry.path.read_bytes()
+    if message:
+        with pytest.raises(ValueError, match=message):
+            app.execute_mcp_tool(register, {**args, "confirm": True})
+        assert registry.path.read_bytes() == before
+        return
+    preview = app.execute_mcp_tool(register, args)
+    assert preview["dry_run"] and registry.path.read_bytes() == before
+    if scenario == "stale_native_price":
+        original_read = broker.get_transactions_details
+        calls = 0
+        def changed_read(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                native[0]["priceInTransactionCurrency"]["value"] += 1
+            return original_read(**kwargs)
+        broker.get_transactions_details = changed_read
+    result = app.execute_mcp_tool(register, {**args, "confirm": True})
+    assert result["registry_write_committed"] and not result["broker_mutation"]
+    assert result["campaign_transition_readback_confirmed"] is (scenario != "stale_native_price")
+    saved = PositionStrategyRegistry(registry.path).lookup("acc-1", "book")
+    assert saved["campaign"] == prior["campaign"] and saved["protection_classification"] == "REPAIR_REQUIRED"
+    sale = saved["campaign_history"][0]
+    assert sale["source_antal"] == 24 - held and sale["stop_terminal_cause"] == "UNKNOWN"
+    if scenario == "legacy":
+        assert sale["source_transaction_id"] == parts[0]["source_transaction_id"] and "source_transactions" not in sale
+        return
+    assert sale["source_transactions"] == sorted(parts, key=lambda p: p["source_transaction_id"])
+    assert sale["intervening_source_ids"] == ["posted-2", "posted-4"] and "source_transaction_id" not in sale
+    assert [r["transaction_id"] for r in sale["verified_sell_sources"]] == ["posted-2", "posted-4"]
+    if scenario == "anchor_day":
+        assert all(r["chronology_basis"] == "COMPLETE_SELL_INVENTORY_PARITY" and r["executed_at"] == stockholm_day
+                   for r in sale["verified_sell_sources"])
+    before = registry.path.read_bytes()
+    # A new transition ID and one new source cannot reuse any component of the old sale.
+    overlap = {**transition, "transition_id": "different-step", "source_transactions": [
+        parts[0], {**parts[1], "source_transaction_id": "never-before-posted"}]}
+    with pytest.raises(ValueError, match="already allocated"):
+        registry.preview_many_existing([{**plan, "campaign_transition": overlap, "live_state": transition["post_fingerprint"]}],
+                                       tenant_session_id=scope["tenant_session_id"], source="MCP_REVIEWED_CLEAN_SHEET")
+    assert registry.path.read_bytes() == before
+    if scenario == "later_day":
+        # A second otherwise valid group cannot reuse the six units of allowance.
+        next_time = datetime.now(timezone.utc).isoformat()
+        next_parts = []
+        for i, row in enumerate(native):
+            sid = f"subsequent-{i}"
+            row.update(transactionId=sid, tradeDate=next_time)
+            row["volume"]["value"], row["amount"]["value"] = -1, 10
+            next_parts.append({"source_transaction_id": sid, "source_transaction_at": next_time, "source_antal": 1})
+        broker.positions[0]["volume"]["value"] = 16
+        following = {**transition, "transition_id": "subsequent", "source_transactions": next_parts,
+                     "source_antal": 2, "evidence_source_ids": [p["source_transaction_id"] for p in next_parts],
+                     "pre_fingerprint": sale["post_fingerprint"], "post_fingerprint": {**sale["post_fingerprint"], "holding": 16}}
+        with pytest.raises(ValueError, match="cumulative sale allowance"):
+            app.execute_mcp_tool(register, {**scope, "confirm": True, "items": [{**plan, "holding": 16, "campaign_transition": following}]})
+        assert registry.path.read_bytes() == before
+
+
 def test_mcp_campaign_baseline_preview_refresh_and_metadata_only_write(position_lifecycle):
     app, broker, scope, _, _ = position_lifecycle
     tool = "avanza_position_campaign_baseline_register"
@@ -7084,8 +7227,8 @@ def test_mcp_historical_no_sale_refresh_uses_exact_native_evidence(repaired_mixe
     assert entry["holding"] == plan["holding"] and entry["active_sell_volume"] == plan["active_sell_volume"]
 
 
-@pytest.mark.parametrize("changed_survivor", [False, True])
-def test_mcp_campaign_sale_after_mixed_completion_and_baseline_survives_reload(repaired_mixed_position, changed_survivor):
+@pytest.mark.parametrize(("changed_survivor", "split"), [(False, False), (True, False), (False, True), (True, True)])
+def test_mcp_campaign_sale_after_mixed_completion_and_baseline_survives_reload(repaired_mixed_position, changed_survivor, split):
     from copy import deepcopy
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry, position_strategy_live_fingerprint
 
@@ -7110,6 +7253,15 @@ def test_mcp_campaign_sale_after_mixed_completion_and_baseline_survives_reload(r
         "post_fingerprint": position_strategy_live_fingerprint({**plan, **scope, "orderbook_id": "book"}),
         "stop_terminal_cause": "UNKNOWN", "evidence_source_ids": [sale["id"]],
     }
+    if split:
+        sale["volume"]["value"], sale["amount"]["value"] = -1, 10
+        other = {**deepcopy(sale), "id": "second-independent-fill"}
+        broker.tx["transactions"].append(other)
+        t = plan["campaign_transition"]
+        del t["source_transaction_id"], t["source_transaction_at"]
+        t["source_transactions"] = [{"source_transaction_id": r["id"], "source_transaction_at": stamp, "source_antal": 1}
+                                    for r in (sale, other)]
+        t["evidence_source_ids"] = [sale["id"], other["id"]]
     if changed_survivor:
         surviving = broker.stops[0]
         surviving["trigger"]["value"] += 1
@@ -7126,7 +7278,10 @@ def test_mcp_campaign_sale_after_mixed_completion_and_baseline_survives_reload(r
     assert result["registry_write_committed"] and result["campaign_transition_readback_confirmed"]
     entry = PositionStrategyRegistry(app.position_strategy_registry.path).lookup("acc-1", "book")
     assert entry["campaign"] == terms and entry["mixed_reconciliation_history"] == before["mixed_reconciliation_history"]
-    assert [row["source_transaction_id"] for row in entry["campaign_history"]] == [sale["id"]]
+    if split:
+        assert entry["campaign_history"][0]["intervening_source_ids"] == sorted((sale["id"], other["id"]))
+    else:
+        assert [row["source_transaction_id"] for row in entry["campaign_history"]] == [sale["id"]]
     assert entry["campaign_history"][0]["source_antal"] == 2 and entry["campaign_status"] == "CURRENT"
     assert entry["exposure_review_history"][0]["kind"] == "CAMPAIGN_SELL"
 

@@ -1040,7 +1040,7 @@ def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_ar
     history = prior.get("campaign_history", [])
     if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
         raise ValueError("Invalid campaign sale history.")
-    sources = [row.get("source_transaction_id") for row in history]
+    sources = [sid for row in history for sid in _sale_source_ids(row)]
     if sources and _normalized_source_ids(sources) != sources:
         raise ValueError("Missing or repeated campaign sale source.")
     consumed = Decimal(0)
@@ -1164,7 +1164,9 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
             or type(proof.get("sell_count")) is not int or proof["sell_count"] != sum(r.get("side") == "SELL" for r in fills)):
             raise ValueError("Mixed inventory refresh requires closed sale history and an exact calibrated SELL plan.")
         _mixed_inventory(fills, scope, pre, post, anchor, now, live_readback=True)
-    else:
+    # Split fills are validated (including this very proof) once when the
+    # campaign transition is appended below. Still verify the current stops.
+    elif not (transition and "source_transactions" in transition):
         _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side, campaign_review=campaign_review)
     rows = proof.get("current_stops")
     if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
@@ -1237,6 +1239,85 @@ def _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition,
         raise ValueError("Native execution history does not explain the exact holding change.")
 
 
+def _sale_source_ids(transition):
+    rows = transition.get("source_transactions")
+    if "source_transactions" not in transition:
+        return [str(transition.get("source_transaction_id") or "").strip()]
+    if (not isinstance(rows, list) or len(rows) < 2 or not all(isinstance(row, dict) for row in rows)
+        or "source_transaction_id" in transition or "source_transaction_at" in transition):
+        raise ValueError("source_transactions requires at least two fills and no singular ID/date.")
+    ids = [row.get("source_transaction_id") for row in rows]
+    if _normalized_source_ids(ids) != ids or any(sid.lower().startswith("intra-day-") for sid in ids):
+        raise ValueError("source_transactions requires unique durable transaction IDs.")
+    return ids
+
+
+def _verified_sell_group(transition, proof, prior, post):
+    """Bind each declared SELL to a freshly observed posting; only Antal are aggregated."""
+    ids = _sale_source_ids(transition)
+    declared = dict(zip(ids, transition["source_transactions"], strict=True))
+    scope = {k: prior[k] for k in ("account_id", "orderbook_id", "tenant_session_id")}
+    pre = position_strategy_live_fingerprint(prior)
+    _exact_fingerprint(prior)
+    _exact_fingerprint(post)
+    anchor = _aware_timestamp(prior["updated_at"])
+    now = datetime.now(timezone.utc)
+    if (not anchor or anchor > now or proof.get("prior_plan_sha256") != _digest(prior)
+        or proof.get("pre_fingerprint") != pre or proof.get("post_fingerprint") != post
+        or proof.get("chronology_anchor") != prior["updated_at"] or proof.get("chronology_complete") is not True
+        or any(proof.get(k) != v for k, v in scope.items())):
+        raise ValueError("Split SELL proof scope, chronology anchor or position fingerprint mismatch.")
+    stockholm = ZoneInfo("Europe/Stockholm")
+    day = anchor.astimezone(stockholm).date()
+    try:
+        window = proof["native_chronology"]["date_range"]
+        first, last = (date.fromisoformat(window[k]) for k in ("from", "to"))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Missing complete bounded split SELL chronology.") from None
+    if first > day or last != now.astimezone(stockholm).date():
+        raise ValueError("Split SELL chronology must span the prior review through today.")
+    rows = proof.get("fills")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("Split SELL proof needs a complete native execution list.")
+    actual_ids = [r.get("transaction_id") for r in rows]
+    if (_normalized_source_ids(actual_ids) != actual_ids or set(actual_ids) != declared.keys()
+        or proof.get("intervening_source_ids") != sorted(ids) or proof.get("sell_count") != len(ids)):
+        raise ValueError("The exact declared SELL source set must match all intervening native executions.")
+    total = Decimal(0)
+    baseline = (prior.get("campaign") or {}).get("baseline_at")
+    cutoff = _aware_timestamp(baseline) if baseline else anchor
+    if not cutoff or cutoff > now:
+        raise ValueError("Invalid split SELL baseline.")
+    cutoff = max(anchor, cutoff)
+    for row in rows:
+        item = declared[row["transaction_id"]]
+        if set(item) != {"source_transaction_id", "source_transaction_at", "source_antal"}:
+            raise ValueError("Each split SELL must name exactly its ID, execution date and Antal.")
+        q = _quantity(item["source_antal"], "split SELL Antal")
+        stamp = item["source_transaction_at"]
+        if (q <= 0 or _quantity(row.get("antal"), "native SELL Antal") != q or row.get("executed_at") != stamp
+            or any(row.get(k) != v for k, v in scope.items()) or row.get("side") != "SELL"
+            or row.get("durable") is not True or row.get("chronology_complete") is not True
+            or row.get("chronology_anchor") != prior["updated_at"] or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
+            or not _native_digest(row.get("native_row_sha256")) or row.get("signed_antal") != -item["source_antal"]
+            or _quantity(row.get("source_price"), "native price") <= 0 or _quantity(row.get("source_amount"), "native amount") <= 0
+            or row.get("signed_amount") != row["source_amount"]):
+            raise ValueError("Split SELL native scope, posting, date, side or execution economics mismatch.")
+        if stamp == cutoff.astimezone(stockholm).date().isoformat():
+            if baseline and cutoff > anchor and pre["holding"] != prior["campaign"].get("approved_baseline_antal"):
+                raise ValueError("Date-only split SELL requires matching verified baseline inventory.")
+            if row.get("chronology_basis") != "COMPLETE_SELL_INVENTORY_PARITY":
+                raise ValueError("Date-only split SELL on the checkpoint day requires complete native inventory parity.")
+        else:
+            _execution_day(stamp, cutoff, now, live_readback=True)
+        total += q
+    if total != _quantity(transition.get("source_antal"), "total source_antal") or total != (
+        _quantity(pre["holding"], "reviewed holding") - _quantity(post["holding"], "fresh holding")
+    ):
+        raise ValueError("Split SELL Antal sum must equal both source_antal and the exact holding reduction.")
+    return sorted(ids), total
+
+
 def _validated_campaign_transition(
     requested: Any,
     *,
@@ -1246,7 +1327,7 @@ def _validated_campaign_transition(
     tenant_session_id: str | None,
     campaign: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Validate one exact durable SELL fill before appending its history."""
+    """Validate durable SELL sources before appending one inventory transition."""
 
     if not isinstance(existing, dict):
         raise ValueError("campaign_transition requires an existing reviewed plan.")
@@ -1258,8 +1339,6 @@ def _validated_campaign_transition(
         raise ValueError("campaign_transition existing plan tenant_session_id mismatch.")
     required = (
         "transition_id",
-        "source_transaction_id",
-        "source_transaction_at",
         "source_antal",
         "pre_fingerprint",
         "post_fingerprint",
@@ -1270,10 +1349,111 @@ def _validated_campaign_transition(
     if missing:
         raise ValueError("campaign_transition is incomplete: " + ", ".join(missing))
     transition_id = str(requested["transition_id"] or "").strip()
-    source_id = str(requested["source_transaction_id"] or "").strip()
-    if not transition_id or not source_id or source_id.lower().startswith("intra-day-"):
-        raise ValueError("campaign_transition needs a stable ID and durable transaction ID.")
-    source_at = str(requested["source_transaction_at"] or "").strip()
+    multi = "source_transactions" in requested
+    if not transition_id:
+        raise ValueError("campaign_transition requires a stable transition ID.")
+    if multi:
+        ids, total = _verified_sell_group(requested, verified_source, existing, live_fingerprint)
+        source_antal = float(total)
+        if Decimal(str(source_antal)) != total:
+            raise ValueError("Unrepresentable split SELL total.")
+        stored_sources = {"source_transactions": sorted(deepcopy(requested["source_transactions"]), key=lambda r: r["source_transaction_id"]),
+                          "verified_sell_sources": deepcopy(verified_source["fills"]),
+                          "intervening_source_ids": ids, "native_chronology": deepcopy(verified_source["native_chronology"])}
+    else:
+        source_id = str(requested.get("source_transaction_id") or "").strip()
+        if not source_id or source_id.lower().startswith("intra-day-"):
+            raise ValueError("campaign_transition needs a stable ID and durable transaction ID.")
+        source_antal = _verified_single_sell(requested, verified_source, existing, live_fingerprint, tenant_session_id, source_id)
+        ids = [source_id]
+        stored_sources = {"source_transaction_id": source_id, "source_transaction_at": requested["source_transaction_at"]}
+    evidence_ids = _normalized_source_ids(requested["evidence_source_ids"])
+    if evidence_ids is None:
+        raise ValueError("campaign_transition evidence_source_ids must be unique and nonempty.")
+    if multi:
+        declared = set(ids)
+        # A raw ID takes precedence if it also looks like a qualified reference.
+        cited = {ref if ref in declared else ref.removeprefix("native:") for ref in evidence_ids}
+        if not declared <= cited:
+            raise ValueError("Split SELL evidence must identify every exact sale source.")
+    elif not any(source_id in evidence for evidence in evidence_ids):
+        raise ValueError("campaign_transition evidence must identify the exact sale source.")
+    terminal_cause = str(requested["stop_terminal_cause"] or "").strip().upper()
+    if terminal_cause != "UNKNOWN":
+        raise ValueError(
+            "campaign_transition stop_terminal_cause must remain UNKNOWN "
+            "without broker-verified parent lifecycle proof."
+        )
+    prior_fingerprint = position_strategy_live_fingerprint(existing)
+    if not isinstance(requested["pre_fingerprint"], dict) or not isinstance(requested["post_fingerprint"], dict):
+        raise ValueError("campaign_transition needs complete pre/post fingerprints.")
+    if set(requested["pre_fingerprint"]) != set(_LIVE_STATE_FIELDS) or set(requested["post_fingerprint"]) != set(_LIVE_STATE_FIELDS):
+        raise ValueError("campaign_transition pre/post fingerprints must be complete.")
+    if multi:
+        _exact_fingerprint(requested["pre_fingerprint"])
+        _exact_fingerprint(requested["post_fingerprint"])
+    if position_strategy_live_fingerprint(requested["pre_fingerprint"]) != prior_fingerprint:
+        raise ValueError("campaign_transition pre_fingerprint no longer matches registry.")
+    if position_strategy_live_fingerprint(requested["post_fingerprint"]) != live_fingerprint:
+        raise ValueError("campaign_transition post_fingerprint no longer matches live state.")
+    changed = {
+        field
+        for field in _LIVE_STATE_FIELDS
+        if prior_fingerprint[field] != live_fingerprint[field]
+    }
+    if "holding" not in changed or not changed.issubset(
+        {"holding", "active_sell_volume", "active_sell_count"}
+    ):
+        raise ValueError("campaign_transition permits exact SELL fill drift only.")
+    if not multi and _normalized_number(prior_fingerprint["holding"] - live_fingerprint["holding"]) != source_antal:
+        raise ValueError("campaign_transition sale Antal must equal holding reduction.")
+    if live_fingerprint["active_sell_volume"] > prior_fingerprint["active_sell_volume"] or live_fingerprint["active_sell_count"] > prior_fingerprint["active_sell_count"]:
+        raise ValueError("campaign_transition cannot increase SELL exposure.")
+    history = existing.get("campaign_history") or []
+    if not isinstance(history, list):
+        raise ValueError("Existing campaign_history must be an array.")
+    if any(
+        not isinstance(row, dict)
+        or row.get("transition_id") == transition_id
+        or not set(ids).isdisjoint(_sale_source_ids(row))
+        for row in history
+    ):
+        raise ValueError("campaign_transition duplicates or corrupts existing history.")
+    if history and not _review_tip(existing) and position_strategy_live_fingerprint(
+        history[-1].get("post_fingerprint") or {}
+    ) != prior_fingerprint:
+        raise ValueError("campaign_transition existing history does not match the prior plan.")
+    if campaign is not None:
+        if not multi and "baseline_at" in campaign:
+            baseline = _aware_timestamp(campaign["baseline_at"])
+            if baseline is None:
+                raise ValueError("Campaign requires a dated baseline.")
+            _execution_day(stored_sources["source_transaction_at"], baseline, datetime.now(timezone.utc), live_readback=True)
+        sold = _campaign_consumed(campaign, history) + Decimal(str(source_antal))
+        if sold > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
+            raise ValueError("campaign_transition exceeds cumulative sale allowance.")
+        if multi and sold + Decimal(str(live_fingerprint["active_sell_volume"])) + Decimal(str(live_fingerprint["open_sell_volume"])) > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
+            raise ValueError("Remaining SELL exposure exceeds the post-fill campaign allowance.")
+        if live_fingerprint["holding"] < float(campaign["frozen_core_floor_antal"]):
+            raise ValueError("campaign_transition breaches frozen core floor.")
+    return {
+        "transition_id": transition_id,
+        **stored_sources,
+        "source_antal": source_antal,
+        "pre_fingerprint": prior_fingerprint,
+        "post_fingerprint": deepcopy(live_fingerprint),
+        "stop_terminal_cause": terminal_cause,
+        "evidence_source_ids": evidence_ids,
+        "prior_plan": {
+            key: deepcopy(value)
+            for key, value in existing.items()
+            if key != "campaign_history"
+        },
+    }
+
+
+def _verified_single_sell(requested, verified_source, existing, live_fingerprint, tenant_session_id, source_id):
+    source_at = str(requested.get("source_transaction_at") or "").strip()
     source_is_dated = _aware_timestamp(source_at) is not None
     if not source_is_dated:
         try:
@@ -1286,17 +1466,6 @@ def _validated_campaign_transition(
     if isinstance(requested["source_antal"], bool) or source_antal is None or float(source_antal) <= 0:
         raise ValueError("campaign_transition source_antal must be positive.")
     source_antal = _normalized_number(source_antal)
-    evidence_ids = _normalized_source_ids(requested["evidence_source_ids"])
-    if evidence_ids is None:
-        raise ValueError("campaign_transition evidence_source_ids must be unique and nonempty.")
-    if not any(source_id in evidence_id for evidence_id in evidence_ids):
-        raise ValueError("campaign_transition evidence must identify the exact sale source.")
-    terminal_cause = str(requested["stop_terminal_cause"] or "").strip().upper()
-    if terminal_cause != "UNKNOWN":
-        raise ValueError(
-            "campaign_transition stop_terminal_cause must remain UNKNOWN "
-            "without broker-verified parent lifecycle proof."
-        )
     expected_source = {
         "transaction_id": source_id,
         "tenant_session_id": str(tenant_session_id or "").strip(),
@@ -1319,68 +1488,7 @@ def _validated_campaign_transition(
     prior_updated_at = str(existing.get("updated_at") or "").strip()
     if not prior_updated_at or verified_source.get("chronology_anchor") != prior_updated_at:
         raise ValueError("campaign_transition chronology anchor does not match the prior plan.")
-    prior_fingerprint = position_strategy_live_fingerprint(existing)
-    if not isinstance(requested["pre_fingerprint"], dict) or not isinstance(requested["post_fingerprint"], dict):
-        raise ValueError("campaign_transition needs complete pre/post fingerprints.")
-    if set(requested["pre_fingerprint"]) != set(_LIVE_STATE_FIELDS) or set(requested["post_fingerprint"]) != set(_LIVE_STATE_FIELDS):
-        raise ValueError("campaign_transition pre/post fingerprints must be complete.")
-    if position_strategy_live_fingerprint(requested["pre_fingerprint"]) != prior_fingerprint:
-        raise ValueError("campaign_transition pre_fingerprint no longer matches registry.")
-    if position_strategy_live_fingerprint(requested["post_fingerprint"]) != live_fingerprint:
-        raise ValueError("campaign_transition post_fingerprint no longer matches live state.")
-    changed = {
-        field
-        for field in _LIVE_STATE_FIELDS
-        if prior_fingerprint[field] != live_fingerprint[field]
-    }
-    if "holding" not in changed or not changed.issubset(
-        {"holding", "active_sell_volume", "active_sell_count"}
-    ):
-        raise ValueError("campaign_transition permits exact SELL fill drift only.")
-    if _normalized_number(prior_fingerprint["holding"] - live_fingerprint["holding"]) != source_antal:
-        raise ValueError("campaign_transition sale Antal must equal holding reduction.")
-    if live_fingerprint["active_sell_volume"] > prior_fingerprint["active_sell_volume"] or live_fingerprint["active_sell_count"] > prior_fingerprint["active_sell_count"]:
-        raise ValueError("campaign_transition cannot increase SELL exposure.")
-    history = existing.get("campaign_history") or []
-    if not isinstance(history, list):
-        raise ValueError("Existing campaign_history must be an array.")
-    if any(
-        not isinstance(row, dict)
-        or row.get("transition_id") == transition_id
-        or row.get("source_transaction_id") == source_id
-        for row in history
-    ):
-        raise ValueError("campaign_transition duplicates or corrupts existing history.")
-    if history and not _review_tip(existing) and position_strategy_live_fingerprint(
-        history[-1].get("post_fingerprint") or {}
-    ) != prior_fingerprint:
-        raise ValueError("campaign_transition existing history does not match the prior plan.")
-    if campaign is not None:
-        if "baseline_at" in campaign:
-            baseline = _aware_timestamp(campaign["baseline_at"])
-            if baseline is None:
-                raise ValueError("Campaign requires a dated baseline.")
-            _execution_day(source_at, baseline, datetime.now(timezone.utc), live_readback=True)
-        sold = _campaign_consumed(campaign, history) + Decimal(str(source_antal))
-        if sold > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
-            raise ValueError("campaign_transition exceeds cumulative sale allowance.")
-        if live_fingerprint["holding"] < float(campaign["frozen_core_floor_antal"]):
-            raise ValueError("campaign_transition breaches frozen core floor.")
-    return {
-        "transition_id": transition_id,
-        "source_transaction_id": source_id,
-        "source_transaction_at": source_at,
-        "source_antal": source_antal,
-        "pre_fingerprint": prior_fingerprint,
-        "post_fingerprint": deepcopy(live_fingerprint),
-        "stop_terminal_cause": terminal_cause,
-        "evidence_source_ids": evidence_ids,
-        "prior_plan": {
-            key: deepcopy(value)
-            for key, value in existing.items()
-            if key != "campaign_history"
-        },
-    }
+    return source_antal
 
 
 def _position_percent(row: dict[str, Any], *keys: str) -> float | None:
@@ -2038,7 +2146,7 @@ def _validate_archive_evidence(
         if (not isinstance(row, dict) or not isinstance(row.get("prior_plan"), dict)
             or any(row["prior_plan"].get(k) != v for k, v in scope.items())
             or not isinstance(row.get("post_fingerprint"), dict)
-            or not row.get("source_transaction_id") or not row.get("transition_id")):
+            or not all(_sale_source_ids(row)) or not row.get("transition_id")):
             raise ValueError("Archive requires exact prior campaign transition history.")
     if history and not _review_tip(prior) and history[-1]["post_fingerprint"] != position_strategy_live_fingerprint(prior):
         raise ValueError("Archive prior campaign history does not match the reviewed fingerprint.")
@@ -2577,7 +2685,7 @@ class PositionStrategyRegistry:
             campaign_history.append(
                 _validated_campaign_transition(
                     requested_transition,
-                    verified_source=candidate.get("verified_sell_source"),
+                    verified_source=proof if proof is not None and "source_transactions" in requested_transition else candidate.get("verified_sell_source"),
                     existing=existing,
                     live_fingerprint=live_fingerprint,
                     tenant_session_id=tenant_session_id,
@@ -2787,8 +2895,7 @@ class PositionStrategyRegistry:
                     raise ValueError("Existing campaign_history is invalid.")
                 if transition.get("transition_id"):
                     used_transitions.add(str(transition["transition_id"]))
-                if transition.get("source_transaction_id"):
-                    used_sources.add(str(transition["source_transaction_id"]))
+                used_sources.update(_sale_source_ids(transition))
 
         for account in self._data["accounts"].values():
             for entry in account["positions"].values():
@@ -2825,11 +2932,11 @@ class PositionStrategyRegistry:
             requested_transition = candidate.get("campaign_transition")
             if isinstance(requested_transition, dict):
                 transition_id = str(requested_transition.get("transition_id") or "").strip()
-                source_id = str(requested_transition.get("source_transaction_id") or "").strip()
-                if transition_id in used_transition_ids or source_id in used_source_ids:
+                source_ids = _sale_source_ids(requested_transition)
+                if transition_id in used_transition_ids or not used_source_ids.isdisjoint(source_ids):
                     raise ValueError("campaign_transition ID or source is already allocated.")
                 used_transition_ids.add(transition_id)
-                used_source_ids.add(source_id)
+                used_source_ids.update(source_ids)
             review = candidate.get("verified_exposure_review")
             if isinstance(review, dict) and requested_transition is None:
                 for fill in review.get("fills", []):
