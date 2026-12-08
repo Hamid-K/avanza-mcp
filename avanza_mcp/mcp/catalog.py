@@ -1179,6 +1179,35 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "avanza_position_strategy_reconcile_campaign",
+        "description": (
+            "Replay booked native executions from an existing frozen campaign's baseline and verify current BUY/SELL "
+            "stops. Charge new gross sales once, without increasing the allowance after a BUY. Records only "
+            "REPAIR_REQUIRED. Confirmation requires MCP R/W and the preview fingerprint; no broker mutation or trade authority."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string", "minLength": 1},
+                "account_id": {"type": "string", "minLength": 1},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "execution_ids": {"type": "array", "uniqueItems": True,
+                                  "items": {"type": "string", "minLength": 1},
+                                  "description": "All new booked BUY and SELL execution IDs; [] for exposure-only drift."},
+                "protection_reason": {"type": "string", "minLength": 1},
+                "next_gate": {"type": "string", "minLength": 1},
+                "confirm": {"type": "boolean", "default": False},
+                "expected_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["tenant_session_id", "account_id", "orderbook_id", "execution_ids", "protection_reason", "next_gate"],
+            "allOf": [{
+                "if": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "then": {"required": ["expected_fingerprint"]},
+            }],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "avanza_position_campaign_baseline_register",
         "description": (
             "Preview or atomically initialize one immutable local sale campaign per existing exact reviewed "
@@ -2059,6 +2088,7 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_position_strategy_register_batch",
     "avanza_position_strategy_reconcile_pending",
     "avanza_position_strategy_complete_pending",
+    "avanza_position_strategy_reconcile_campaign",
     "avanza_position_strategy_retire",
     "avanza_position_campaign_baseline_register",
     "avanza_open_orders",

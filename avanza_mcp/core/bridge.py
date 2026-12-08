@@ -23,7 +23,10 @@ from avanza_mcp.config import (
     TRADINGVIEW_LOGIN_URL,
     TRADINGVIEW_WATCHLIST_ROW_LIMIT,
 )
-from avanza_mcp.core.position_strategy import evidence_digest, native_account_id, native_book_id, native_id, native_quantity
+from avanza_mcp.core.position_strategy import (
+    _REGULAR_BUCKETS, _WORKING_ORDER_STATUSES, _native_order_status, _native_orders,
+    evidence_digest, native_account_id, native_book_id, native_id, native_quantity,
+)
 from avanza_mcp.external import feeds, tradingview_data as tv_data, zacks as zacks_feed
 from avanza_mcp.external.tradingview_data import (
     tradingview_heatmap_snapshot,
@@ -75,8 +78,12 @@ from avanza_mcp.paper import (
 )
 from avanza_mcp.position_strategy_registry import (
     build_event_protection_screen,
+    campaign_baseline_day_sources,
     campaign_exposure_anchor,
     campaign_pending_anchor,
+    campaign_replay_window_start,
+    campaign_tracks_stop_rows,
+    legacy_open_buy_migration,
     position_strategy_live_fingerprint,
 )
 from avanza_mcp.records import (
@@ -119,6 +126,7 @@ from avanza_mcp.rendering import (
 )
 from avanza_mcp.stoploss_rules import validate_valid_until
 from avanza_mcp.stoploss_strategy_registry import (
+    StopLossStrategyRegistry,
     stoploss_row_from_preview,
     stoploss_strategy_fingerprint,
 )
@@ -136,6 +144,28 @@ from avanza_mcp.utils import (
     summarize_mcp_result,
 )
 COURTAGE_MUTATION_LOCK = threading.RLock()
+
+
+def _native_order_validity(order):
+    validity = order.get("validDays", order.get("valid_days"))
+    if (any(value is not None and (type(value) is not int or value < 0)
+            for value in (order.get("validDays"), order.get("valid_days")))
+        or "valid_days" in order and order["valid_days"] != validity):
+        raise ValueError("Ambiguous native campaign stop order validity.")
+    return validity
+
+
+def _native_stop_execution_terms(raw, normalized):
+    currency = normalized["currency"]
+    if currency is None:
+        units = [raw.get("currency"), utils.nested_value(raw, "orderbook", "currency"),
+                 utils.nested_value(raw, "instrument", "currency")]
+        for block, key, kind in (("order", "price", "priceType"), ("trigger", "value", "valueType")):
+            if str(utils.nested_value(raw, block, kind)).upper() == "MONETARY":
+                units.append(utils.nested_value(raw, block, key, "unit"))
+        if any(unit not in ("", None) for unit in units):
+            raise ValueError("Ambiguous native campaign stop currency.")
+    return {"order_valid_days": _native_order_validity(raw.get("order") or {}), "currency": currency}
 
 
 def _native_trade_datetime(stamp: str) -> datetime:
@@ -162,7 +192,7 @@ def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str
     kind = (raw.get("type"), raw.get("backofficeType"))
     deposit = kind == ("DEPOSIT", "DEPOSIT")
     if kind != ("WITHDRAW", "PARTIAL_REPURCHASE_DATA_CLEARING") and not (
-        mixed and (deposit or kind in {("UNKNOWN", "PENSION_TAX"), ("UNKNOWN", "RISK_COST")})
+        mixed and (deposit or kind in {("UNKNOWN", "PENSION_TAX"), ("UNKNOWN", "RISK_COST"), ("WITHDRAW", "RISK_COST")})
     ):
         return None
     if mixed:
@@ -234,6 +264,7 @@ class CoreBridgeMixin:
         orderbook_id: str,
         transition: dict[str, Any],
         prior_entry: dict[str, Any] | None = None,
+        observation: dict | None = None,
     ) -> dict[str, Any]:
         """Bind a post-fill registry transition to one durable native SELL row.
 
@@ -251,8 +282,9 @@ class CoreBridgeMixin:
             raise ValueError("Campaign transition requires an exact broker date and positive Antal.")
         if str(transition.get("stop_terminal_cause") or "").strip().upper() != "UNKNOWN":
             raise ValueError("Stop-parent cause is unverified by this broker source; use UNKNOWN.")
+        cover = campaign_exposure_anchor(prior_entry) if prior_entry and (prior_entry.get("campaign") or {}).get("baseline_at") else None
         rows, excluded, anchor = self._reviewed_plan_chronology(
-            avanza, account_id, orderbook_id, prior_entry
+            avanza, account_id, orderbook_id, prior_entry, cover_from=cover, observation=observation,
         )
         if len(rows) != 1:
             raise ValueError("MULTI_FILL_TRANSITION_REQUIRED: exactly one intervening SELL is supported.")
@@ -279,7 +311,84 @@ class CoreBridgeMixin:
             "source_price": transaction_price(raw), "source_amount": transaction_amount(raw),
         }
 
-    def verified_position_review(self, avanza, scope, prior, *, campaign_review=False, split_sale=False):
+    def _campaign_stop_evidence(self, scope, inventory):
+        """Join every native active row on either side to freshly loaded, exact durable terms."""
+        registry = StopLossStrategyRegistry(self.stoploss_strategy_registry_path)
+        registry.ensure_writable()
+        current = []
+        for sid, raw in sorted(inventory.items()):
+            if native_account_id(raw) != scope["account_id"] or native_book_id(raw) != scope["orderbook_id"]:
+                continue
+            entry = registry.lookup(scope["account_id"], sid)
+            normalized = stop_loss_mcp_dict(raw)
+            fp = stoploss_strategy_fingerprint(normalized)
+            if (not entry or any(entry.get(k) != v for k, v in {**scope, **fp}.items())
+                or entry.get("source") not in {"MCP_REVIEWED_BACKFILL", "MCP_EDIT", "MCP_SET", "TUI_EDIT", "TUI_SET"}
+                or any(native_quantity(utils.nested_value(raw, block, key)) != fp[field] for block, key, field in (
+                    ("order", "volume", "volume"), ("order", "price", "order_price"), ("trigger", "value", "trigger_value")))):
+                raise ValueError("Native campaign stop differs from its durable reviewed fingerprint.")
+            terms = _native_stop_execution_terms(raw, normalized)
+            current.append({**scope, "stop_loss_id": sid, "side": fp["side"], "antal": fp["volume"],
+                            "recorded_at": entry["recorded_at"], "valid_until": fp["valid_until"],
+                            "reviewed_stop_record": entry, "native_source": "AVANZA_ACTIVE_STOP_AND_REGISTRY",
+                            "native_execution_terms": terms, "native_row_sha256": evidence_digest({"status": "ACTIVE", **fp, **terms})})
+        return current
+
+    _MIGRATION_ORDER_FIELDS = frozenset("""
+        orderId order_id id account accountId account_id orderbook orderBook orderBookId orderbookId orderbook_id
+        order_book_id instrument type side orderType order_type status state error errors volume price validUntil valid_until
+        currency filledVolume executedVolume filledQuantity remainingVolume remainingQuantity totalVolume
+    """.split())
+
+    @staticmethod
+    def _migration_share_quantity(raw):
+        if isinstance(raw, dict) and (raw.keys() - {"value", "unit", "unitType", "decimalPrecision"}
+                                     or raw.get("unitType") not in (None, "UNITLESS")
+                                     or raw.get("unit") not in (None, "", "st")):
+            raise ValueError("Migration order volume requires native share units.")
+        return native_quantity(raw)
+
+    def _migration_open_buy(self, avanza, scope):
+        """Bind the one regular order from the fresh complete exposure read, before display normalization."""
+        account = scope["account_id"]
+        payload, _ = self.cached_open_order_items(avanza, account, require_raw=True)
+        current = []
+        for bucket, raw, group in _native_orders(payload, account, require_funds=True):
+            if native_account_id(raw, group) != account or native_book_id(raw) != scope["orderbook_id"]:
+                continue
+            if any(k not in self._MIGRATION_ORDER_FIELDS and v is not None for k, v in raw.items()):
+                raise ValueError("Unsupported native regular BUY terms or execution evidence.")
+            status = _native_order_status(raw)
+            sides = {str(v).upper() for v in (raw.get("side"), raw.get("type"), raw.get("orderType"), raw.get("order_type"),
+                                               {"buyOrders": "BUY", "sellOrders": "SELL"}.get(bucket)) if v not in (None, "")}
+            qty, price = self._migration_share_quantity(raw.get("volume")), native_quantity(raw.get("price"))
+            sid = native_id("regular order ID", raw.get("orderId"), raw.get("id"), raw.get("order_id"))
+            valid = native_id("regular order validity", raw.get("validUntil"), raw.get("valid_until"))
+            expiry = date.fromisoformat(valid)
+            unit = native_id("regular order currency", raw.get("currency"), utils.nested_value(raw, "price", "unit"),
+                             utils.nested_value(raw, "orderbook", "currency"), utils.nested_value(raw, "orderBook", "currency"),
+                             utils.nested_value(raw, "instrument", "currency"),
+                             utils.nested_value(raw, "instrument", "orderbook", "currency"),
+                             utils.nested_value(raw, "instrument", "orderBook", "currency"), required=False)
+            if (bucket not in _REGULAR_BUCKETS or status not in _WORKING_ORDER_STATUSES or sides != {"BUY"}
+                or qty <= 0 or price <= 0 or sid.lower().startswith("intra-day-")
+                or expiry.isoformat() != valid or expiry < datetime.now(ZoneInfo("Europe/Stockholm")).date()
+                or unit and not (len(unit) == 3 and unit.isascii() and unit.isalpha() and unit.isupper())
+                or isinstance(raw["price"], dict) and (raw["price"].keys() - {"value", "unit", "unitType", "decimalPrecision"}
+                                                       or raw["price"].get("unitType") not in (None, "MONETARY"))
+                or any(self._migration_share_quantity(raw[k]) != 0 for k in ("filledVolume", "executedVolume", "filledQuantity")
+                       if raw.get(k) is not None)
+                or any(self._migration_share_quantity(raw[k]) != qty for k in ("remainingVolume", "remainingQuantity", "totalVolume")
+                       if raw.get(k) is not None)):
+                raise ValueError("Migration requires an unambiguous active, unfilled regular BUY.")
+            current.append({**scope, "order_id": sid, "side": "BUY", "status": status, "antal": qty,
+                            "price": price, "currency": unit or None, "valid_until": valid, "native_source": "AVANZA_OPEN_ORDERS",
+                            "native_row_sha256": evidence_digest(raw)})
+        if len(current) != 1:
+            raise ValueError("Migration requires exactly one current regular BUY.")
+        return current
+
+    def verified_position_review(self, avanza, scope, prior, *, campaign_review=False, split_sale=False, observation=None):
         """Bound a fresh native window to the reviewed holding; never infer no sales from a net delta."""
         book, account = scope["orderbook_id"], scope["account_id"]
         inventory, chronology = {}, {}
@@ -287,10 +396,13 @@ class CoreBridgeMixin:
         post = position_strategy_live_fingerprint(state)
         if split_sale and any(state[k] != value for k, value in post.items()):
             raise ValueError("Native split SELL exposure is not exactly representable in the reviewed fingerprint.")
-        rows, _, anchor = self._reviewed_plan_chronology(avanza, account, book, prior, native_evidence=chronology)
+        cover = campaign_exposure_anchor(prior) if (prior.get("campaign") or {}).get("baseline_at") else None
+        rows, _, review_anchor = self._reviewed_plan_chronology(
+            avanza, account, book, prior, native_evidence=chronology, cover_from=cover, observation=observation,
+        )
+        anchor = cover or review_anchor
         inventories = None
         if campaign_review:
-            anchor = campaign_exposure_anchor(prior)
             checkpoint = (prior["campaign"]["approved_baseline_antal"] if anchor == prior["campaign"]["baseline_at"]
                           else prior["holding"])
             if checkpoint != prior["holding"]:
@@ -303,15 +415,12 @@ class CoreBridgeMixin:
         if split_sale:
             if any(row["side"] != "SELL" for row in fills):
                 raise ValueError("A split campaign SELL cannot include an intervening BUY.")
-            if (prior.get("campaign") or {}).get("baseline_at"):
-                cutoff = datetime.fromisoformat(campaign_exposure_anchor(prior))
-                if cutoff > datetime.fromisoformat(anchor):
-                    if prior["holding"] != prior["campaign"]["approved_baseline_antal"]:
-                        raise ValueError("Split SELL baseline holding differs from the prior review.")
-                    for row in fills:
-                        if row["executed_at"] == cutoff.astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat():
-                            row["chronology_basis"] = "COMPLETE_SELL_INVENTORY_PARITY"
-        if (prior.get("campaign") is None and prior.get("campaign_history")
+        stop_proof = {}
+        if campaign_tracks_stop_rows(prior):
+            current = self._campaign_stop_evidence(scope, inventory)
+            stops = [r for r in current if r["side"] == "SELL"]
+            stop_proof = {"current_buy_stops": [r for r in current if r["side"] == "BUY"], "absent_stops": []}
+        elif (prior.get("campaign") is None and prior.get("campaign_history")
             and {r["side"] for r in fills} == {"BUY", "SELL"}):
             # Compare the new calibrated rows to current durable SELL metadata.
             stops, _ = self.mixed_stop_evidence(scope, inventory, [])
@@ -319,10 +428,14 @@ class CoreBridgeMixin:
             stops = []
             for sid, raw in sorted(inventory.items()):
                 if native_account_id(raw) == account and native_book_id(raw) == book:
-                    fp = stoploss_strategy_fingerprint(stop_loss_mcp_dict(raw))
+                    normalized = stop_loss_mcp_dict(raw)
+                    fp = stoploss_strategy_fingerprint(normalized)
                     if fp["side"] == "SELL":
-                        stops.append({"stop_loss_id": sid, "antal": fp["volume"], "reviewed_stop_record": fp})
-        return {**scope, "prior_plan_sha256": evidence_digest(prior), "chronology_anchor": anchor,
+                        terms = _native_stop_execution_terms(raw, normalized)
+                        stops.append({"stop_loss_id": sid, "antal": fp["volume"], "reviewed_stop_record": fp,
+                                      "native_execution_terms": terms,
+                                      "native_row_sha256": evidence_digest({"status": "ACTIVE", **fp, **terms})})
+        return {**scope, **stop_proof, "prior_plan_sha256": evidence_digest(prior), "chronology_anchor": anchor,
                 **({"intervening_source_ids": sorted(row["transaction_id"] for row in fills)} if split_sale else {}),
                 "chronology_complete": True, "native_chronology": chronology,
                 "excluded_pre_review_ids": sorted(prior_ids), "fills": fills,
@@ -330,7 +443,7 @@ class CoreBridgeMixin:
                 "pre_fingerprint": position_strategy_live_fingerprint(prior),
                 "post_fingerprint": post, "current_stops": stops}
 
-    def _post_review_fills(self, rows, scope, anchor, *, inventory=None, parity_side="BUY"):
+    def _post_review_fills(self, rows, scope, anchor, *, inventory=None, parity_side="BUY", proven_anchor_rows=None):
         """A date-only group on the checkpoint day needs a complete, one-sided inventory proof."""
         start = datetime.fromisoformat(anchor)
         stockholm = ZoneInfo("Europe/Stockholm")
@@ -347,6 +460,15 @@ class CoreBridgeMixin:
             if len(stamp) == 10:
                 day = date.fromisoformat(stamp)
                 if day == anchor_day:
+                    if proven_anchor_rows is not None:
+                        sid = native_id("transaction ID", raw.get("transactionId"), raw.get("id"))
+                        side = raw.get("type")
+                        if proven_anchor_rows.get(sid) != (side, evidence_digest(raw)):
+                            raise ValueError("Date-only baseline-day execution lacks its original native parity proof.")
+                        row = self._verified_fill(raw, anchor, scope, mixed=True, anchor_day_side=side)
+                        row["chronology_basis"] = f"COMPLETE_{side}_INVENTORY_PARITY"
+                        fills.append(row)
+                        continue
                     if inventory is None or raw.get("type") != parity_side or stamp != anchor_day.isoformat():
                         raise ValueError("Date-only execution on the review day cannot establish pre/post order.")
                     dated.append(raw)
@@ -379,7 +501,8 @@ class CoreBridgeMixin:
         return fills, prior_ids
 
     def _reviewed_plan_chronology(
-        self, avanza, account_id, orderbook_id, prior_entry, *, native_evidence=None,
+        self, avanza, account_id, orderbook_id, prior_entry, *, native_evidence=None, from_campaign=False,
+        cover_from=None, observation=None,
     ) -> tuple[list[dict[str, Any]], list[str], str]:
         """Read the complete native window covering the plan's prior broker snapshot."""
         bounded = native_evidence is not None
@@ -427,9 +550,17 @@ class CoreBridgeMixin:
             scan_anchor.astimezone(stockholm).date(),
             recorded_datetime.astimezone(stockholm).date() - timedelta(days=1),
         )
+        if cover_from is not None:
+            anchor_day = min(anchor_day, datetime.fromisoformat(cover_from).astimezone(stockholm).date())
+        if from_campaign:
+            anchor_day = campaign_replay_window_start(existing)
         max_elements = 10000
         end_day = datetime.now(stockholm).date() if bounded else None
         types = ["BUY", "SELL", "DIVIDEND", "WITHDRAW", "DEPOSIT", "UNKNOWN"]
+        if observation is not None:
+            # The receipt may already be stale by the time network/processing
+            # returns. Never push the verified boundary past the native request.
+            observation.setdefault("_native_transactions_observed_at", datetime.now(timezone.utc).isoformat())
         payload = avanza.get_transactions_details(
             transaction_details_types=parse_transaction_types(types),
             transactions_from=anchor_day,
@@ -808,6 +939,7 @@ class CoreBridgeMixin:
                 "position_campaign_baseline_register": "avanza_position_campaign_baseline_register" in catalog_by_name,
                 "position_strategy_reconcile_pending": "avanza_position_strategy_reconcile_pending" in catalog_by_name,
                 "position_strategy_complete_pending": "avanza_position_strategy_complete_pending" in catalog_by_name,
+                "position_strategy_reconcile_campaign": "avanza_position_strategy_reconcile_campaign" in catalog_by_name,
             },
             "can_read_quotes": True,
             "can_place_paper_orders": True,
@@ -1191,7 +1323,12 @@ class CoreBridgeMixin:
             position_mcp_dict(item, self.realtime_status_for_position(item))
             for item in position_items
         ]
-        metadata_stop_rows = {id(item): self.stoploss_mcp_row(item) for item in metadata_stop_items}
+        metadata_stop_rows = {}
+        for item in metadata_stop_items:
+            row = self.stoploss_mcp_row(item)
+            if str(row.get("status") or "").strip().upper() == "ACTIVE":
+                row.update(_native_stop_execution_terms(item, row))
+            metadata_stop_rows[id(item)] = row
         stoplosses = [metadata_stop_rows[id(item)] for item in stop_items]
         active_stoplosses = [
             row
@@ -2162,11 +2299,14 @@ class CoreBridgeMixin:
                 ),
             }
 
-        if tool in {"avanza_position_strategy_reconcile_pending", "avanza_position_strategy_complete_pending"}:
+        if tool in {"avanza_position_strategy_reconcile_pending", "avanza_position_strategy_complete_pending",
+                    "avanza_position_strategy_reconcile_campaign"}:
+            campaign_review = tool == "avanza_position_strategy_reconcile_campaign"
             completing = tool == "avanza_position_strategy_complete_pending"
             allowed = {"tenant_session_id", "session_id", "account_id", "orderbook_id", "protection_reason",
                        "next_gate", "expected_fingerprint", "confirm"}
-            allowed.update(("added_stop_ids", "source_snapshot_at") if completing else ("absent_stop_ids", "pending_protection"))
+            allowed.update(("execution_ids",) if campaign_review else ("added_stop_ids", "source_snapshot_at")
+                           if completing else ("absent_stop_ids", "pending_protection"))
             if set(arguments) - allowed:
                 raise ValueError("Reconciliation accepts no caller-supplied native proofs or batch operations.")
             scope = self.require_exact_position_scope(arguments)
@@ -2176,13 +2316,15 @@ class CoreBridgeMixin:
             expected = arguments.get("expected_fingerprint")
             if confirmed and (not isinstance(expected, str) or len(expected) != 64):
                 raise ValueError("Confirm requires the exact preview's expected_fingerprint.")
-            if (not completing and not isinstance(arguments.get("pending_protection"), dict)) or any(
+            if (not completing and not campaign_review and not isinstance(arguments.get("pending_protection"), dict)) or any(
                 not isinstance(arguments.get(k), str) or not arguments[k].strip() for k in ("next_gate", "protection_reason")
             ):
                 raise ValueError("Supply the reviewed pending decision, protection_reason and next_gate.")
             prior = self.position_strategy_registry.lookup(account_id, book)
             if not prior or any(prior.get(key) != value for key, value in scope.items()):
                 raise ValueError("Reconciliation requires an existing reviewed plan for this exact scope.")
+            if campaign_review and (not prior.get("campaign") or not isinstance(arguments.get("execution_ids"), list)):
+                raise ValueError("Supply the exact new execution_ids for one existing frozen campaign.")
             replay_from, previous_step = prior, None
             superseding = bool(not completing and prior.get("mixed_reconciliation_history")
                                and prior.get("pending_protection") and prior["active_sell_count"])
@@ -2199,22 +2341,33 @@ class CoreBridgeMixin:
                 previous_step = history[-1]
                 replay_from = previous_step["prior_plan"]
 
-            def capture():
+            def capture(observation=None):
                 inventory, names = {}, {}
                 state = self.exact_position_exposure(avanza, account_id, {book}, require_funds=True,
                                                      stop_inventory=inventory, instrument_names=names)[book]
                 if (not names.get(book) or names[book] != prior.get("broker_instrument")
                         or names[book].casefold() != prior["instrument"].casefold()):
                     raise ValueError("Native holding no longer matches the prior reviewed instrument.")
+                orders = []
                 if state["open_buy_count"] or state["open_sell_count"]:
-                    raise ValueError("Mixed pending reconciliation requires zero native regular and fund orders.")
-                current, absent = self.mixed_stop_evidence(scope, inventory, arguments.get("absent_stop_ids", []))
+                    if not campaign_review or arguments["execution_ids"] or not legacy_open_buy_migration(prior, state):
+                        raise ValueError("Mixed pending reconciliation requires zero native regular and fund orders.")
+                    orders = self._migration_open_buy(avanza, scope)
+                if campaign_review:
+                    current, absent = self._campaign_stop_evidence(scope, inventory), []
+                else:
+                    current, absent = self.mixed_stop_evidence(scope, inventory, arguments.get("absent_stop_ids", []))
                 chronology = {}
                 rows, cash_ids, anchor = self._reviewed_plan_chronology(
-                    avanza, account_id, book, replay_from, native_evidence=chronology,
+                    avanza, account_id, book, replay_from, native_evidence=chronology, from_campaign=campaign_review,
+                    observation=observation,
                 )
-                if superseding or completing and previous_step.get("transition_kind") == "PENDING_SUPERSEDED":
-                    fills, earlier = self._post_review_fills(rows, scope, anchor)
+                if campaign_review:
+                    anchor = prior["campaign"]["baseline_at"]
+                if campaign_review or superseding or completing and previous_step.get("transition_kind") == "PENDING_SUPERSEDED":
+                    fills, earlier = self._post_review_fills(
+                        rows, scope, anchor, proven_anchor_rows=campaign_baseline_day_sources(prior) if campaign_review else None,
+                    )
                     chronology["excluded_pre_review_ids"] = sorted(earlier)
                 else:
                     fills = [self._verified_fill(row, anchor, scope, mixed=True) for row in rows]
@@ -2229,9 +2382,12 @@ class CoreBridgeMixin:
                     "native_chronology": chronology,
                     "excluded_cash_source_ids": sorted(cash_ids), "current_stops": current, "absent_stops": absent,
                     "stop_evidence_complete": True, "intermediate_stop_lifecycle": "UNKNOWN",
-                    "current_orders_verified": True, "current_orders": [],
+                    "current_orders_verified": True, "current_orders": orders,
                     **{k: state[k] for k in ("fund_order_count", "failed_order_count", "unresolved_order_count")},
                 }
+                if campaign_review:
+                    proof["current_stops"] = [row for row in current if row["side"] == "SELL"]
+                    proof["current_buy_stops"] = [row for row in current if row["side"] == "BUY"]
                 candidate = {key: prior.get(key) for key in (
                     "instrument", "ticker", "venue", "strategy_class", "horizon", "thesis", "gate", "audit_status",
                     "recommendation", "priority", "bucket", "stance", "proposed_correction",
@@ -2260,15 +2416,20 @@ class CoreBridgeMixin:
                     return candidate, proof
                 candidate.update({
                     "live_state": {**post, "stock": names[book]}, "protection_classification": "REPAIR_REQUIRED",
-                    **{k: arguments[k] for k in ("pending_protection", "protection_reason", "next_gate")},
+                    **{k: arguments[k] for k in ("protection_reason", "next_gate")},
+                    **({} if campaign_review else {"pending_protection": arguments["pending_protection"]}),
                 })
                 return candidate, proof
 
-            candidate, proof = capture()
-            register = (self.position_strategy_registry.complete_mixed_protection if completing
+            observation = {} if prior.get("campaign") else None
+            candidate, proof = capture(observation)
+            registration = {**candidate, **observation} if observation else candidate
+            register = (self.position_strategy_registry.reconcile_campaign if campaign_review
+                        else self.position_strategy_registry.complete_mixed_protection if completing
                         else self.position_strategy_registry.reconcile_mixed_position)
             result = register(
-                **scope, candidate=candidate, verified_proof=proof, confirm=confirmed, expected_fingerprint=expected,
+                **scope, candidate=registration, verified_proof=proof, confirm=confirmed, expected_fingerprint=expected,
+                **({"execution_ids": arguments["execution_ids"]} if campaign_review else {}),
             )
             response = {**result, "dry_run": not confirmed, "broker_mutation": False, "trade_authority": False,
                         "registry_write_committed": confirmed, "governance_review_eligible": False, "snapshot_atomic": False,
@@ -2581,21 +2742,24 @@ class CoreBridgeMixin:
                 has_history = live_state.get("campaign_history_count", 0) or live_state.get("mixed_reconciliation_count", 0)
                 has_campaign = (live_state.get("position_strategy") or {}).get("campaign") is not None
                 prior_entry = self.position_strategy_registry.lookup(account_id, orderbook_id) if transition or has_history or has_campaign else None
-                mixed_sale = bool(transition is not None and prior_entry and prior_entry.get("campaign")
-                                  and prior_entry.get("mixed_reconciliation_history"))
+                reviewed_sale = bool(transition is not None and prior_entry and prior_entry.get("campaign") and (
+                    prior_entry.get("mixed_reconciliation_history") or prior_entry.get("exposure_review_history")
+                    or actual_fingerprint["active_sell_count"] and prior_entry["campaign"].get("baseline_at")))
                 refresh_inventory = bool((has_history or has_campaign) and prior_entry and transition is None
                                          and not requested.get("preserve_audit_exception_fingerprint")
                                          and position_strategy_live_fingerprint(prior_entry) != actual_fingerprint)
-                if mixed_sale or refresh_inventory or split_sale:
+                observation = {} if has_campaign and (transition is not None or refresh_inventory) else None
+                if reviewed_sale or refresh_inventory or split_sale:
                     if not prior_entry:
                         raise ValueError("A campaign transition or inventory refresh requires an existing reviewed plan.")
                     exact_scope = {**self.require_exact_position_scope(arguments), "orderbook_id": orderbook_id}
                     proof = self.verified_position_review(
                         avanza, exact_scope, prior_entry, campaign_review=refresh_inventory and has_campaign, split_sale=split_sale,
+                        observation=observation,
                     )
                     if proof["post_fingerprint"] != actual_fingerprint:
                         raise ValueError("Native exposure changed during the position review.")
-                    if mixed_sale or refresh_inventory:
+                    if reviewed_sale or refresh_inventory:
                         candidate["verified_exposure_review"] = proof
                     if refresh_inventory:
                         inventory_reviews[orderbook_id] = (exact_scope, prior_entry, proof)
@@ -2609,7 +2773,7 @@ class CoreBridgeMixin:
                     candidate["campaign_transition"] = transition
                     if split_sale:
                         candidate["verified_sell_source"] = proof
-                    elif mixed_sale:
+                    elif reviewed_sale:
                         if len(proof["fills"]) != 1 or proof["sell_count"] != 1:
                             raise ValueError("A mixed campaign transition requires one independent new native SELL.")
                         candidate["verified_sell_source"] = {**proof["fills"][0],
@@ -2618,8 +2782,11 @@ class CoreBridgeMixin:
                         candidate["verified_sell_source"] = self.verified_campaign_sell_source(
                             avanza, account_id=account_id, orderbook_id=orderbook_id,
                             transition=transition, prior_entry=prior_entry,
+                            observation=observation,
                         )
-                    transition_proofs[orderbook_id] = proof if mixed_sale or split_sale else candidate["verified_sell_source"]
+                    transition_proofs[orderbook_id] = proof if reviewed_sale or split_sale else candidate["verified_sell_source"]
+                if observation:
+                    candidate.update(observation)
                 candidates.append(candidate)
                 previews.append(
                     {

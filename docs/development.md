@@ -426,6 +426,11 @@ a stale fingerprint:
   BUY-only replay must explain the entire holding increase. Preserve the
   campaign, including its **absolute** floor, sale allowance and amount
   consumed; check active plus open SELLs against the remainder.
+- The named frozen-campaign reconciliation replays from `baseline_at` even
+  when the last plan update is newer. Test gross sale charges against split
+  executions, rebuys and previously allocated sources. Both native stop
+  sides must match durable records. Confirmation binds the review text,
+  exact source evidence and campaign preimage, and never certifies protection.
 - Without a frozen campaign, a calibrated plan with closed sale history can
   be refreshed after a complete mixed-inventory replay. This records the
   executions and current reviewed stops, not campaign sale or recovery credit.

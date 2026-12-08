@@ -3112,3 +3112,21 @@ def test_campaign_history_only_non_sale_refresh_retains_prior_sale_and_allows_la
     result = reopened.register_campaign_baselines(**args, expected_fingerprint=token, confirm=True)
     assert result["items"][0]["campaign"]["baseline_history_offset"] == 1
     assert result["items"][0]["campaign"]["approved_baseline_antal"] == 10
+
+
+def test_campaign_reconciliation_cannot_be_substituted_by_a_client_checkpoint(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "plans.json")
+    held = live_state(holding=10)
+    registry.register_many_existing([candidate(held)], **_REVIEW)
+    approval = _baseline_request(held, pct=0.50)
+    token = registry.register_campaign_baselines(**approval)["fingerprint"]
+    registry.register_campaign_baselines(**approval, confirm=True, expected_fingerprint=token)
+    before = registry.lookup("acc-1", "ob-1")
+    after = {**held, "holding": 9, "active_buy_volume": 4}
+    # Neither a client-provided replacement history nor its alleged intermediate
+    # exposure permits ordinary registration to move the frozen fingerprint.
+    with pytest.raises(ValueError, match="verified transition"):
+        registry.register_many_existing([{**candidate(after), "campaign_history": [],
+                                          "exposure_review_history": [{"kind": "CAMPAIGN_RECONCILIATION",
+                                                                       "post_fingerprint": after}]}], **_REVIEW)
+    assert PositionStrategyRegistry(registry.path).lookup("acc-1", "ob-1") == before

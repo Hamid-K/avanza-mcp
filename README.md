@@ -482,6 +482,7 @@ For multi-session setups:
 | `avanza_position_strategy_register_batch` | Preview or register reviewed plans against exact live exposure. For a frozen campaign, verify order changes or BUY-only fills without resetting sale limits; a new campaign SELL requires an explicit verified `campaign_transition`. Private metadata only. |
 | `avanza_position_strategy_reconcile_pending` | Reconcile native fills and current SELL stops. Record a shortfall as `REPAIR_REQUIRED`, or record calibrated protection when verified stops exactly cover an existing pending target remaining after sales and any ordered rebuys. |
 | `avanza_position_strategy_complete_pending` | Review a later stop-only repair: unchanged executions and original stops, plus the named additional active SELL stops, must match the pending target and retained core exactly. Metadata only. |
+| `avanza_position_strategy_reconcile_campaign` | Replay a frozen campaign from its baseline and record exact new executions and current BUY/SELL stops under `REPAIR_REQUIRED`. Registry only; no replenishment of sale allowance or protection certification. |
 | `avanza_position_strategy_retire` | Preview or archive one closed position’s private plan after exact final SELL, zero holding and order readback. Requires the preview fingerprint for confirmation. No orders, trade authority, or account-wide pruning. |
 | `avanza_position_campaign_baseline_register` | Initialize immutable sale limits on a reviewed position. Use fresh holdings for a new campaign, or supply `pending_review_fingerprint` to recover the pre-sale holding and charge verified sales since that decision. Preview before confirming; no orders or trade authority. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
@@ -594,6 +595,12 @@ be unchanged. If only BUYs filled, their total must explain the entire
 holding increase. Neither refresh changes the campaign baseline, frozen core
 floor, cumulative sale allowance or amount already consumed. Active and open
 SELLs must still fit the remaining allowance.
+
+For a stale frozen campaign with mixed fills or changed BUY stops, use
+`avanza_position_strategy_reconcile_campaign`. Supply the exact new execution
+IDs (`[]` for exposure-only drift), reason and next gate. The bridge verifies
+the whole campaign chronology, charges gross sales once, and records the
+unresolved position. See [Frozen campaign reconciliation](docs/operations.md#frozen-campaign-reconciliation).
 
 To charge a new campaign sale, supply `campaign_transition` with the durable
 SELL ID, date, Antal and reviewed pre/post fingerprints. This path requires

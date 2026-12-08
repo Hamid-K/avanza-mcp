@@ -431,6 +431,7 @@ replace or govern that path.
 | `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |
 | `avanza_position_strategy_reconcile_pending` | Reconcile a stale position or an existing pending plan against native fills and current stops. Record an uncovered residual as pending, or an exactly covered post-sale residual as calibrated. Confirm with the preview fingerprint; private metadata only. |
 | `avanza_position_strategy_complete_pending` | Record an independently verified stop-only repair for one mixed-history pending position. Does not place or authorize any order or certify the account. |
+| `avanza_position_strategy_reconcile_campaign` | Bind stale frozen-campaign exposure to booked executions and both sides of the active stop registry. Always records `REPAIR_REQUIRED`, never broker or governance completion. |
 | `avanza_position_strategy_retire` | Preview or archive one exact closed-book plan and preserve its complete preimage and history. Requires independent final SELL and zero-exposure evidence. Private metadata only. |
 | `avanza_position_campaign_baseline_register` | Initialize immutable campaign limits from a fresh holding, or use `pending_review_fingerprint` to replay the original pre-sale holding and charge subsequent gross sales. Confirm atomically against fresh evidence. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
@@ -612,6 +613,60 @@ its normal active SELL equality rule is unchanged. Check the discovered
 `registry_write_committed` separately from `ok`: an honest repair record is
 persisted while the account audit remains blocked. Never place an order on
 the strength of pending metadata.
+
+#### Frozen campaign reconciliation
+
+Preview `avanza_position_strategy_reconcile_campaign` with `tenant_session_id`,
+`account_id`, `orderbook_id`, `execution_ids` (every **new** booked BUY or SELL
+ID exactly once, or `[]` for exposure-only drift), `protection_reason` and `next_gate`.
+Do not supply fingerprints of hypothetical intermediate holdings or order rows.
+The preview returns the verified fills, source hashes and current stop terms.
+Already recorded fills are checked against the baseline replay, not charged
+again. The remaining sale allowance is before outstanding SELL stops; those
+stops must also fit the allowance and preserve the absolute floor.
+An equal-sized later BUY can restore the holding but not the sale allowance.
+Reconcile that round trip even if the current fingerprint is unchanged.
+After a review of both stop sides, use `execution_ids: []` for a verified
+same-volume stop replacement. The audit checks both sides against recorded
+stop identities and execution terms. Updating a metadata timestamp alone
+does not change exposure or justify another write.
+
+A plan-text edit does not advance the native execution checkpoint. Incremental
+refreshes must cover the interval since the last native transaction request;
+processing time is not evidence that a later fill was absent. Once both stop
+sides have been reviewed, an incremental BUY refresh checks both again.
+If no precise checkpoint survives, use the full reconciliation instead.
+
+A legacy receipt with only a reporting day cannot order a new fill on that
+day. For a singular sale with no read window, a new fill must provably follow
+the recorded sale review, not merely its trade date. An anchored baseline
+with a registration timestamp uses that timestamp, not end of day. A date-only
+baseline-day fill must match the earlier inventory proof by side, durable ID
+and native row hash. Overlapping cash receipts must replay unchanged, and an
+old cash ID cannot become an execution ID even outside the replay window.
+
+The position must remain held. Fund orders, missing or changed stop metadata,
+a pending target decision, a holding exception, incomplete history and
+ambiguous opposite-side ordering block this path. A dated, booked SEK
+`WITHDRAW/RISK_COST` debit can be excluded as cash; a provisional risk-premium
+posting cannot. Wait for booking rather than omitting the row.
+
+Regular orders also block reconciliation, with one no-fill migration: a
+legacy BUY-only campaign receipt lacks its capture time, the only fingerprint
+change is one newly open regular BUY, and `execution_ids` is empty. The
+entire baseline history must replay, including **every** earlier fill, with
+no new executions. Current stops must match every previously attested row.
+The preview identifies the native order, quantity, price, validity and raw
+row hash. Partial, ambiguous, unsupported or multiple orders are not migrated.
+Confirm the exact preview to record the exposure as `REPAIR_REQUIRED`; this
+neither places the BUY nor counts it as a fill.
+
+Confirm in MCP R/W with `confirm: true` and the preview's `fingerprint` as
+`expected_fingerprint`. Check both `registry_write_committed` and
+`metadata_readback_confirmed`: the latter requires the stored plan and a
+fresh broker read to match. A committed entry remains `REPAIR_REQUIRED`;
+this operation does not authorize or modify orders, prove a stop's terminal
+cause, or credit a sale lot as recovered.
 
 #### Reconciling fills to a pending or covered target
 

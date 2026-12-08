@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added registry-only reconciliation for frozen campaigns with mixed booked
+  fills or active BUY stops. It preserves gross sale charges and the frozen
+  floor, records exact native evidence, and leaves protection unresolved.
+  Mixed chronology now recognizes booked SEK `WITHDRAW/RISK_COST` debits;
+  provisional postings still block reconciliation.
+
 - Block absent BUY reservation retirement on ambiguous same-account/instrument executions, including different-ID provisional and cancelled partial fills, without conflating active tail orders.
 
 - Added evidence-bound retirement of completely absent BUY reservations back

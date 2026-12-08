@@ -1106,22 +1106,63 @@ def _reviewed_sell_rows(entry: dict) -> list:
     return mixed[-1]["verified_proof"]["current_stops"] if mixed else []
 
 
+def campaign_tracks_stop_rows(prior):
+    return any("current_buy_stops" in step["proof"] for step in reversed(prior.get("exposure_review_history", [])))
+
+
 def campaign_exposure_anchor(prior: dict) -> str:
-    """The newer independently recorded checkpoint, never a caller's snapshot timestamp."""
-    plan_stamp = prior.get("updated_at")
+    """Only an actual inventory observation can start an incremental refresh."""
     campaign = prior.get("campaign") or {}
-    baseline_stamp = campaign.get("baseline_at")
-    plan_time, baseline_time = _aware_timestamp(plan_stamp), _aware_timestamp(baseline_stamp)
-    if plan_time is None or baseline_time is None:
-        raise ValueError("Campaign exposure review requires dated plan and baseline checkpoints.")
-    return baseline_stamp if baseline_time > plan_time else plan_stamp
+    stamp = prior.get("campaign_inventory_verified_at")
+    if not stamp:
+        if (prior.get("campaign_history", [])[campaign.get("baseline_history_offset", 0):]
+            or any(_campaign_proofs(prior, post_freeze=True))):
+            raise ValueError("Missing precise native inventory checkpoint; use full campaign reconciliation.")
+        stamp = campaign.get("registered_at") or campaign.get("baseline_at")
+    observed, baseline = _aware_timestamp(stamp), _aware_timestamp(campaign.get("baseline_at"))
+    if not observed or not baseline or not baseline <= observed <= datetime.now(timezone.utc):
+        raise ValueError("Campaign exposure review requires a valid dated native checkpoint.")
+    return stamp
+
+
+def legacy_open_buy_migration(prior, live):
+    """Only a BUY-only receipt without a capture clock and one newly open regular BUY qualifies."""
+    reviews = prior.get("exposure_review_history", [])
+    if (live.get("open_buy_count") != 1 or prior.get("campaign_inventory_verified_at")
+        or not reviews or reviews[-1]["kind"] != "CAMPAIGN_BUY_REFRESH"):
+        return False
+    tip = _review_tip(prior)
+    if (not tip or tip.get("chronology_complete") is not True or not tip.get("fills")
+        or not all(r.get("side") == "BUY" for r in tip["fills"])):
+        return False
+    before, after = position_strategy_live_fingerprint(prior), position_strategy_live_fingerprint(live)
+    return (tip["post_fingerprint"] == before and not before["open_buy_count"] and not after["open_sell_count"]
+            and after["open_buy_count"] == 1 and after["open_buy_volume"] > 0
+            and all(before[k] == after[k] for k in before if k not in {"open_buy_count", "open_buy_volume"}))
+
+
+def _surviving_stop_terms(old, current, *, require_digest):
+    if (not old or stoploss_strategy_fingerprint(old["reviewed_stop_record"])
+        != stoploss_strategy_fingerprint(current["reviewed_stop_record"])):
+        return False
+    if "native_execution_terms" not in old:
+        return not require_digest
+    return (_native_digest(old.get("native_row_sha256"))
+            and old["native_row_sha256"] == current.get("native_row_sha256")
+            and old["native_execution_terms"] == current.get("native_execution_terms"))
+
+
+def _reject_cash_execution_overlap(ids, previous):
+    cash = previous.get("native_chronology", {}).get("excluded_cash_hashes", {})
+    if not ids.isdisjoint(cash) or not ids.isdisjoint(previous.get("excluded_cash_source_ids", ())):
+        raise ValueError("Historical cash source ID reused as an execution.")
 
 
 def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     pre, post = position_strategy_live_fingerprint(prior), position_strategy_live_fingerprint(live)
     scope = {"account_id": pre["account_id"], "orderbook_id": pre["orderbook_id"], "tenant_session_id": tenant}
     campaign_review = prior.get("campaign") is not None and transition is None
-    expected_anchor = campaign_exposure_anchor(prior) if campaign_review else prior["updated_at"]
+    expected_anchor = campaign_exposure_anchor(prior) if (prior.get("campaign") or {}).get("baseline_at") else prior["updated_at"]
     if (not isinstance(proof, dict) or not tenant or any(proof.get(k) != v or prior.get(k) != v for k, v in scope.items())
         or proof.get("prior_plan_sha256") != _digest(prior) or proof.get("chronology_anchor") != expected_anchor
         or proof.get("pre_fingerprint") != pre or proof.get("post_fingerprint") != post
@@ -1168,6 +1209,9 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
     # campaign transition is appended below. Still verify the current stops.
     elif not (transition and "source_transactions" in transition):
         _one_side_inventory(fills, scope, pre, post, anchor, now, proof, transition, side, campaign_review=campaign_review)
+    if campaign_tracks_stop_rows(prior):
+        for current_side in ("SELL", "BUY"):
+            _mixed_current_stops(proof, scope, live, post, anchor, now, campaign_side=current_side)
     rows = proof.get("current_stops")
     if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
         or len({row.get("stop_loss_id") for row in rows}) != len(rows)
@@ -1184,9 +1228,8 @@ def _verified_exposure_step(prior, live, proof, tenant, transition, candidate):
                              or row.get("native_source") != "AVANZA_ACTIVE_STOP_AND_REGISTRY"):
             raise ValueError("Mixed inventory refresh requires exact durable and native SELL evidence.")
     if transition:
-        originals = {row["stop_loss_id"]: stoploss_strategy_fingerprint(row["reviewed_stop_record"])
-                     for row in _reviewed_sell_rows(prior)}
-        if any(originals.get(row["stop_loss_id"]) != row["reviewed_stop_record"] for row in rows):
+        originals = {r["stop_loss_id"]: r for r in _reviewed_sell_rows(prior)}
+        if any(not _surviving_stop_terms(originals.get(row["stop_loss_id"]), row, require_digest=True) for row in rows):
             raise ValueError("Post-sale surviving SELL rows must retain their exact prior terms.")
     reviews = prior.get("exposure_review_history", [])
     kind = (("CAMPAIGN_BUY_REFRESH" if fills else "CAMPAIGN_EXPOSURE_ONLY") if campaign_review
@@ -1260,11 +1303,12 @@ def _verified_sell_group(transition, proof, prior, post):
     pre = position_strategy_live_fingerprint(prior)
     _exact_fingerprint(prior)
     _exact_fingerprint(post)
-    anchor = _aware_timestamp(prior["updated_at"])
+    anchor_stamp = campaign_exposure_anchor(prior) if (prior.get("campaign") or {}).get("baseline_at") else prior["updated_at"]
+    anchor = _aware_timestamp(anchor_stamp)
     now = datetime.now(timezone.utc)
     if (not anchor or anchor > now or proof.get("prior_plan_sha256") != _digest(prior)
         or proof.get("pre_fingerprint") != pre or proof.get("post_fingerprint") != post
-        or proof.get("chronology_anchor") != prior["updated_at"] or proof.get("chronology_complete") is not True
+        or proof.get("chronology_anchor") != anchor_stamp or proof.get("chronology_complete") is not True
         or any(proof.get(k) != v for k, v in scope.items())):
         raise ValueError("Split SELL proof scope, chronology anchor or position fingerprint mismatch.")
     stockholm = ZoneInfo("Europe/Stockholm")
@@ -1298,7 +1342,7 @@ def _verified_sell_group(transition, proof, prior, post):
         if (q <= 0 or _quantity(row.get("antal"), "native SELL Antal") != q or row.get("executed_at") != stamp
             or any(row.get(k) != v for k, v in scope.items()) or row.get("side") != "SELL"
             or row.get("durable") is not True or row.get("chronology_complete") is not True
-            or row.get("chronology_anchor") != prior["updated_at"] or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
+            or row.get("chronology_anchor") != anchor_stamp or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
             or not _native_digest(row.get("native_row_sha256")) or row.get("signed_antal") != -item["source_antal"]
             or _quantity(row.get("source_price"), "native price") <= 0 or _quantity(row.get("source_amount"), "native amount") <= 0
             or row.get("signed_amount") != row["source_amount"]):
@@ -1432,9 +1476,10 @@ def _validated_campaign_transition(
         sold = _campaign_consumed(campaign, history) + Decimal(str(source_antal))
         if sold > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
             raise ValueError("campaign_transition exceeds cumulative sale allowance.")
-        if multi and sold + Decimal(str(live_fingerprint["active_sell_volume"])) + Decimal(str(live_fingerprint["open_sell_volume"])) > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
+        outstanding = Decimal(str(live_fingerprint["active_sell_volume"])) + Decimal(str(live_fingerprint["open_sell_volume"]))
+        if sold + outstanding > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
             raise ValueError("Remaining SELL exposure exceeds the post-fill campaign allowance.")
-        if live_fingerprint["holding"] < float(campaign["frozen_core_floor_antal"]):
+        if Decimal(str(live_fingerprint["holding"])) - outstanding < Decimal(str(campaign["frozen_core_floor_antal"])):
             raise ValueError("campaign_transition breaches frozen core floor.")
     return {
         "transition_id": transition_id,
@@ -1486,7 +1531,10 @@ def _verified_single_sell(requested, verified_source, existing, live_fingerprint
     if verified_source.get("intervening_source_ids") != [source_id]:
         raise ValueError("campaign_transition requires the selected SELL as the sole intervening source.")
     prior_updated_at = str(existing.get("updated_at") or "").strip()
-    if not prior_updated_at or verified_source.get("chronology_anchor") != prior_updated_at:
+    compatible = verified_source.get("chronology_anchor") == prior_updated_at
+    if not compatible and (existing.get("campaign") or {}).get("baseline_at"):
+        compatible = verified_source.get("chronology_anchor") == campaign_exposure_anchor(existing)
+    if not prior_updated_at or not compatible:
         raise ValueError("campaign_transition chronology anchor does not match the prior plan.")
     return source_antal
 
@@ -1705,15 +1753,14 @@ def build_position_strategy_live_states(
             state[volume_key] + _row_volume(stoploss)
         )
         state[count_key] += 1
-        if side == "SELL":
-            state["active_sell_rows"].append(
-                {
-                    "stop_loss_id": _row_stop_loss_id(stoploss) or None,
-                    "antal": _row_volume(stoploss),
-                }
-            )
-            if state["orderbook_id"] in stop_fingerprint_books:
-                state["active_sell_rows"][-1]["broker_fingerprint"] = stoploss_strategy_fingerprint(stoploss)
+        exact = state["orderbook_id"] in stop_fingerprint_books
+        if side == "SELL" or exact:
+            row = {"stop_loss_id": _row_stop_loss_id(stoploss) or None, "antal": _row_volume(stoploss)}
+            if exact:
+                fp = row["broker_fingerprint"] = stoploss_strategy_fingerprint(stoploss)
+                row["native_row_sha256"] = _digest({"status": "ACTIVE", **fp, "currency": stoploss.get("currency"),
+                                                    "order_valid_days": stoploss.get("order_valid_days")})
+            state.setdefault(f"active_{side.lower()}_rows", []).append(row)
 
     for order in open_orders:
         if _row_account_id(order) not in {"", account_token}:
@@ -1773,7 +1820,7 @@ def _execution_day(value: Any, anchor: datetime, as_of: datetime, *, live_readba
     raise ValueError("Execution must unambiguously follow the review and not be future-dated.")
 
 
-def _mixed_review_context(prior, scope, candidate, proof, *, completing=False):
+def _mixed_review_context(prior, scope, candidate, proof, *, completing=False, campaign=False):
     """Validate the shared native scope, CAS preimage, and exact exposure measurements."""
     if not isinstance(candidate, dict) or not isinstance(proof, dict):
         raise ValueError("Mixed reconciliation requires a candidate and verified proof.")
@@ -1781,7 +1828,7 @@ def _mixed_review_context(prior, scope, candidate, proof, *, completing=False):
         or prior.get("source") != "MCP_REVIEWED_CLEAN_SHEET"
         or proof.get("prior_plan_sha256") != _digest(prior)):
         raise ValueError("Mixed reconciliation scope, origin or prior plan digest mismatch.")
-    if ((not completing and prior.get("campaign") is not None) or prior.get("campaign_history", []) != []
+    if (not campaign and ((not completing and prior.get("campaign") is not None) or prior.get("campaign_history", []) != [])
         or prior.get("audit_exception") is not None or candidate.get("campaign") is not None
         or candidate.get("campaign_transition") is not None or candidate.get("audit_exception") is not None
         or candidate.get("preserve_audit_exception_fingerprint")):
@@ -1799,16 +1846,17 @@ def _mixed_review_context(prior, scope, candidate, proof, *, completing=False):
         if not isinstance(actual, dict) or actual != expected:
             raise ValueError(f"Mixed reconciliation {key} mismatch.")
         _exact_fingerprint(actual)
+    stamp = prior["campaign"].get("baseline_at") if campaign else prior.get("updated_at")
     if (any(proof.get(k) is not True for k in ("chronology_complete", "stop_evidence_complete", "current_orders_verified"))
-        or proof.get("chronology_anchor") != prior.get("updated_at")
+        or proof.get("chronology_anchor") != stamp
         or proof.get("intermediate_stop_lifecycle") != "UNKNOWN"
-        or proof.get("current_orders") != []
+        or not isinstance(proof.get("current_orders"), list) or not campaign and proof["current_orders"]
         or any(type(proof.get(k)) is not int or proof[k] != 0
                for k in ("fund_order_count", "failed_order_count", "unresolved_order_count"))):
         raise ValueError("Mixed reconciliation requires complete scoped native executions and no unresolved orders.")
     if any(post[k] != scope[k] for k in ("account_id", "orderbook_id")):
         raise ValueError("Mixed review live scope mismatch.")
-    anchor = _aware_timestamp(prior.get("updated_at"))
+    anchor = _aware_timestamp(stamp)
     if anchor is None:
         raise ValueError("Mixed review needs a dated existing plan.")
     return live, pre, post, anchor
@@ -1894,7 +1942,8 @@ def _sale_inventory(fills, scope, pre, post, anchor, as_of, *, live_readback=Fal
     return ids, sold, bought
 
 
-def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, live_readback=False, date_only_rebuy=False) -> set[str]:
+def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, live_readback=False,
+                     date_only_rebuy=False, proven_anchor_rows=None) -> set[str]:
     """Prove inventory parity without assigning commissions, lot credit, or intraday order."""
     if not isinstance(fills, list) or not all(isinstance(row, dict) for row in fills):
         raise ValueError("Mixed reconciliation requires durable BUY and SELL fills.")
@@ -1908,8 +1957,12 @@ def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, l
             or row.get("durable") is not True or row.get("native_source") != "AVANZA_TRANSACTIONS_DETAILS"
             or not _native_digest(row.get("native_row_sha256"))):
             raise ValueError("Mixed fill scope or native execution evidence mismatch.")
-        day = _execution_day(row.get("executed_at"), anchor, decision,
-                             live_readback=live_readback or (date_only_rebuy and row["side"] == "BUY"))
+        if (proven_anchor_rows and proven_anchor_rows.get(row["transaction_id"]) == (row["side"], row["native_row_sha256"])
+            and row.get("executed_at") == anchor.astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat()):
+            day = date.fromisoformat(row["executed_at"])
+        else:
+            day = _execution_day(row.get("executed_at"), anchor, decision,
+                                 live_readback=live_readback or (date_only_rebuy and row["side"] == "BUY"))
         antal = _quantity(row.get("antal"), "fill Antal")
         amount = _quantity(row.get("source_amount"), "fill amount")
         price = _quantity(row.get("source_price"), "fill price")
@@ -1934,13 +1987,14 @@ def _mixed_inventory(fills, scope, pre, post, anchor, decision, *, sides=None, l
     return set(ids)
 
 
-def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivors=None) -> None:
+def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivors=None, campaign_side=None) -> None:
     """Join independently reviewed stop records to current broker exposure, not fills."""
     stockholm = ZoneInfo("Europe/Stockholm")
+    side = campaign_side or "SELL"
     current: dict[str, Decimal] = {}
     seen: set[str] = set()
     for field in ("current_stops", "absent_stops"):
-        rows = proof.get(field)
+        rows = proof.get("current_buy_stops" if field == "current_stops" and side == "BUY" else field)
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError(f"Mixed reconciliation requires verified {field}.")
         active = field == "current_stops"
@@ -1951,7 +2005,7 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
                 or stop_id in seen or not isinstance(record, dict)
                 or any(row.get(k) != v or record.get(k) != v for k, v in scope.items())
                 or any(row.get(k) != record.get(k) for k in ("stop_loss_id", "side", "valid_until", "recorded_at"))
-                or row.get("side") != "SELL" or not _native_digest(row.get("native_row_sha256"))
+                or row.get("side") != side or not _native_digest(row.get("native_row_sha256"))
                 or record.get("source") == "UNKNOWN"
                 or any(not isinstance(record.get(k), str) or not record[k].strip()
                        for k in ("source", "strategy_intent", "strategy_reason", "trigger_type",
@@ -1960,6 +2014,8 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
                        for k in ("trigger_value", "order_price"))):
                 raise ValueError("Mixed stop identity, scope or durable source metadata mismatch.")
             execution_terms = row.get("native_execution_terms")
+            if campaign_side and (not active or execution_terms is None):
+                raise ValueError("Campaign reconciliation requires current native stop execution terms.")
             if active and "native_execution_terms" in row:
                 if (not isinstance(execution_terms, dict) or set(execution_terms) != {"order_valid_days", "currency"}
                     or row["native_row_sha256"] != _digest({"status": "ACTIVE", **stoploss_strategy_fingerprint(record), **execution_terms})):
@@ -1983,7 +2039,7 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
             except (KeyError, ValueError, TypeError):
                 raise ValueError("Mixed stop needs a broker validity date.") from None
             if (not recorded or not updated or not recorded <= updated <= decision
-                or not retained and recorded <= anchor
+                or not campaign_side and not retained and recorded <= anchor
                 or valid.isoformat() != row["valid_until"] or valid < recorded.astimezone(stockholm).date()):
                 raise ValueError("Mixed stop chronology is ambiguous.")
             if active:
@@ -1999,10 +2055,11 @@ def _mixed_current_stops(proof, scope, live, post, anchor, decision, *, survivor
                 raise ValueError("Absent SELL stop proves neither execution nor terminal cause.")
     if survivors is not None and not survivors.keys() <= current.keys():
         raise ValueError("Previously reviewed surviving SELL row disappeared.")
-    if len(current) != post["active_sell_count"] or sum(current.values()) != Decimal(str(post["active_sell_volume"])):
-        raise ValueError("Verified active SELL stops do not explain present exposure.")
-    if "active_sell_rows" in live:
-        live_rows = live["active_sell_rows"]
+    group = f"active_{side.lower()}"
+    if len(current) != post[group + "_count"] or sum(current.values()) != Decimal(str(post[group + "_volume"])):
+        raise ValueError(f"Verified active {side} stops do not explain present exposure.")
+    if group + "_rows" in live:
+        live_rows = live[group + "_rows"]
         if (not isinstance(live_rows, list) or len(live_rows) != len(current)
             or not all(isinstance(r, dict) for r in live_rows)
             or {r.get("stop_loss_id"): _quantity(r.get("antal"), "live stop Antal") for r in live_rows} != current):
@@ -2060,12 +2117,265 @@ def _verify_mixed_completion(prior, scope, candidate, proof) -> str:
     return review_status
 
 
+def _campaign_proofs(prior, *, post_freeze=False):
+    for step in prior.get("exposure_review_history", []):
+        if post_freeze and not step["kind"].startswith("CAMPAIGN_"):
+            continue
+        yield step["proof"]
+    for step in prior.get("mixed_reconciliation_history", []):
+        if post_freeze and not step["prior_plan"].get("campaign"):
+            continue
+        yield step["verified_proof"]
+    for sale in prior.get("campaign_history", [])[prior["campaign"].get("baseline_history_offset", 0):]:
+        if "verified_sell_sources" in sale:
+            yield {"fills": sale["verified_sell_sources"], "native_chronology": sale["native_chronology"]}
+    if not post_freeze and "baseline_replay" in prior["campaign"]:
+        yield prior["campaign"]["baseline_replay"]
+
+
+def campaign_replay_window_start(prior):
+    """Include older overlapping cash windows: legacy receipts have hashes, not individual cash dates."""
+    baseline = _aware_timestamp(prior["campaign"].get("baseline_at"))
+    if not baseline:
+        raise ValueError("Campaign reconciliation requires a dated baseline.")
+    start = baseline_day = baseline.astimezone(ZoneInfo("Europe/Stockholm")).date()
+    for proof in _campaign_proofs(prior):
+        native = proof.get("native_chronology", {})
+        if native.get("excluded_cash_hashes") and date.fromisoformat(native["date_range"]["to"]) >= baseline_day:
+            start = min(start, date.fromisoformat(native["date_range"]["from"]))
+    return start
+
+
+def campaign_baseline_day_sources(prior):
+    """Only native rows already proven post-baseline by one-sided inventory parity may cross this boundary."""
+    day = datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat()
+    known = {}
+    def retain(rows):
+        for r in rows:
+            side = r["side"]
+            if (r["executed_at"] == day and r.get("chronology_basis") == f"COMPLETE_{side}_INVENTORY_PARITY"
+                and side in {"BUY", "SELL"} and _native_digest(r.get("native_row_sha256"))):
+                sid, terms = r["transaction_id"], (side, r["native_row_sha256"])
+                if known.setdefault(sid, terms) != terms:
+                    raise ValueError("Conflicting prior baseline-day native proof.")
+    for step in prior.get("exposure_review_history", []):
+        if step["kind"] in {"CAMPAIGN_BUY_REFRESH", "CAMPAIGN_SELL"}:
+            retain(step["proof"]["fills"])
+    for sale in prior.get("campaign_history", [])[prior["campaign"].get("baseline_history_offset", 0):]:
+        retain(sale.get("verified_sell_sources", []))
+    return known
+
+
+def _legacy_singular_bound(prior):
+    """A plan already containing a windowless sale bounds when its verification could have occurred."""
+    history = prior.get("campaign_history", [])
+    bound = None
+    for sale in history[prior["campaign"].get("baseline_history_offset", 0):]:
+        if "source_transaction_id" in sale:
+            stamp = _aware_timestamp(prior.get("legacy_singular_recorded_by") or prior.get("updated_at"))
+            source = sale["source_transaction_at"]
+            executed = _aware_timestamp(source)
+            if (not stamp or (executed > stamp if executed else
+                              date.fromisoformat(source) > stamp.astimezone(ZoneInfo("Europe/Stockholm")).date())):
+                raise ValueError("Legacy singular sale contradicts its recorded chronology.")
+            bound = stamp
+    return bound
+
+
+def _campaign_inventory_cutoff(prior, baseline):
+    stamp = prior.get("campaign_inventory_verified_at")
+    if stamp is not None:
+        observed = _aware_timestamp(stamp)
+        if not observed or observed < baseline or observed > datetime.now(timezone.utc):
+            raise ValueError("Invalid native campaign inventory checkpoint.")
+        return observed
+    # Legacy receipts without a capture clock cannot disambiguate a new fill
+    # on their last broker-local day. Never advance on a metadata-only write.
+    cutoff = _aware_timestamp(prior["campaign"].get("registered_at")) or baseline
+    bound = _legacy_singular_bound(prior)
+    if bound is not None:
+        cutoff = max(cutoff, bound)
+    for p in _campaign_proofs(prior, post_freeze=True):
+        window = p.get("native_chronology", {}).get("date_range")
+        if window:
+            end = datetime.combine(date.fromisoformat(window["to"]), datetime.max.time(), ZoneInfo("Europe/Stockholm"))
+            cutoff = max(cutoff, end)
+    return cutoff
+
+
+def _campaign_replay(prior, scope, candidate, proof, execution_ids):
+    """Replay the whole frozen inventory, distinguishing already recorded fills by identity, not net Antal."""
+    campaign = _validated_existing_campaign(prior.get("campaign"))
+    if not campaign or not campaign.get("baseline_at"):
+        raise ValueError("An existing dated frozen campaign is required.")
+    live, pre, post, anchor = _mixed_review_context(prior, scope, candidate, proof, campaign=True)
+    migration = legacy_open_buy_migration(prior, post)
+    if (not post["holding"] or prior.get("pending_protection") is not None
+        or candidate.get("protection_classification") != "REPAIR_REQUIRED" or candidate.get("pending_protection")
+        or post["open_sell_count"] or post["open_buy_count"] and not migration):
+        raise ValueError("Campaign reconciliation requires a held position, no pending decision or regular orders, and REPAIR_REQUIRED.")
+    now = datetime.now(timezone.utc)
+    stockholm = ZoneInfo("Europe/Stockholm")
+    start_day = anchor.astimezone(stockholm).date()
+    window = proof.get("native_chronology", {}).get("date_range", {})
+    if (anchor > now or window.get("from") != campaign_replay_window_start(prior).isoformat()
+        or window.get("to") != now.astimezone(stockholm).date().isoformat()):
+        raise ValueError("Native campaign chronology must span the immutable baseline through today.")
+    for side in ("SELL", "BUY"):
+        _mixed_current_stops(proof, scope, live, post, anchor, now, campaign_side=side)
+    if {r["stop_loss_id"] for r in proof["current_stops"]} & {r["stop_loss_id"] for r in proof["current_buy_stops"]}:
+        raise ValueError("Duplicate active campaign stop identity.")
+
+    orders = proof["current_orders"]
+    if migration:
+        if (execution_ids != [] or len(orders) != 1 or not isinstance(orders[0], dict)
+            or any(orders[0].get(k) != v for k, v in scope.items())
+            or orders[0].get("side") != "BUY" or orders[0].get("native_source") != "AVANZA_OPEN_ORDERS"
+            or orders[0].get("status") not in {"ACTIVE", "OPEN", "WAITING", "PENDING", "QUEUED"}
+            or not isinstance(orders[0].get("order_id"), str) or not orders[0]["order_id"].strip()
+            or not _native_digest(orders[0].get("native_row_sha256"))
+            or _quantity(orders[0].get("price"), "regular BUY price") <= 0
+            or _quantity(orders[0].get("antal"), "regular BUY volume") != _quantity(post["open_buy_volume"], "open BUY")
+            or date.fromisoformat(orders[0].get("valid_until", "")) < now.astimezone(stockholm).date()):
+            raise ValueError("Migration needs zero new executions and the exact native regular BUY.")
+        previous = _review_tip(prior)
+        for field in ("current_stops", "current_buy_stops"):
+            old = {r["stop_loss_id"]: r for r in previous.get(field, [])}
+            current = proof[field]
+            if (len(old) != len(current) or any(not _surviving_stop_terms(old.get(r["stop_loss_id"]), r, require_digest=False)
+                                                 for r in current)):
+                raise ValueError("Migration cannot change previously reviewed stop exposure.")
+    elif orders:
+        raise ValueError("Unexpected regular order evidence outside the legacy BUY migration.")
+
+    fills = proof.get("fills")
+    if not isinstance(fills, list) or not all(isinstance(r, dict) for r in fills):
+        raise ValueError("A complete list of native campaign executions is required.")
+    held = _quantity(campaign["approved_baseline_antal"], "frozen baseline")
+    floor = _quantity(campaign["frozen_core_floor_antal"], "frozen floor")
+    if fills:
+        sides = {r.get("side") for r in fills}
+        if not sides <= {"BUY", "SELL"}:
+            raise ValueError("Unsupported campaign execution side.")
+        _mixed_inventory(fills, scope, {"holding": held}, post, anchor, now, sides=sides, live_readback=True,
+                         proven_anchor_rows=campaign_baseline_day_sources(prior))
+    # Date-only postings are intervals. Never invent ordering between opposing
+    # sides with overlapping intervals, even when their net volume is zero.
+    ordered = []
+    for r in fills:
+        stamp = r["executed_at"]
+        moment = _aware_timestamp(stamp)
+        day = date.fromisoformat(stamp) if moment is None else None
+        low = moment or datetime.combine(day, datetime.min.time(), stockholm)
+        high = moment or datetime.combine(day, datetime.max.time(), stockholm)
+        if (r.get("chronology_anchor") != campaign["baseline_at"] or r.get("chronology_complete") is not True
+            or any(not isinstance(r.get(k), str) or len(r[k]) != 3 or not r[k].isascii() or not r[k].isalpha()
+                   or not r[k].isupper() for k in ("source_price_currency", "source_amount_currency"))):
+            raise ValueError("Native campaign execution lacks exact anchored economics.")
+        ordered.append((low.astimezone(timezone.utc), r["transaction_id"], high.astimezone(timezone.utc), r))
+    latest = {}
+    by_id = {}
+    for low, sid, high, row in sorted(ordered):
+        side = row["side"]
+        other = latest.get("SELL" if side == "BUY" else "BUY")
+        if other is not None and low <= other:
+            raise ValueError("Ambiguous native campaign BUY/SELL execution order.")
+        latest[side] = max(high, latest.get(side, high))
+        held += Decimal(str(row["signed_antal"]))
+        if held < floor:
+            raise ValueError("Native campaign execution breaches the frozen floor.")
+        by_id[sid] = row
+    if held != _quantity(post["holding"], "live holding"):
+        raise ValueError("Native replay does not explain the exact holding.")
+
+    history = prior.get("campaign_history", [])
+    consumed = _campaign_consumed(campaign, history)
+    known = set()
+    for sale in history[campaign.get("baseline_history_offset", 0):]:
+        for item in sale.get("source_transactions", [sale]):
+            sid = item["source_transaction_id"]
+            row = by_id.get(sid)
+            if (not row or sid in known or row["side"] != "SELL" or row["antal"] != item["source_antal"]
+                or row["executed_at"] != item["source_transaction_at"]):
+                raise ValueError("Missing, duplicated or changed previously charged native sale.")
+            known.add(sid)
+        for source in sale.get("verified_sell_sources", []):
+            if by_id[source["transaction_id"]]["native_row_sha256"] != source["native_row_sha256"]:
+                raise ValueError("Previously charged sale economics changed.")
+    # Verify both sides of all earlier post-baseline native proofs, including
+    # BUYs (which consume no allowance) and an anchored baseline's own replay.
+    cash = proof["native_chronology"]["excluded_cash_hashes"]
+    execution_ids_seen = by_id.keys() | set(proof["native_chronology"].get("excluded_pre_review_ids", ()))
+    for previous in _campaign_proofs(prior):
+        native = previous.get("native_chronology", {})
+        old_cash = native.get("excluded_cash_hashes", {})
+        _reject_cash_execution_overlap(execution_ids_seen, previous)
+        # Entire overlapping historical windows were fetched. A non-overlapping
+        # source need not recur, but the same durable ID cannot change its economics.
+        covered = old_cash and native["date_range"]["from"] >= window["from"] and native["date_range"]["to"] <= window["to"]
+        if any(cash.get(sid) != digest for sid, digest in old_cash.items() if covered or sid in cash):
+            raise ValueError("Previously reviewed campaign cash posting disappeared or changed.")
+        for sid, digest in previous.get("replayed_source_hashes", {}).items():
+            if sid not in by_id or by_id[sid]["native_row_sha256"] != digest:
+                raise ValueError("Previously replayed campaign execution disappeared or changed.")
+        for r in previous["fills"]:
+            stamp = r["executed_at"]
+            moment = _aware_timestamp(stamp)
+            if (moment <= anchor if moment else date.fromisoformat(stamp) < start_day):
+                continue
+            sid = r["transaction_id"]
+            if sid not in by_id or by_id[sid]["native_row_sha256"] != r["native_row_sha256"]:
+                raise ValueError("Missing or changed previously reviewed campaign execution.")
+            known.add(sid)
+    if sum((Decimal(str(by_id[s]["antal"])) for s in known if by_id[s]["side"] == "SELL"), Decimal(0)) != consumed:
+        raise ValueError("Native sales do not equal previously consumed campaign allowance.")
+    fresh = [r for s, r in by_id.items() if s not in known]
+    if (not isinstance(execution_ids, list) or execution_ids and _normalized_source_ids(execution_ids) != execution_ids
+        or {r["transaction_id"] for r in fresh} != set(execution_ids)):
+        raise ValueError("execution_ids must exactly name every new native execution once.")
+    if pre == post and not fresh:
+        previous = _review_tip(prior)
+        # A superseded two-sided attestation may be recovered once by a full
+        # replay. A position never tracked at row level cannot assert replacement.
+        unverified = not previous or "current_buy_stops" not in previous
+        if (unverified and not campaign_tracks_stop_rows(prior)) or not unverified and all(
+            {r["stop_loss_id"]: r["native_row_sha256"] for r in previous[key]}
+            == {r["stop_loss_id"]: r["native_row_sha256"] for r in proof[key]}
+            for key in ("current_stops", "current_buy_stops")
+        ):
+            raise ValueError("No verified campaign exposure change and no new executions.")
+    checkpoint = _campaign_inventory_cutoff(prior, anchor)
+    for row in fresh:
+        _execution_day(row["executed_at"], checkpoint, now, live_readback=True)
+    if _quantity(pre["holding"], "prior holding") + sum(Decimal(str(r["signed_antal"])) for r in fresh) != held:
+        raise ValueError("New executions do not explain the reviewed holding change.")
+    sales = [r for r in fresh if r["side"] == "SELL"]
+    sold = sum((Decimal(str(r["antal"])) for r in sales), Decimal(0))
+    remaining = _quantity(campaign["cumulative_sale_allowance_antal"], "allowance") - consumed - sold
+    outstanding = _quantity(post["active_sell_volume"], "active SELL")
+    if outstanding > remaining or held - outstanding < floor:
+        raise ValueError("Active SELL exposure breaches the remaining allowance or frozen floor.")
+    replayed = {s: r["native_row_sha256"] for s, r in by_id.items() if s in known}
+    return {**proof, "fills": fresh, "replayed_source_hashes": replayed}, sales, sold, remaining
+
+
+def _campaign_reconciliation_sale(step):
+    proof = step["proof"]
+    rows = [{"source_transaction_id": r["transaction_id"], "source_transaction_at": r["executed_at"],
+             "source_antal": r["antal"]} for r in proof["fills"] if r["side"] == "SELL"]
+    return {"transition_id": step["fingerprint"], "source_antal": step["gross_sell_antal"],
+            **(rows[0] if len(rows) == 1 else {"source_transactions": rows}),
+            "evidence_source_ids": [r["source_transaction_id"] for r in rows], "stop_terminal_cause": "UNKNOWN",
+            "pre_fingerprint": proof["pre_fingerprint"], "post_fingerprint": proof["post_fingerprint"],
+            "prior_plan": step["prior_plan"]}
+
+
 def _validate_mixed_history(entry: dict[str, Any]) -> None:
     reviews = entry.get("exposure_review_history", [])
     if not isinstance(reviews, list):
         raise ValueError("Exposure review history must be an array.")
     previous = None
-    for step in reviews:
+    for index, step in enumerate(reviews):
         if (step["previous"] != previous or step["fingerprint"] != _digest({k: v for k, v in step.items() if k != "fingerprint"})
             or any(step["proof"][k] != entry[k] for k in ("account_id", "orderbook_id", "tenant_session_id"))):
             raise ValueError("Exposure review history integrity mismatch.")
@@ -2079,9 +2389,22 @@ def _validate_mixed_history(entry: dict[str, Any]) -> None:
                 step["proof"]["pre_fingerprint"], step["proof"]["post_fingerprint"]
             ):
                 raise ValueError("Exposure review does not match the recorded campaign sale.")
-        elif step["kind"] not in {"NO_SELL_REFRESH", "MIXED_INVENTORY_REFRESH", "CAMPAIGN_EXPOSURE_ONLY", "CAMPAIGN_BUY_REFRESH"}:
+        elif step["kind"] not in {"NO_SELL_REFRESH", "MIXED_INVENTORY_REFRESH", "CAMPAIGN_EXPOSURE_ONLY",
+                                  "CAMPAIGN_BUY_REFRESH", "CAMPAIGN_RECONCILIATION"}:
             raise ValueError("Unknown exposure review kind.")
-        if not previous and not c and not m:
+        if step["kind"] == "CAMPAIGN_RECONCILIATION":
+            sales = [r for r in step["proof"]["fills"] if r["side"] == "SELL"]
+            if sales and (not c or campaign[c - 1] != _campaign_reconciliation_sale(step)):
+                raise ValueError("Campaign reconciliation lost its native sale charge.")
+            prior = {**step["prior_plan"], "campaign_history": campaign[:c - bool(sales)]}
+            if index:
+                prior["exposure_review_history"] = reviews[:index]
+            if m:
+                prior["mixed_reconciliation_history"] = mixed[:m]
+            if prior["campaign"] != entry["campaign"] or _digest(prior) != step["proof"]["prior_plan_sha256"]:
+                raise ValueError("Campaign reconciliation lost its frozen preimage.")
+            checkpoint = position_strategy_live_fingerprint(prior)
+        elif not previous and not c and not m:
             prior = step.get("prior_plan")
             if (step["kind"] not in {"CAMPAIGN_EXPOSURE_ONLY", "CAMPAIGN_BUY_REFRESH"} or not isinstance(prior, dict)
                 or prior.get("campaign") != entry.get("campaign") or _digest(prior) != step["proof"]["prior_plan_sha256"]):
@@ -2497,6 +2820,46 @@ class PositionStrategyRegistry:
                 self._save_locked()
             return deepcopy(record)
 
+    def reconcile_campaign(self, *, tenant_session_id, account_id, orderbook_id, candidate, verified_proof,
+                           execution_ids, confirm=False, expected_fingerprint=None):
+        """Append a source-bound repair checkpoint without changing the campaign or any broker order."""
+        scope = _archive_scope(tenant_session_id, account_id, orderbook_id)
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean.")
+        with self._transaction(write=confirm):
+            positions = self._account_positions_locked(account_id)
+            prior = positions.get(orderbook_id)
+            if not prior:
+                raise ValueError("Campaign reconciliation requires an existing position.")
+            proof, sales, sold, remaining = _campaign_replay(prior, scope, candidate, verified_proof, execution_ids)
+            _, allocated = self._allocated_sources_locked()
+            if allocated.intersection(execution_ids):
+                raise ValueError("A new campaign execution is already allocated.")
+            entry = self._entry_from_candidate(candidate, tenant_session_id=tenant_session_id, source=prior["source"],
+                                               existing=prior, verified_mixed=True)
+            reviews = prior.get("exposure_review_history", [])
+            histories = {"campaign_history", "mixed_reconciliation_history", "exposure_review_history"}
+            step = {"kind": "CAMPAIGN_RECONCILIATION", "proof": proof,
+                    "prior_plan": {k: v for k, v in prior.items() if k not in histories},
+                    "reviewed_plan": {k: v for k, v in entry.items() if k not in histories and k not in ("updated_at", "campaign_inventory_verified_at")},
+                    "previous": reviews[-1]["fingerprint"] if reviews else None,
+                    "mixed_count": len(prior.get("mixed_reconciliation_history", [])),
+                    "campaign_count": len(entry["campaign_history"]) + bool(sales), "gross_sell_antal": float(sold)}
+            if Decimal(str(step["gross_sell_antal"])) != sold:
+                raise ValueError("Gross campaign sales are not exactly representable.")
+            token = step["fingerprint"] = _digest(step)
+            if (confirm or expected_fingerprint is not None) and token != expected_fingerprint:
+                raise ValueError("Campaign expected_fingerprint no longer matches the preview.")
+            if sales:
+                entry["campaign_history"].append(_campaign_reconciliation_sale(step))
+            entry["exposure_review_history"] = [*reviews, step]
+            _validate_mixed_history(entry)
+            if confirm:
+                positions[orderbook_id] = entry
+                self._save_locked()
+            return deepcopy({"fingerprint": token, "recorded": confirm, "position_strategy": entry,
+                             "verified_proof": proof, "remaining_sale_allowance_antal": float(remaining)})
+
     def reconcile_mixed_position(
         self, *, tenant_session_id: str, account_id: str, orderbook_id: str,
         candidate: dict[str, Any], verified_proof: dict[str, Any], confirm: bool = False,
@@ -2555,7 +2918,8 @@ class PositionStrategyRegistry:
             step = {
                 "prior_plan": {k: v for k, v in prior.items() if k != "mixed_reconciliation_history"},
                 "verified_proof": deepcopy(verified_proof),
-                "reviewed_plan": {k: v for k, v in entry.items() if k not in ("updated_at", "mixed_reconciliation_history")},
+                "reviewed_plan": {k: v for k, v in entry.items()
+                                  if k not in ("updated_at", "mixed_reconciliation_history", "campaign_inventory_verified_at")},
             }
             if completion:
                 step["transition_kind"] = "PROTECTION_COMPLETED"
@@ -2629,17 +2993,25 @@ class PositionStrategyRegistry:
             raise ValueError("Mixed reconciliation history cannot transfer tenants.")
         proof = candidate.get("verified_exposure_review")
         reviews = existing.get("exposure_review_history", []) if existing else []
+        if existing_campaign and (proof is not None or requested_transition is not None):
+            ids = set(_sale_source_ids(requested_transition)) if isinstance(requested_transition, dict) else set()
+            if isinstance(proof, dict):
+                ids.update(r.get("transaction_id") for r in proof.get("fills", []) if isinstance(r, dict))
+                ids.update(proof.get("excluded_pre_review_ids", []))
+            for previous in _campaign_proofs(existing):
+                _reject_cash_execution_overlap(ids, previous)
         if proof is not None:
             if (not existing or not (existing_campaign or prior_history or mixed_history)
                 or (requested_transition is not None and existing_campaign is None)
                 or candidate.get("preserve_audit_exception_fingerprint") or candidate.get("audit_exception")):
                 raise ValueError("Exposure review cannot change campaign, exception or transition semantics.")
-            if requested_transition and (not mixed_history or mixed_history[-1].get("transition_kind") != "PROTECTION_COMPLETED"
+            if requested_transition and (mixed_history and mixed_history[-1].get("transition_kind") != "PROTECTION_COMPLETED"
                                          or not _aware_timestamp(existing_campaign.get("baseline_at"))):
                 raise ValueError("Mixed campaign sale requires a completed protection review and approved dated baseline.")
             step = _verified_exposure_step(existing, live_state, proof, tenant_session_id, requested_transition, candidate)
             reviews = [*reviews, step]
-        if mixed_history and requested_transition is not None and proof is None:
+        if requested_transition is not None and proof is None and (mixed_history or
+                existing_campaign and existing_campaign.get("baseline_at") and live_fingerprint["active_sell_count"]):
             raise ValueError("Mixed campaign sale requires a verified native post-baseline exposure review.")
         if mixed_history and not verified_mixed and existing.get("pending_protection") is not None:
             old = existing["pending_protection"]
@@ -2849,10 +3221,21 @@ class PositionStrategyRegistry:
             )
 
         now = _utc_timestamp()
+        checkpoint = existing.get("campaign_inventory_verified_at") if existing_campaign else None
+        legacy_bound = None
+        if existing_campaign:
+            if verified_mixed or proof is not None or requested_transition is not None:
+                checkpoint = candidate.get("_native_transactions_observed_at")
+            elif not checkpoint and existing_campaign.get("baseline_at"):
+                # Preserve the already known upper bound before writing unrelated
+                # text. It is not a native capture clock, nor permission to skip rows.
+                legacy_bound = _legacy_singular_bound(existing)
         return {
             **fingerprint,
             **plan,
             "campaign": existing_campaign,
+            **({"campaign_inventory_verified_at": checkpoint} if checkpoint else {}),
+            **({"legacy_singular_recorded_by": legacy_bound.isoformat()} if legacy_bound else {}),
             "campaign_status": (
                 "CURRENT"
                 if existing_campaign is not None
@@ -3036,7 +3419,20 @@ class PositionStrategyRegistry:
             if entry.get(field) != fingerprint.get(field)
         ]
         history = entry.get("mixed_reconciliation_history")
-        if history:
+        tip = _review_tip(entry)
+        if tip and "current_buy_stops" in tip:
+            for key, field in (("current_stops", "active_sell_rows"), ("current_buy_stops", "active_buy_rows")):
+                expected = {r["stop_loss_id"]: r["native_row_sha256"] for r in tip[key]}
+                actual = live_state.get(field, [])
+                if (not isinstance(actual, list) or len(actual) != len(expected)
+                    or not all(isinstance(r, dict) for r in actual)
+                    or {r.get("stop_loss_id"): r.get("native_row_sha256") for r in actual} != expected):
+                    mismatches.append(field)
+        elif campaign_tracks_stop_rows(entry):
+            # A legacy aggregate-only refresh superseded a two-sided receipt.
+            # No current row attestation survives; totals alone cannot certify it.
+            mismatches.extend(("active_sell_rows", "active_buy_rows"))
+        elif history:
             verified = _reviewed_sell_rows(entry)
             actual = live_state.get("active_sell_rows", [] if not verified else None)
             if (not isinstance(actual, list) or len(actual) != len(verified)
@@ -3132,14 +3528,15 @@ class PositionStrategyRegistry:
             open_orders = (
                 row for row in open_orders if _row_orderbook_id(row) in scope
             )
-        # Completed mixed repairs bind SELL terms, not just aggregate volume.
-        # Retain exact fingerprints only for those books; other audits stay compact.
+        # Capture row identity/terms only when a reviewed checkpoint binds them.
         with self._lock:
             self._refresh_locked()
             stop_fingerprint_books = frozenset(
                 book for book, plan in self._account_positions_locked(account_token).items()
-                if (scope is None or book in scope) and plan.get("mixed_reconciliation_history")
-                and plan["mixed_reconciliation_history"][-1].get("transition_kind") == "PROTECTION_COMPLETED"
+                if (scope is None or book in scope) and (
+                    "current_buy_stops" in (_review_tip(plan) or {})
+                    or plan.get("mixed_reconciliation_history")
+                    and plan["mixed_reconciliation_history"][-1].get("transition_kind") == "PROTECTION_COMPLETED")
             )
         states = build_position_strategy_live_states(
             account_token,
@@ -3221,7 +3618,7 @@ class PositionStrategyRegistry:
             if _STOP_EXPOSURE_FIELDS.intersection(
                 row.get("position_strategy_mismatches", [])
             )
-            or "active_sell_rows" in row.get("position_strategy_mismatches", [])
+            or {"active_sell_rows", "active_buy_rows"}.intersection(row.get("position_strategy_mismatches", []))
         ]
         open_order_drift = [
             row
