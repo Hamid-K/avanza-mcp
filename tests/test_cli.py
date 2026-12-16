@@ -6894,6 +6894,79 @@ def test_campaign_replay_new_checkpoint_day_buy_after_verified_baseline(frozen_c
     assert result["remaining_sale_allowance_antal"] == 5
 
 
+@pytest.mark.parametrize("event", ["buy", "sell", "opposite", "drift", "overlap"])
+def test_campaign_date_only_fill_on_legacy_review_window_end(frozen_campaign_case, position_lifecycle, event):
+    app, broker, args, prior = frozen_campaign_case
+    _, _, scope, plan, _ = position_lifecycle
+    # A legacy stop review has a native through-date but no capture timestamp.
+    broker.stops.pop(0)
+    template = broker.tx["transactions"][-1]
+    broker.tx["transactions"] = []
+    broker.positions[0]["volume"]["value"] = prior["holding"]
+    review = app.verified_position_review(broker, {**scope, "orderbook_id": "book"}, prior, campaign_review=True)
+    [legacy] = app.position_strategy_registry.register_many_existing([{
+        **plan, "live_state": {**review["post_fingerprint"], "stock": "Synthetic"}, "verified_exposure_review": review,
+    }], tenant_session_id=scope["tenant_session_id"], source="MCP_REVIEWED_CLEAN_SHEET")
+    assert "campaign_inventory_verified_at" not in legacy
+    assert legacy["exposure_review_history"][-1]["kind"] == "CAMPAIGN_EXPOSURE_ONLY"
+    day = review["native_chronology"]["date_range"]["to"]
+    delta = -1 if event == "sell" else 5
+    row = {**template, "transactionId": "new", "tradeDate": day, "status": None, "type": "SELL" if delta < 0 else "BUY",
+           "volume": {**template["volume"], "value": delta}, "amount": {**template["amount"], "value": -10 * delta}}
+    broker.tx["transactions"] = [row]
+    broker.positions[0]["volume"]["value"] += delta
+    args["execution_ids"] = ["new"]
+    tool = "avanza_position_strategy_reconcile_campaign"
+    if event == "opposite":
+        broker.tx["transactions"].append({**row, "type": "SELL", "transactionId": "opposite",
+                                          "volume": {**row["volume"], "value": -1},
+                                          "amount": {**row["amount"], "value": 10}})
+        broker.positions[0]["volume"]["value"] -= 1
+        args["execution_ids"].append("opposite")
+        with pytest.raises(ValueError, match="single side"):
+            app.execute_mcp_tool(tool, args)
+    elif event == "drift":
+        broker.positions[0]["volume"]["value"] -= 1
+        with pytest.raises(ValueError, match="holding change"):
+            app.execute_mcp_tool(tool, args)
+    else:
+        preview = app.execute_mcp_tool(tool, args)
+        fill, = preview["verified_proof"]["fills"]
+        assert fill["chronology_basis"] == f"COMPLETE_{row['type']}_INVENTORY_PARITY"
+        assert preview["remaining_sale_allowance_antal"] == 5 + min(delta, 0)
+        if event == "overlap":
+            app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
+            broker.tx["transactions"].append({**row, "transactionId": "additional"})
+            broker.positions[0]["volume"]["value"] += delta
+            with pytest.raises(ValueError, match="previously recorded IDs"):
+                app.execute_mcp_tool(tool, {**args, "execution_ids": ["additional"]})
+
+
+def test_campaign_mixed_day_split_sales_keep_native_ids_and_charges_on_replay(frozen_campaign_case):
+    from avanza_mcp.core.position_strategy import evidence_digest
+
+    app, broker, args, _ = frozen_campaign_case
+    tool = "avanza_position_strategy_reconcile_campaign"
+    rows = _campaign_postings(frozen_campaign_case, ("later", 2, 2), ("a-buy", 1, 1),
+                              ("z-sell", 1, -2), ("b-sell", 1, -1))
+    preview = app.execute_mcp_tool(tool, args)
+    proof = preview["verified_proof"]
+    assert proof["chronology_mode"] == "CONSERVATIVE_SAME_DAY_WORST_CASE"
+    assert [r["transaction_id"] for r in proof["fills"]] == ["b-sell", "z-sell", "a-buy", "later"]
+    rows.reverse()
+    saved = app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
+    assert saved["metadata_readback_confirmed"] and saved["remaining_sale_allowance_antal"] == 2
+    sale, = saved["position_strategy"]["campaign_history"]
+    assert sale["source_antal"] == 3 and sale["evidence_source_ids"] == ["b-sell", "z-sell"]
+    hashes = {row["transactionId"]: evidence_digest(row) for row in rows}
+    rows.append({**rows[-1], "transactionId": "next-buy", "tradeDate": proof["native_chronology"]["date_range"]["to"]})
+    broker.positions[0]["volume"]["value"] += 2
+    replay = app.execute_mcp_tool(tool, {**args, "execution_ids": ["next-buy"]})
+    assert replay["verified_proof"]["replayed_source_hashes"] == hashes
+    assert replay["remaining_sale_allowance_antal"] == 2
+    assert replay["position_strategy"]["campaign_history"] == [sale]
+
+
 def test_campaign_replay_mixed_day_charges_sales_once_without_recovery(frozen_campaign_case):
     from avanza_mcp.core.position_strategy import evidence_digest
 
