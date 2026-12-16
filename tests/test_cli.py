@@ -6686,8 +6686,15 @@ def frozen_campaign_case(position_lifecycle, monkeypatch):
 @pytest.mark.parametrize(("changes", "cash_only"), [
     ({"volume": None}, True),
     ({"volume": {"value": 0}}, True),
-    ({"volume": {"value": 1}}, False),
+    ({"volume": {"value": 8, "unit": "", "unitType": "UNITLESS"}}, True),
+    ({"volume": {"value": 8, "unit": "", "unitType": "UNITLESS"}, "in_window": True}, True),
+    ({"volume": {"value": -1}}, False),
+    ({"volume": {"value": 1}, "backofficeType": "SPLIT"}, False),
+    ({"type": "UNKNOWN", "backofficeType": "INSTRUMENT_EXCHANGE", "volume": 1}, False),
     ({"volume": "invalid"}, False),
+    ({"amount": {"value": -1, "unit": "SEK"}}, False),
+    ({"date": "2000-01-01"}, False),
+    ({"tradeDate": "2099-12-31"}, False),
     ({"side": "BUY"}, False),
     ({"type": "BUY", "volume": 1}, False),
     ({"type": "SELL", "volume": -1}, False),
@@ -6698,11 +6705,13 @@ def test_campaign_replay_distinguishes_earlier_ex_date_from_execution(frozen_cam
 
     def paid_in_window(**query):
         result = history(**query)
+        fields = dict(changes)
+        ex_date = query["transactions_from"] - timedelta(days=0 if fields.pop("in_window", False) else 10)
         result["transactions"].append({
             "id": "distribution", "account": {"id": "acc-1"}, "orderbook": {"id": "book"},
-            "type": "DIVIDEND", "date": query["transactions_to"].isoformat(),
-            "tradeDate": (query["transactions_from"] - timedelta(days=10)).isoformat(),
-            "amount": {"value": 5, "unit": "SEK"}, "intraday": False, "cancelled": False, **changes,
+            "type": "DIVIDEND", "backofficeType": "DIVIDEND", "date": query["transactions_to"].isoformat() + "T00:00:00",
+            "tradeDate": ex_date.isoformat(), "amount": {"value": 5, "unit": "SEK", "unitType": "MONETARY"},
+            "intraday": False, "cancelled": False, **fields,
         })
         result["transactionsAfterFiltering"] += 1
         return result

@@ -90,7 +90,7 @@ def test_login_wide_cap_detected_before_account_filter_and_true_empty_accepted()
 
 @pytest.mark.parametrize('bad', [
     {'account': {'name': 'a'}}, {'accountId': 'other'}, {'orderBookId': 'other'}, {'orderbook': {'name': 'Example'}},
-    {'transactionId': 'other-id'}, {'id': ''}, {'id': True}, {'id': 'intra-day-'}, {'intraday': True},
+    {'transactionId': 'other-id'}, {'id': ''}, {'id': True}, {'id': 'intra-day-1'}, {'intraday': True},
     {'status': ''}, {'status': 'UNKNOWN'}, {'status': 'CANCELLED'}, {'state': 'CANCELLED'}, {'cancelled': True},
     {'cancelDate': '2026-02-04'}, {'side': 'SELL'}, {'tradeDate': '2026-02-03'}, {'volume': True},
 ])
@@ -102,7 +102,7 @@ def test_ambiguous_buy_evidence_blocks_sale_reconciliation(bad):
 def test_intraday_fills_are_visible_but_never_booked_or_credited():
     sell = booking('intra-day-s', 'SELL', quantity=-3, tradeDate=None, date='2026-02-04T10:00:00.123',
                    status=None, intraday=True, cancelled=False)
-    buy = booking('intra-day-b', 'BUY', '12:00:00Z', 2)
+    buy = booking('intra-day-b', 'BUY', '12:00:00Z', 2, status=None, intraday=True, cancelled=False)
     row, = ReadOnlyRecovery([sell, buy, dict(sell)]).snapshot()
     assert [(f['side'], f['volume']) for f in row['provisional_fills']] == [('SELL', 3), ('BUY', 2)]
     assert all(f['booking_status'] == 'UNBOOKED' and not f['recovery_credit'] for f in row['provisional_fills'])
@@ -118,11 +118,12 @@ def test_intraday_fills_are_visible_but_never_booked_or_credited():
 
 @pytest.mark.parametrize('bad', [
     {'status': 'CANCELLED'}, {'cancelled': True}, {'cancelDate': '2026-02-04'}, {'intraday': 1},
+    {'id': 'intra-day-'}, {'status': 'BOOKED'}, {'intraday': False}, {'cancelled': None},
     {'volume': 0}, {'tradeDate': None, 'date': '2026-02-03'}, {'tradeDate': None},
 ])
 def test_invalid_intraday_observations_still_fail_closed(bad):
     with pytest.raises(ValueError):
-        ReadOnlyRecovery([booking('intra-day-s', 'SELL', intraday=True) | bad]).snapshot()
+        ReadOnlyRecovery([booking('intra-day-s', 'SELL', status=None, intraday=True, cancelled=False) | bad]).snapshot()
 
 
 def test_conflicting_repeat_booking_rejected_and_identical_economics_under_different_ids_preserved():

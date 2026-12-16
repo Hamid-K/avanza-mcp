@@ -1165,8 +1165,9 @@ def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap
                 or "intraday" in raw and type(raw["intraday"]) is not bool):
             raise ValueError("Sale transaction is cancelled or lacks valid posting evidence.")
         if provisional:
-            if ident.lower() == "intra-day-":
-                raise ValueError("Missing provisional transaction ID suffix.")
+            if (ident.lower() == "intra-day-" or states or raw.get("intraday") is not True
+                    or raw.get("cancelled") is not False):
+                raise ValueError("Missing or contradictory provisional transaction evidence.")
         elif raw.get("intraday") is True or not states and not (
                 raw.get("intraday") is False and raw.get("cancelled") is False):
             raise ValueError("Sale transaction lacks confirmed posting evidence.")

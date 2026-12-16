@@ -170,6 +170,24 @@ def _native_stop_execution_terms(raw, normalized):
     return {"order_valid_days": _native_order_validity(raw.get("order") or {}), "currency": currency}
 
 
+def _cash_dividend(raw: dict[str, Any]) -> bool:
+    """Dividend volume counts eligible shares, not a transfer of those shares."""
+    if raw.get("type") != "DIVIDEND":
+        return False
+    amount = raw.get("amount")
+    volume = raw.get("volume")
+    return (
+        all(raw.get(k) in (None, "", "DIVIDEND") for k in ("side", "transactionType", "backofficeType"))
+        and all(raw.get(k, False) is False for k in ("intraday", "cancelled", "canceled"))
+        and raw.get("cancelDate") in (None, "")
+        and str(raw.get("status") or "").upper() in {"", "BOOKED", "SETTLED", "COMPLETED"}
+        and (raw.get("quantity") is None or native_quantity(raw["quantity"]) == 0)
+        and (volume is None or native_quantity(volume) >= 0)
+        and isinstance(amount, dict) and amount.get("unitType") in (None, "MONETARY")
+        and isinstance(amount.get("unit"), str) and len(amount["unit"]) == 3 and native_quantity(amount) > 0
+    )
+
+
 def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str | None:
     """Recognize only dated, posted allowlisted cash; absence of a book is not proof.
 
@@ -640,13 +658,10 @@ class CoreBridgeMixin:
             if trade_day is None:
                 raise ValueError("Broker chronology contains an unparseable same-book trade date.")
             # A dividend can be paid inside the window with an earlier ex-date.
-            # Only cash dividends qualify; never normalize invalid quantities to zero.
-            if (raw.get("type") == "DIVIDEND"
-                    and all(raw.get(k) in (None, "", "DIVIDEND") for k in ("side", "transactionType"))
-                    and all(raw.get(k) is None or native_quantity(raw[k]) == 0 for k in ("volume", "quantity"))
-                    and all(raw.get(k, False) is False for k in ("intraday", "cancelled", "canceled"))
-                    and raw.get("cancelDate") in (None, "")
-                    and str(raw.get("status") or "").upper() in {"", "BOOKED", "SETTLED", "COMPLETED"}):
+            if _cash_dividend(raw):
+                if bounded and (trade_day > end_day or raw.get("date") is not None
+                                and not anchor_day <= date.fromisoformat(str(raw["date"])[:10]) <= end_day):
+                    raise ValueError("Dividend outside the complete native window.")
                 cash_id = native_id("dividend ID", raw.get("transactionId"), raw.get("id"))
                 if cash_id.lower().startswith("intra-day-"):
                     raise ValueError("Dividend lacks a durable transaction ID.")
