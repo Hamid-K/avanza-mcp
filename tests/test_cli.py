@@ -6727,6 +6727,57 @@ def test_campaign_replay_distinguishes_earlier_ex_date_from_execution(frozen_cam
     assert [row["transaction_id"] for row in proof["fills"]] == args["execution_ids"]
 
 
+@pytest.fixture
+def dividend_pair(frozen_campaign_case):
+    app, broker, args, _ = frozen_campaign_case
+    history = broker.get_transactions_details
+    day = datetime.fromisoformat(broker.tx["transactions"][0]["tradeDate"]).date()
+    common = {"account": {"id": "acc-1"}, "orderbook": {"id": "book"}, "intraday": False, "cancelled": False,
+              "tradeDate": (day - timedelta(days=14)).isoformat(), "date": day.isoformat() + "T00:00:00"}
+    credit = {**common, "id": "credit", "type": "DIVIDEND", "backofficeType": "CASH_DIVIDEND",
+              "volume": {"value": 8, "unit": "", "unitType": "UNITLESS"}, "noteId": "note", "volumeFactor": 1,
+              "priceInTradedCurrency": {"unit": "USD", "value": 1.25},
+              "amount": {"value": 10, "unit": "USD", "unitType": "MONETARY"}}
+    tax = {**common, "id": "tax", "type": "FOREIGN_TAX", "amount": {"value": -1.5, "unit": "USD", "unitType": "MONETARY"}}
+
+    def paid_in_window(**query):
+        result = history(**query)
+        return {**result, "transactions": [tax, *result["transactions"], credit],
+                "transactionsAfterFiltering": result["transactionsAfterFiltering"] + 2}
+
+    broker.get_transactions_details = paid_in_window
+    return app, args, credit, tax
+
+
+@pytest.mark.parametrize("shape", [
+    {}, {"type": "DIVIDEND", "backofficeType": "FOREIGN_TAX", "quantity": 0},
+    {"type": "UNKNOWN", "backofficeType": "FOREIGN_TAX"},
+    {"type": "WITHDRAW", "backofficeType": "WITHHOLDING_TAX", "volume": {"value": 0}},
+])
+def test_campaign_replay_excludes_paired_dividend_and_withholding_tax(dividend_pair, shape):
+    from avanza_mcp.core.position_strategy import evidence_digest
+
+    app, args, credit, tax = dividend_pair
+    tax.update(shape)
+    proof = app.execute_mcp_tool("avanza_position_strategy_reconcile_campaign", args)["verified_proof"]
+    assert proof["native_chronology"]["excluded_cash_hashes"] == {
+        "credit": evidence_digest(credit), "tax": evidence_digest(tax)}
+    assert proof["excluded_cash_source_ids"] == ["credit", "tax"]
+    assert [row["transaction_id"] for row in proof["fills"]] == args["execution_ids"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"date": "2000-01-01"}, {"date": "2099-12-31"}, {"date": None}, {"tradeDate": "2000-01-01"},
+    {"id": "intra-day-tax"}, {"cancelled": True}, {"intraday": True}, {"quantity": 1}, {"volume": -1},
+    {"type": "UNKNOWN", "backofficeType": "SPLIT"}, {"side": "SELL"}, {"amount": {"value": 1, "unit": "USD"}},
+])
+def test_campaign_replay_rejects_unpaired_or_unsafe_withholding(dividend_pair, changes):
+    app, args, _, tax = dividend_pair
+    tax.update(changes)
+    with pytest.raises(ValueError):
+        app.execute_mcp_tool("avanza_position_strategy_reconcile_campaign", args)
+
+
 def test_mcp_reconcile_frozen_campaign_gross_replay(frozen_campaign_case):
     from copy import deepcopy
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
@@ -6773,6 +6824,110 @@ def test_mcp_reconcile_frozen_campaign_gross_replay(frozen_campaign_case):
     broker.stops.clear()
     with pytest.raises(ValueError):
         app.execute_mcp_tool(tool, args)
+
+
+def _campaign_postings(case, *postings):
+    """Replace the synthetic feed with signed fills relative to the frozen Stockholm day."""
+    from copy import deepcopy
+    from zoneinfo import ZoneInfo
+
+    _, broker, args, prior = case
+    day = datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(ZoneInfo("Europe/Stockholm")).date()
+    template = broker.tx["transactions"][0]
+    rows = []
+    for sid, offset, delta in postings:
+        row = deepcopy(template)
+        row.update(transactionId=sid, type="BUY" if delta > 0 else "SELL",
+                   tradeDate=(day + timedelta(days=offset)).isoformat(), status="SETTLED")
+        row["volume"]["value"], row["amount"]["value"] = delta, -10 * delta
+        rows.append(row)
+    broker.tx["transactions"] = rows
+    broker.stops.clear()
+    broker.positions[0]["volume"]["value"] = prior["holding"] + sum(delta for _, _, delta in postings)
+    args["execution_ids"] = [row["transactionId"] for row in rows]
+    return rows
+
+
+@pytest.mark.parametrize("deltas", [(2, 3), (-1, -2)])
+def test_campaign_replay_new_baseline_day_group_requires_exact_parity(frozen_campaign_case, deltas):
+    app, broker, args, prior = frozen_campaign_case
+    tool = "avanza_position_strategy_reconcile_campaign"
+    rows = _campaign_postings(frozen_campaign_case, ("first", 0, deltas[0]), ("second", 0, deltas[1]))
+    broker.positions[0]["volume"]["value"] += 1
+    with pytest.raises(ValueError, match="holding change"):
+        app.execute_mcp_tool(tool, args)
+    broker.positions[0]["volume"]["value"] -= 1
+    preview = app.execute_mcp_tool(tool, args)
+    result = app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
+    assert result["metadata_readback_confirmed"]
+    assert result["position_strategy"]["campaign"] == prior["campaign"]
+    assert result["remaining_sale_allowance_antal"] == 5 + min(0, sum(deltas))
+    fills = result["verified_proof"]["fills"]
+    assert [r["transaction_id"] for r in fills] == ["first", "second"]
+    assert all(r["chronology_basis"] == f"COMPLETE_{rows[0]['type']}_INVENTORY_PARITY" for r in fills)
+    with pytest.raises(ValueError, match="execution_ids"):
+        app.execute_mcp_tool(tool, args)
+    rows.append({**rows[0], "transactionId": "unexpected"})
+    broker.positions[0]["volume"]["value"] += deltas[0]
+    with pytest.raises(ValueError, match="Date-only"):
+        app.execute_mcp_tool(tool, {**args, "execution_ids": ["unexpected"]})
+
+
+def test_campaign_replay_new_checkpoint_day_buy_after_verified_baseline(frozen_campaign_case):
+    from zoneinfo import ZoneInfo
+
+    app, broker, args, _ = frozen_campaign_case
+    tool = "avanza_position_strategy_reconcile_campaign"
+    rows = _campaign_postings(frozen_campaign_case, ("earlier", 0, 16))
+    preview = app.execute_mcp_tool(tool, args)
+    saved = app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
+    entry = saved["position_strategy"]
+    assert entry["holding"] == 26
+    stamp = datetime.fromisoformat(entry["campaign_inventory_verified_at"]).astimezone(ZoneInfo("Europe/Stockholm"))
+    rows.append({**rows[0], "transactionId": "new", "tradeDate": stamp.date().isoformat(),
+                 "volume": {**rows[0]["volume"], "value": 5}, "amount": {**rows[0]["amount"], "value": -50}})
+    broker.positions[0]["volume"]["value"] = 31
+    result = app.execute_mcp_tool(tool, {**args, "execution_ids": ["new"]})
+    proof = result["verified_proof"]
+    assert proof["fills"][0]["chronology_basis"] == "COMPLETE_BUY_INVENTORY_PARITY"
+    assert proof["replayed_source_hashes"] == {"earlier": saved["verified_proof"]["fills"][0]["native_row_sha256"]}
+    assert result["remaining_sale_allowance_antal"] == 5
+
+
+def test_campaign_replay_mixed_day_charges_sales_once_without_recovery(frozen_campaign_case):
+    from avanza_mcp.core.position_strategy import evidence_digest
+
+    app, _, args, prior = frozen_campaign_case
+    tool = "avanza_position_strategy_reconcile_campaign"
+    rows = _campaign_postings(frozen_campaign_case, ("a-buy", 1, 3), ("z-sell", 1, -3))
+    preview = app.execute_mcp_tool(tool, args)
+    proof = preview["verified_proof"]
+    assert proof["chronology_mode"] == "CONSERVATIVE_SAME_DAY_WORST_CASE"
+    assert proof["conservative_days"] == [rows[0]["tradeDate"]]
+    assert [(r["transaction_id"], r["native_row_sha256"]) for r in proof["fills"]] == [
+        (r["transactionId"], evidence_digest(r)) for r in reversed(rows)]
+    result = app.execute_mcp_tool(tool, {**args, "confirm": True, "expected_fingerprint": preview["fingerprint"]})
+    assert result["metadata_readback_confirmed"] and result["remaining_sale_allowance_antal"] == 2
+    entry = result["position_strategy"]
+    assert entry["protection_classification"] == "REPAIR_REQUIRED" and entry["campaign"] == prior["campaign"]
+    assert [sale["source_antal"] for sale in entry["campaign_history"]] == [3]
+    with pytest.raises(ValueError, match="no new executions"):
+        app.execute_mcp_tool(tool, {**args, "execution_ids": []})
+
+
+@pytest.mark.parametrize(("postings", "drift", "error"), [
+    ((("sale", 0, -2), ("buy", 0, 2)), 0, "Ambiguous native campaign"),
+    ((("buy", 1, 6), ("sale", 1, -6)), 0, "frozen floor"),
+    ((("earlier", 1, 4), ("buy", 2, 6), ("sale", 2, -6)), 0, "remaining allowance"),
+    ((("buy", 1, 2), ("sale", 1, -2)), 1, "holding change"),
+])
+def test_campaign_replay_rejects_unsafe_date_only_groups(frozen_campaign_case, postings, drift, error):
+    app, broker, args, prior = frozen_campaign_case
+    _campaign_postings(frozen_campaign_case, *postings)
+    broker.positions[0]["volume"]["value"] += drift
+    with pytest.raises(ValueError, match=error):
+        app.execute_mcp_tool("avanza_position_strategy_reconcile_campaign", args)
+    assert app.position_strategy_registry.lookup("acc-1", "book") == prior
 
 
 def test_mcp_reconcile_frozen_campaign_charges_round_trip_once(frozen_campaign_case):
@@ -7310,8 +7465,10 @@ def test_mcp_reconcile_frozen_campaign_rejects_unsafe_replay(frozen_campaign_cas
     elif change == "metadata":
         broker.stops[0]["order"]["price"] += 1
     elif change == "ambiguous_order":
-        for row in rows:
-            row["tradeDate"] = rows[0]["tradeDate"][:10]
+        # Mixed timestamp precision cannot prove order or use the all-date-only bound.
+        day = rows[0]["tradeDate"][:10]
+        rows[0]["tradeDate"] = day
+        rows[2]["tradeDate"] = day + "T12:00:00+01:00"
     elif change == "open_order":
         broker.orders["orders"] = [{"id": "regular", "accountId": "acc-1", "orderBookId": "book",
                                     "side": "BUY", "volume": 1, "status": "OPEN"}]

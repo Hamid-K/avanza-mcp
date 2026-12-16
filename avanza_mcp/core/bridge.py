@@ -170,22 +170,40 @@ def _native_stop_execution_terms(raw, normalized):
     return {"order_valid_days": _native_order_validity(raw.get("order") or {}), "currency": currency}
 
 
-def _cash_dividend(raw: dict[str, Any]) -> bool:
-    """Dividend volume counts eligible shares, not a transfer of those shares."""
-    if raw.get("type") != "DIVIDEND":
-        return False
-    amount = raw.get("amount")
+def _cash_dividend_or_tax(raw: dict[str, Any]) -> str | None:
+    """Only explicit dividend credits and withholding debits can use the payment day."""
+    kind, detail = raw.get("type"), raw.get("backofficeType")
+    tax_types = ("FOREIGN_TAX", "WITHHOLDING_TAX")
+    credit = kind == "DIVIDEND" and detail in (None, "", "DIVIDEND", "CASH_DIVIDEND")
+    tax = (kind == "FOREIGN_TAX" and detail in (None, "", *tax_types)
+           or kind in ("DIVIDEND", "UNKNOWN", "WITHDRAW") and detail in tax_types)
+    if not credit and not tax:
+        return None
+    if (any(raw.get(k) not in (None, "", kind, detail) for k in ("side", "transactionType"))
+            or any(raw.get(k, False) is not False for k in ("intraday", "cancelled", "canceled", "isCancelled", "isCanceled"))
+            or any(raw.get(k) not in (None, "") for k in ("cancelDate", "orderId", "tradeId", "executionId", "stopLossId"))
+            or str(raw.get("status") or "").upper() not in {"", "BOOKED", "SETTLED", "COMPLETED"}):
+        return None
+    # Credits can carry eligible shares, a per-share rate, volumeFactor and noteId.
+    # None of those constitute a share transfer. A debit has no eligible volume.
+    if raw.get("quantity") is not None and native_quantity(raw["quantity"]) != 0:
+        return None
     volume = raw.get("volume")
-    return (
-        all(raw.get(k) in (None, "", "DIVIDEND") for k in ("side", "transactionType", "backofficeType"))
-        and all(raw.get(k, False) is False for k in ("intraday", "cancelled", "canceled"))
-        and raw.get("cancelDate") in (None, "")
-        and str(raw.get("status") or "").upper() in {"", "BOOKED", "SETTLED", "COMPLETED"}
-        and (raw.get("quantity") is None or native_quantity(raw["quantity"]) == 0)
-        and (volume is None or native_quantity(volume) >= 0)
-        and isinstance(amount, dict) and amount.get("unitType") in (None, "MONETARY")
-        and isinstance(amount.get("unit"), str) and len(amount["unit"]) == 3 and native_quantity(amount) > 0
-    )
+    if volume is not None:
+        if isinstance(volume, dict) and volume.get("unitType") not in (None, "UNITLESS"):
+            return None
+        shares = native_quantity(volume)
+        if shares < 0 or tax and shares != 0:
+            return None
+    amount = raw.get("amount")
+    unit = amount.get("unit") if isinstance(amount, dict) else None
+    if (not isinstance(unit, str) or len(unit) != 3 or not unit.isascii() or not unit.isalpha()
+            or not unit.isupper() or amount.get("unitType") not in (None, "MONETARY")):
+        return None
+    value = native_quantity(amount)
+    if credit and value > 0:
+        return "DIVIDEND"
+    return "FOREIGN_TAX" if tax and value < 0 else None
 
 
 def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str | None:
@@ -469,10 +487,12 @@ class CoreBridgeMixin:
                     if proven_anchor_rows is not None:
                         sid = native_id("transaction ID", raw.get("transactionId"), raw.get("id"))
                         side = raw.get("type")
-                        if proven_anchor_rows.get(sid) != (side, evidence_digest(raw)):
+                        if proven_anchor_rows and proven_anchor_rows.get(sid) != (side, evidence_digest(raw)):
                             raise ValueError("Date-only baseline-day execution lacks its original native parity proof.")
+                        # The registry proves a new group against both the frozen and latest inventories.
                         row = self._verified_fill(raw, anchor, scope, mixed=True, anchor_day_side=side)
-                        row["chronology_basis"] = f"COMPLETE_{side}_INVENTORY_PARITY"
+                        if proven_anchor_rows:
+                            row["chronology_basis"] = f"COMPLETE_{side}_INVENTORY_PARITY"
                         fills.append(row)
                         continue
                     if inventory is None or raw.get("type") != parity_side or stamp != anchor_day.isoformat():
@@ -492,6 +512,8 @@ class CoreBridgeMixin:
                 prior_ids.append(native_id("transaction ID", raw.get("transactionId"), raw.get("id")))
             else:
                 fills.append(self._verified_fill(raw, anchor, scope, mixed=True))
+        if earlier_anchor_day and proven_anchor_rows == {} and any(r["executed_at"] == anchor_day.isoformat() for r in fills):
+            raise ValueError("Date-only baseline-day inference cannot overlap a pre-review execution.")
         if dated:
             if (earlier_anchor_day or (parity_side == "BUY" and timed_anchor_day)
                 or any(row["side"] != parity_side for row in fills)):
@@ -630,6 +652,7 @@ class CoreBridgeMixin:
         intervening: list[dict[str, Any]] = []
         excluded_cash_source_ids: list[str] = []
         seen_ids = set()
+        dividend_pairs = {}
         for raw in raw_items:
             raw_account = native_account_id(raw) if bounded else transaction_account_id(raw)
             if not raw_account:
@@ -658,9 +681,12 @@ class CoreBridgeMixin:
             if trade_day is None:
                 raise ValueError("Broker chronology contains an unparseable same-book trade date.")
             # A dividend can be paid inside the window with an earlier ex-date.
-            if _cash_dividend(raw):
-                if bounded and (trade_day > end_day or raw.get("date") is not None
-                                and not anchor_day <= date.fromisoformat(str(raw["date"])[:10]) <= end_day):
+            if dividend_kind := _cash_dividend_or_tax(raw):
+                if not isinstance(raw.get("tradeDate"), str) or not isinstance(raw.get("date"), str):
+                    raise ValueError("Dividend requires ex-date and payment date.")
+                ex_day = datetime.fromisoformat(raw["tradeDate"]).date()
+                payment_day = datetime.fromisoformat(raw["date"]).date()
+                if bounded and (ex_day > payment_day or not anchor_day <= payment_day <= end_day):
                     raise ValueError("Dividend outside the complete native window.")
                 cash_id = native_id("dividend ID", raw.get("transactionId"), raw.get("id"))
                 if cash_id.lower().startswith("intra-day-"):
@@ -668,6 +694,8 @@ class CoreBridgeMixin:
                 if bounded:
                     native_evidence["excluded_cash_hashes"][cash_id] = evidence_digest(raw)
                 excluded_cash_source_ids.append(cash_id)
+                pair = dividend_pairs.setdefault((ex_day, payment_day, raw["amount"]["unit"]), {})
+                pair[dividend_kind] = pair.get(dividend_kind, 0) + 1
                 continue
             if bounded and not anchor_day <= trade_day <= end_day:
                 raise ValueError("Unexpected same-book execution outside the complete native window.")
@@ -688,6 +716,9 @@ class CoreBridgeMixin:
             ):
                 raise ValueError("Intervening broker row lacks execution economics.")
             intervening.append(raw)
+        for pair in dividend_pairs.values():
+            if "FOREIGN_TAX" in pair and pair != {"DIVIDEND": 1, "FOREIGN_TAX": 1}:
+                raise ValueError("Missing or ambiguous paired dividend for withholding tax.")
         return intervening, excluded_cash_source_ids, recorded_at
 
     def _verified_fill(self, raw, anchor, scope, *, mixed=False, anchor_day_side=None):

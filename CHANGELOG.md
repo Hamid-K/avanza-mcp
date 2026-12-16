@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.52 - 2026-12-16
+
+- Campaign replay recognizes paired dividend withholding debits by posting
+  date. Single-side date-only fills on the inventory checkpoint day require
+  exact share parity. On later mixed date-only days, replay tests all sales
+  before purchases and records this conservative assumption. Purchases never
+  replenish sale allowance or establish recovery.
+
 ## 0.2.51 - 2026-12-16
 
 - Campaign replay separates cash dividends from share executions. Fund orders

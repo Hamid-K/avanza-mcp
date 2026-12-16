@@ -2147,7 +2147,7 @@ def campaign_replay_window_start(prior):
 
 
 def campaign_baseline_day_sources(prior):
-    """Only native rows already proven post-baseline by one-sided inventory parity may cross this boundary."""
+    """Bind any previously proved baseline-day group to its original native identities."""
     day = datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(ZoneInfo("Europe/Stockholm")).date().isoformat()
     known = {}
     def retain(rows):
@@ -2159,7 +2159,7 @@ def campaign_baseline_day_sources(prior):
                 if known.setdefault(sid, terms) != terms:
                     raise ValueError("Conflicting prior baseline-day native proof.")
     for step in prior.get("exposure_review_history", []):
-        if step["kind"] in {"CAMPAIGN_BUY_REFRESH", "CAMPAIGN_SELL"}:
+        if step["kind"] in {"CAMPAIGN_BUY_REFRESH", "CAMPAIGN_SELL", "CAMPAIGN_RECONCILIATION"}:
             retain(step["proof"]["fills"])
     for sale in prior.get("campaign_history", [])[prior["campaign"].get("baseline_history_offset", 0):]:
         retain(sale.get("verified_sell_sources", []))
@@ -2253,38 +2253,48 @@ def _campaign_replay(prior, scope, candidate, proof, execution_ids):
         raise ValueError("A complete list of native campaign executions is required.")
     held = _quantity(campaign["approved_baseline_antal"], "frozen baseline")
     floor = _quantity(campaign["frozen_core_floor_antal"], "frozen floor")
+    checkpoint = _campaign_inventory_cutoff(prior, anchor)
+    checkpoint_day = checkpoint.astimezone(stockholm).date()
     if fills:
         sides = {r.get("side") for r in fills}
         if not sides <= {"BUY", "SELL"}:
             raise ValueError("Unsupported campaign execution side.")
+        anchor_rows = campaign_baseline_day_sources(prior)
+        # Admit candidates only to the full inventory check, not as proved historical fills.
+        if not anchor_rows and checkpoint_day == start_day:
+            anchor_rows = {r.get("transaction_id"): (r["side"], r.get("native_row_sha256"))
+                           for r in fills if r.get("executed_at") == start_day.isoformat()}
         _mixed_inventory(fills, scope, {"holding": held}, post, anchor, now, sides=sides, live_readback=True,
-                         proven_anchor_rows=campaign_baseline_day_sources(prior))
-    # Date-only postings are intervals. Never invent ordering between opposing
-    # sides with overlapping intervals, even when their net volume is zero.
-    ordered = []
+                         proven_anchor_rows=anchor_rows)
+    days = {}
     for r in fills:
         stamp = r["executed_at"]
         moment = _aware_timestamp(stamp)
-        day = date.fromisoformat(stamp) if moment is None else None
-        low = moment or datetime.combine(day, datetime.min.time(), stockholm)
-        high = moment or datetime.combine(day, datetime.max.time(), stockholm)
+        day = moment.astimezone(stockholm).date() if moment else date.fromisoformat(stamp)
         if (r.get("chronology_anchor") != campaign["baseline_at"] or r.get("chronology_complete") is not True
             or any(not isinstance(r.get(k), str) or len(r[k]) != 3 or not r[k].isascii() or not r[k].isalpha()
                    or not r[k].isupper() for k in ("source_price_currency", "source_amount_currency"))):
             raise ValueError("Native campaign execution lacks exact anchored economics.")
-        ordered.append((low.astimezone(timezone.utc), r["transaction_id"], high.astimezone(timezone.utc), r))
-    latest = {}
+        days.setdefault(day, []).append((moment, r["transaction_id"], r))
     by_id = {}
-    for low, sid, high, row in sorted(ordered):
-        side = row["side"]
-        other = latest.get("SELL" if side == "BUY" else "BUY")
-        if other is not None and low <= other:
-            raise ValueError("Ambiguous native campaign BUY/SELL execution order.")
-        latest[side] = max(high, latest.get(side, high))
-        held += Decimal(str(row["signed_antal"]))
-        if held < floor:
-            raise ValueError("Native campaign execution breaches the frozen floor.")
-        by_id[sid] = row
+    conservative_days = []
+    for day, group in sorted(days.items()):
+        mixed = len({row["side"] for _, _, row in group}) > 1
+        if mixed and any(moment is None for moment, _, _ in group):
+            if day == start_day or any(moment is not None for moment, _, _ in group):
+                raise ValueError("Ambiguous native campaign BUY/SELL execution order.")
+            # This is a risk bound, not a reconstruction of actual intraday times.
+            conservative_days.append(day.isoformat())
+            group.sort(key=lambda item: (item[2]["side"] != "SELL", item[1]))
+        else:
+            group.sort(key=lambda item: (item[0] is not None, item[0], item[1]))
+            if mixed and any(a[0] == b[0] and a[2]["side"] != b[2]["side"] for a, b in zip(group, group[1:])):
+                raise ValueError("Ambiguous native campaign BUY/SELL execution order.")
+        for _, sid, row in group:
+            held += Decimal(str(row["signed_antal"]))
+            if held < floor:
+                raise ValueError("Native campaign execution breaches the frozen floor.")
+            by_id[sid] = row
     if held != _quantity(post["holding"], "live holding"):
         raise ValueError("Native replay does not explain the exact holding.")
 
@@ -2344,11 +2354,21 @@ def _campaign_replay(prior, scope, candidate, proof, execution_ids):
             for key in ("current_stops", "current_buy_stops")
         ):
             raise ValueError("No verified campaign exposure change and no new executions.")
-    checkpoint = _campaign_inventory_cutoff(prior, anchor)
-    for row in fresh:
-        _execution_day(row["executed_at"], checkpoint, now, live_readback=True)
     if _quantity(pre["holding"], "prior holding") + sum(Decimal(str(r["signed_antal"])) for r in fresh) != held:
         raise ValueError("New executions do not explain the reviewed holding change.")
+    # Only a wholly new one-sided group can explain the entire checkpoint-day
+    # delta. Known fills were already reflected in pre; do not infer them again.
+    checkpoint_date = checkpoint_day.isoformat()
+    parity_side = None
+    for index, row in enumerate(fresh):
+        if row["executed_at"] != checkpoint_date:
+            _execution_day(row["executed_at"], checkpoint, now, live_readback=True)
+            continue
+        if parity_side is None:
+            parity_side = row["side"]
+            if any(sid in known or fill["side"] != parity_side for _, sid, fill in days[checkpoint_day]):
+                raise ValueError("Date-only checkpoint fills require a single side and no previously recorded IDs.")
+        fresh[index] = {**row, "chronology_basis": f"COMPLETE_{parity_side}_INVENTORY_PARITY"}
     sales = [r for r in fresh if r["side"] == "SELL"]
     sold = sum((Decimal(str(r["antal"])) for r in sales), Decimal(0))
     remaining = _quantity(campaign["cumulative_sale_allowance_antal"], "allowance") - consumed - sold
@@ -2356,7 +2376,10 @@ def _campaign_replay(prior, scope, candidate, proof, execution_ids):
     if outstanding > remaining or held - outstanding < floor:
         raise ValueError("Active SELL exposure breaches the remaining allowance or frozen floor.")
     replayed = {s: r["native_row_sha256"] for s, r in by_id.items() if s in known}
-    return {**proof, "fills": fresh, "replayed_source_hashes": replayed}, sales, sold, remaining
+    receipt = {**proof, "fills": fresh, "replayed_source_hashes": replayed}
+    if conservative_days:
+        receipt.update(chronology_mode="CONSERVATIVE_SAME_DAY_WORST_CASE", conservative_days=conservative_days)
+    return receipt, sales, sold, remaining
 
 
 def _campaign_reconciliation_sale(step):
