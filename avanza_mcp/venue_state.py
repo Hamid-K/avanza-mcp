@@ -567,19 +567,15 @@ def assess_us_equity_venue_state(
     elif halt_status == "HALTED":
         halt_state = "HALTED"
         blockers.append("INSTRUMENT_HALTED")
-    elif halt_status == "NO_CURRENT_FEED_HALT" and urlparse(str(halt.get("source_url") or "")).path.lower() == "/rss.aspx":
-        halt_state = "NO_CURRENT_FEED_HALT"
-        blockers.append("HALT_FEED_SCOPE_INCOMPLETE")
-        if broker_state != "REGULAR":
-            blockers.append("HALT_POSITIVE_TRADING_STATUS_UNPROVEN")
     elif halt_status == "NO_CURRENT_FEED_HALT":
         halt_state = "NO_CURRENT_FEED_HALT"
-        blockers.append("HALT_POSITIVE_TRADING_STATUS_UNPROVEN")
-    elif halt_status != "NO_CURRENT_FEED_HALT":
+        if urlparse(str(halt.get("source_url") or "")).path.lower() == "/rss.aspx":
+            blockers.append("HALT_FEED_SCOPE_INCOMPLETE")
+        if broker_state != "REGULAR":
+            blockers.append("HALT_POSITIVE_TRADING_STATUS_UNPROVEN")
+    else:
         halt_state = "UNKNOWN"
         blockers.append("HALT_STATE_UNPROVEN")
-    else:
-        halt_state = "NO_CURRENT_FEED_HALT"
 
     return {
         "tenant_session_id": tenant_session_id,

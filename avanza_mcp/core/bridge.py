@@ -651,9 +651,24 @@ class CoreBridgeMixin:
             trade_day = transaction_trade_day(raw)
             if trade_day is None:
                 raise ValueError("Broker chronology contains an unparseable same-book trade date.")
-            if trade_day < anchor_day:
+            # A dividend can be paid inside the window with an earlier ex-date.
+            # Only cash dividends qualify; never normalize invalid quantities to zero.
+            if (raw.get("type") == "DIVIDEND"
+                    and all(raw.get(k) in (None, "", "DIVIDEND") for k in ("side", "transactionType"))
+                    and all(raw.get(k) is None or native_quantity(raw[k]) == 0 for k in ("volume", "quantity"))
+                    and all(raw.get(k, False) is False for k in ("intraday", "cancelled", "canceled"))
+                    and raw.get("cancelDate") in (None, "")
+                    and str(raw.get("status") or "").upper() in {"", "BOOKED", "SETTLED", "COMPLETED"}):
+                cash_id = native_id("dividend ID", raw.get("transactionId"), raw.get("id"))
+                if cash_id.lower().startswith("intra-day-"):
+                    raise ValueError("Dividend lacks a durable transaction ID.")
                 if bounded:
-                    raise ValueError("Unexpected same-book execution outside the complete native window.")
+                    native_evidence["excluded_cash_hashes"][cash_id] = evidence_digest(raw)
+                excluded_cash_source_ids.append(cash_id)
+                continue
+            if bounded and not anchor_day <= trade_day <= end_day:
+                raise ValueError("Unexpected same-book execution outside the complete native window.")
+            if trade_day < anchor_day:
                 continue
             if transaction_side(raw) not in {"BUY", "SELL"}:
                 raise ValueError("Broker chronology contains an unclassified same-book execution.")

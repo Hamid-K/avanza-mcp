@@ -64,6 +64,7 @@ def test_regular_session_with_rss_no_match_remains_fail_closed_even_if_marked_co
     assert result["halt_state"] == "NO_CURRENT_FEED_HALT"
     assert result["ready_for_regular_order"] is False
     assert "HALT_FEED_SCOPE_INCOMPLETE" in result["blockers"]
+    assert "HALT_POSITIVE_TRADING_STATUS_UNPROVEN" not in result["blockers"]
     assert result["as_of_stockholm"].startswith("2026-10-16T18:00:00+02:00")
     assert result["as_of_eastern"].startswith("2026-10-16T12:00:00-04:00")
 
@@ -88,12 +89,6 @@ def test_null_quote_status_cannot_be_repaired_by_search_eligibility_or_rss_silen
         (lambda data: data["halt_evidence"].update(state="CLEAR"), "HALT_STATE_UNPROVEN"),
         (lambda data: data["halt_evidence"].update(state="HALTED"), "INSTRUMENT_HALTED"),
         (lambda data: data["halt_evidence"].update(symbol="OTHER"), "HALT_SOURCE_OR_SCOPE_INVALID"),
-        (
-            lambda data: data["halt_evidence"].update(
-                source_url="https://www.nyse.com/trade/trading-halts"
-            ),
-            "HALT_POSITIVE_TRADING_STATUS_UNPROVEN",
-        ),
     ],
 )
 def test_incomplete_negative_or_halted_feed_never_passes(change, blocker):
@@ -101,6 +96,48 @@ def test_incomplete_negative_or_halted_feed_never_passes(change, blocker):
     change(evidence)
     result = assess_us_equity_venue_state(**evidence)
     assert blocker in result["blockers"]
+    assert result["ready_for_regular_order"] is False
+
+
+def test_complete_non_rss_halt_feed_allows_ready_with_regular_broker_and_respects_other_gates():
+    now = datetime(2026, 10, 16, 16, 0, tzinfo=UTC)
+    evidence = _evidence(now, market="NYSE")
+    evidence["halt_evidence"]["source_url"] = "https://www.nyse.com/trade/trading-halts"
+    result = assess_us_equity_venue_state(**evidence)
+    assert result["broker_state"] == "REGULAR"
+    assert result["halt_state"] == "NO_CURRENT_FEED_HALT"
+    assert result["blockers"] == []
+    assert result["ready_for_regular_order"] is True
+
+    after_hours = _evidence(datetime(2026, 10, 16, 22, 0, tzinfo=UTC), market="NYSE")
+    after_hours["halt_evidence"]["source_url"] = "https://www.nyse.com/trade/trading-halts"
+    closed_result = assess_us_equity_venue_state(**after_hours)
+    assert closed_result["broker_state"] == "REGULAR"
+    assert closed_result["halt_state"] == "NO_CURRENT_FEED_HALT"
+    assert "NOT_REGULAR_EXCHANGE_SESSION" in closed_result["blockers"]
+    assert "HALT_POSITIVE_TRADING_STATUS_UNPROVEN" not in closed_result["blockers"]
+    assert "HALT_FEED_SCOPE_INCOMPLETE" not in closed_result["blockers"]
+    assert closed_result["ready_for_regular_order"] is False
+
+
+@pytest.mark.parametrize(
+    ("broker_patch", "expected_broker_state"),
+    [
+        ({"status": "PRE_MARKET"}, "PRE_MARKET"),
+        ({"buyable": False}, "REGULAR_BUT_SIDE_UNPROVEN"),
+        ({"status": None}, "UNKNOWN"),
+    ],
+)
+def test_complete_non_rss_halt_feed_requires_regular_broker_state(broker_patch, expected_broker_state):
+    now = datetime(2026, 10, 16, 16, 0, tzinfo=UTC)
+    evidence = _evidence(now, market="NYSE")
+    evidence["halt_evidence"]["source_url"] = "https://www.nyse.com/trade/trading-halts"
+    evidence["broker_evidence"].update(broker_patch)
+    result = assess_us_equity_venue_state(**evidence)
+    assert result["broker_state"] == expected_broker_state
+    assert result["halt_state"] == "NO_CURRENT_FEED_HALT"
+    assert "HALT_POSITIVE_TRADING_STATUS_UNPROVEN" in result["blockers"]
+    assert "HALT_FEED_SCOPE_INCOMPLETE" not in result["blockers"]
     assert result["ready_for_regular_order"] is False
 
 

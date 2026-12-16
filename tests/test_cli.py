@@ -6583,6 +6583,41 @@ def frozen_campaign_case(position_lifecycle, monkeypatch):
     return app, broker, args, prior
 
 
+@pytest.mark.parametrize(("changes", "cash_only"), [
+    ({"volume": None}, True),
+    ({"volume": {"value": 0}}, True),
+    ({"volume": {"value": 1}}, False),
+    ({"volume": "invalid"}, False),
+    ({"side": "BUY"}, False),
+    ({"type": "BUY", "volume": 1}, False),
+    ({"type": "SELL", "volume": -1}, False),
+])
+def test_campaign_replay_distinguishes_earlier_ex_date_from_execution(frozen_campaign_case, changes, cash_only):
+    app, broker, args, _ = frozen_campaign_case
+    history = broker.get_transactions_details
+
+    def paid_in_window(**query):
+        result = history(**query)
+        result["transactions"].append({
+            "id": "distribution", "account": {"id": "acc-1"}, "orderbook": {"id": "book"},
+            "type": "DIVIDEND", "date": query["transactions_to"].isoformat(),
+            "tradeDate": (query["transactions_from"] - timedelta(days=10)).isoformat(),
+            "amount": {"value": 5, "unit": "SEK"}, "intraday": False, "cancelled": False, **changes,
+        })
+        result["transactionsAfterFiltering"] += 1
+        return result
+
+    broker.get_transactions_details = paid_in_window
+    tool = "avanza_position_strategy_reconcile_campaign"
+    if not cash_only:
+        with pytest.raises(ValueError, match="outside the complete native window|invalid finite native quantity"):
+            app.execute_mcp_tool(tool, args)
+        return
+    proof = app.execute_mcp_tool(tool, args)["verified_proof"]
+    assert set(proof["native_chronology"]["excluded_cash_hashes"]) == {"distribution"}
+    assert [row["transaction_id"] for row in proof["fills"]] == args["execution_ids"]
+
+
 def test_mcp_reconcile_frozen_campaign_gross_replay(frozen_campaign_case):
     from copy import deepcopy
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
