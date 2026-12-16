@@ -1433,6 +1433,97 @@ def test_mcp_open_orders_include_ids_side_and_raw_shapes():
     assert live_ids["ord-sell-1"]["Side"] == "SELL"
 
 
+@pytest.mark.parametrize(("amount", "currency", "expected"), [
+    (20, None, "SEK"),
+    (20, "EUR", "EUR"),
+    ({"value": 20, "unit": "USD"}, None, "USD"),
+    ({"value": 20, "unit": "USD"}, "EUR", None),
+])
+def test_fund_order_currency_falls_back_to_orderbook(amount, currency, expected):
+    from avanza_mcp.rendering import fund_order_items
+
+    fund = {"accountId": "acc-1", "orderbook": {"id": "fund", "currency": "SEK"},
+            "amount": amount, "currency": currency}
+    row, = fund_order_items({"fundOrders": [fund]}, account_id="acc-1")
+    assert row["amount"] == 20 and row["currency"] == expected
+
+
+def test_fund_orders_keep_nested_scope_and_filters_across_fresh_cached_and_live_reads(monkeypatch):
+    from copy import deepcopy
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    monkeypatch.setattr("avanza_mcp.core.snapshots.ACCOUNT_READ_CACHE_SECONDS", 3600)
+    fund = {"id": "fund-ticket", "orderBookId": "fund-book", "fundName": "Synthetic Fund",
+            "state": "PENDING", "orderType": "BUY", "amount": {"value": 20, "unit": "SEK"}}
+    payload = {"accounts": [
+        {"account": {"id": "acc-1"}, "orders": [], "fundOrders": [fund]},
+        {"id": "acc-2", "orders": [], "fund_orders": []},
+    ]}
+
+    class Broker:
+        reads = 0
+
+        def get_orders(self):
+            self.reads += 1
+            return deepcopy(payload)
+
+        def get_accounts_positions(self):
+            return {"withOrderbook": [], "withoutOrderbook": []}
+
+        def get_all_stop_losses(self):
+            return []
+
+    app = AvanzaTradingTui()
+    broker = Broker()
+    register_synthetic_tenant(app, broker, accounts=[{"id": "acc-1"}, {"id": "acc-2"}])
+    for account, count in (("acc-1", 1), ("acc-2", 0)):
+        query = {"account_id": account}
+        fresh = app.execute_mcp_tool("avanza_open_orders", {**query, "refresh": True})
+        reads = broker.reads
+        cached = app.execute_mcp_tool("avanza_open_orders", query)
+        live = app.execute_mcp_tool("avanza_live_snapshot", query)["open_orders"]
+        assert broker.reads == reads
+        assert fresh == cached == live
+        assert "raw" not in fresh
+        assert fresh["orders"] == []
+        assert fresh["fund_orders_available"] is True and fresh["fund_order_count"] == count
+        if count:
+            row, = fresh["fund_orders"]
+            assert (row["account_id"], row["order_id"], row["status"], row["side"]) == (
+                "acc-1", "fund-ticket", "PENDING", "BUY")
+            assert row["amount"] == 20 and row["currency"] == "SEK"
+        else:
+            assert fresh["fund_orders"] == []
+
+    for filters, count in (({"side": "SELL"}, 0), ({"status": "FAILED"}, 0),
+                           ({"instrument_name": "other"}, 0), ({"orderbook_id": "unrelated"}, 0),
+                           ({"instrument_name": "synthetic", "side": "buy", "status": "pending"}, 1)):
+        result = app.execute_mcp_tool("avanza_open_orders", {"account_id": "acc-1", **filters})
+        assert result["fund_order_count"] == count
+    raw = app.execute_mcp_tool("avanza_open_orders_raw", {"account_id": "acc-2", "include_raw": True})
+    assert raw["fund_orders"] == [] and raw["raw_scope"] == "TENANT_LOGIN"
+    assert raw["raw"] == payload and "accountId" not in raw["raw"]["accounts"][0]["fundOrders"][0]
+
+
+@pytest.mark.parametrize("orders,filters", [
+    ({"orders": []}, {}),
+    ({"accounts": [{"id": "acc-2", "fundOrders": []}]}, {}),
+    ({"fundOrders": [{"accountId": "acc-1", "side": "BUY"}]}, {"status": "PENDING"}),
+    ({"fundOrders": [{"accountId": "acc-1", "status": "OPEN"}]}, {"side": "SELL"}),
+    ({"fundOrders": [{"accountId": "acc-1", "type": "BUY", "side": "SELL"}]}, {"side": "SELL"}),
+    ({"fundOrders": [{"accountId": "acc-1", "instrument": {"id": "not-a-book"}}]}, {"orderbook_id": "B"}),
+    ({"fundOrders": [{"id": "conflict", "accountId": "acc-1", "side": side} for side in ("BUY", "SELL")]}, {"side": "BUY"}),
+])
+def test_unverified_fund_scope_or_filter_is_not_zero(orders, filters):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    register_synthetic_tenant(app, SimpleNamespace(get_orders=lambda: orders))
+    read = app.execute_mcp_tool("avanza_open_orders", {"account_id": "acc-1", "refresh": True, **filters})
+    assert read["fund_orders_available"] is False
+    assert read["fund_orders"] is None and read["fund_order_count"] is None
+
+
 def test_mcp_capabilities_and_live_session_authorization():
     from avanza_mcp.tui.app import AvanzaTradingTui
 
@@ -1763,16 +1854,23 @@ def test_mcp_focused_instrument_state_and_protection_summaries():
                 ],
             }
 
-        def get_transactions_details(self, **_kwargs):
-            return {
-                "firstTransactionDate": "2024-01-01",
-                "transactions": [
+        def get_transactions_details(self, transactions_from=None, transactions_to=None, **_kwargs):
+            history = [
                     {"tradeDate": today, "type": "SELL", "account": {"id": "acc-1", "name": "Main"}, "orderbook": {"id": "ob-acn", "name": "ACN"}, "instrumentName": "ACN", "volume": {"value": 4, "unit": "st"}, "priceInTransactionCurrency": {"value": 100, "unit": "SEK"}, "amount": {"value": 400, "unit": "SEK"}},
                     {"tradeDate": today, "type": "BUY", "account": {"id": "acc-1", "name": "Main"}, "orderbook": {"id": "ob-acn", "name": "ACN"}, "instrumentName": "ACN", "volume": {"value": 1, "unit": "st"}, "priceInTransactionCurrency": {"value": 95, "unit": "SEK"}, "amount": {"value": -95, "unit": "SEK"}},
                     {"tradeDate": today, "type": "SELL", "account": {"id": "acc-1", "name": "Main"}, "orderbook": {"id": "ob-other", "name": "Other"}, "instrumentName": "Other", "volume": {"value": 1, "unit": "st"}},
                     {"tradeDate": yesterday, "type": "SELL", "account": {"id": "acc-1", "name": "Main"}, "orderbook": {"id": "ob-old", "name": "Old"}, "instrumentName": "Old", "volume": {"value": 2, "unit": "st"}},
                     {"tradeDate": yesterday, "type": "BUY", "account": {"id": "acc-1", "name": "Main"}, "orderbook": {"id": "ob-old", "name": "Old"}, "instrumentName": "Old", "volume": {"value": 2, "unit": "st"}},
-                ],
+            ]
+            rows = [dict(row, id=f"test-booking-{index}", status="BOOKED") for index, row in enumerate(history)
+                    if (not transactions_from or row["tradeDate"] >= transactions_from.isoformat())
+                    and (not transactions_to or row["tradeDate"] <= transactions_to.isoformat())]
+            return {
+                "firstTransactionDate": yesterday, "transactions": rows, "transactionsAfterFiltering": len(rows),
+                "transactionsFilter": {"dateRange": {"from": transactions_from.isoformat() if transactions_from else None,
+                                                      "to": transactions_to.isoformat() if transactions_to else None},
+                                       "accountIds": None, "isin": None, "transactionTypes": ["BUY", "SELL"],
+                                       "includeClosedAccounts": False, "includeCancelled": False},
             }
 
         def get_market_data(self, order_book_id):
@@ -1834,15 +1932,17 @@ def test_mcp_focused_instrument_state_and_protection_summaries():
     acn = next(row for row in buybacks["items"] if row["orderbook_id"] == "ob-acn")
     assert acn["sold_volume"] == 4
     assert acn["active_tight_buyback_volume"] == 2
-    # Same-day BUY fills offset sold exposure, but generic active BUY rows do
-    # not become sold-slice repair without explicit durable attribution.
+    # A same-day booking is observable, but a date-only clock cannot prove
+    # the BUY even followed this sale, much less that it was intended as repair.
     assert acn["same_day_buy_fill_volume"] == 1
+    assert acn["attributed_buy_fill_volume"] == 0
+    assert acn["same_day_buy_fills"][0]["strictly_earlier_sale_count"] == 0
     assert acn["open_buy_order_volume"] == 2
     assert acn["attributed_active_buyback_volume"] == 0
     assert acn["unattributed_active_buy_volume"] == 2
     assert acn["attributed_open_buyback_volume"] == 0
     assert acn["unattributed_open_buy_order_volume"] == 2
-    assert acn["missing_buyback_volume"] == 3
+    assert acn["missing_buyback_volume"] == acn["economically_unrestored_volume"] == 4
     assert acn["coverage_semantics"] == "POST_SALE_ATTRIBUTED_RECOVERY_ONLY"
 
     reachability = app.execute_mcp_tool(
@@ -6186,10 +6286,10 @@ def test_mcp_campaign_baseline_preview_refresh_and_metadata_only_write(position_
 
 @pytest.mark.parametrize("clock", ["2026-03-29T02:30:00.000", "2026-10-25T02:30:00.000"])
 def test_campaign_buy_refresh_rejects_nonunique_stockholm_clock(clock):
-    from avanza_mcp.core.bridge import _native_trade_datetime
+    from avanza_mcp.records import native_trade_datetime
 
     with pytest.raises(ValueError, match="native UTC offset"):
-        _native_trade_datetime(clock)
+        native_trade_datetime(clock)
 
 
 @pytest.mark.parametrize("event", ["one_buy", "two_buys", "sell", "offsetting", "mismatch", "over_allowance", "truncated", "compact_date_sell",
@@ -9416,20 +9516,23 @@ def test_mcp_account_cost_attribution_fetches_exact_account_history():
             )
             if TransactionsDetailsType.BUY not in transaction_details_types:
                 return {"firstTransactionDate": "2020-01-01", "transactions": []}
+            row = {
+                "id": "booking-1", "intraday": False, "cancelled": False,
+                "tradeDate": "2026-05-07",
+                "account": {"id": "acc-1", "name": "Main"},
+                "instrumentName": "Example Inc",
+                "type": "BUY",
+                "volume": {"value": 1, "unit": "st"},
+                "priceInTransactionCurrency": {"value": 1000, "unit": "SEK"},
+                "amount": {"value": -1000, "unit": "SEK"},
+                "commission": {"value": 10, "unit": "SEK"},
+                "isin": "US0000000001",
+            }
             return {
                 "firstTransactionDate": "2020-01-01",
                 "transactions": [
-                    {
-                        "tradeDate": "2026-05-07",
-                        "account": {"id": "acc-1", "name": "Main"},
-                        "instrumentName": "Example Inc",
-                        "type": "BUY",
-                        "volume": {"value": 1, "unit": "st"},
-                        "priceInTransactionCurrency": {"value": 1000, "unit": "SEK"},
-                        "amount": {"value": -1000, "unit": "SEK"},
-                        "commission": {"value": 10, "unit": "SEK"},
-                        "isin": "US0000000001",
-                    }
+                    row, dict(row), dict(row, id="booking-2"),
+                    dict(row, account={"id": "other-account", "name": "Main"}),
                 ],
             }
 
@@ -9459,7 +9562,10 @@ def test_mcp_account_cost_attribution_fetches_exact_account_history():
     assert result["account_id"] == "acc-1"
     assert result["window"] == {"start": "2026-05-06", "end": "2026-05-08", "performance_points": 3}
     assert result["returns"]["actual_percent"] == pytest.approx(-2.0)
-    assert result["costs"]["posted_commission_sek"] == pytest.approx(10.0)
+    assert result["costs"]["posted_commission_sek"] == pytest.approx(20.0)
+    assert result["costs"]["turnover_sek"] == pytest.approx(2000.0)
+    assert result["costs"]["raw_transaction_rows"] == 3
+    assert result["costs"]["deduplicated_transaction_rows"] == 2
     assert result["lineage"]["transaction_truncation_risk"] is False
     assert len(app.avanza.transaction_calls) == 2
 

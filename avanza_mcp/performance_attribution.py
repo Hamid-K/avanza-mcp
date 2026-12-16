@@ -5,48 +5,142 @@ from __future__ import annotations
 import bisect
 import json
 import math
-import re
 from collections import Counter, defaultdict
 from datetime import date
 from typing import Any
 
-
-def _number(value: Any) -> float:
-    if value in (None, "", "None"):
-        return 0.0
-    if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(float(value)) else 0.0
-    match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value).replace("\u00a0", "").replace(",", ""))
-    return float(match.group(0)) if match else 0.0
+from avanza_mcp.native_identity import native_account_id, native_id
 
 
-def _missing_value(value: Any) -> bool:
-    return value is None or (isinstance(value, str) and value.strip() in {"", "None"})
+_TRADE_TYPES = {"BUY", "SELL"}
+_CASH_TYPES = {"DEPOSIT", "WITHDRAW", "DIVIDEND", "UNKNOWN"}
+
+
+def native_cost_collection(
+    payload: Any, *, limit: int, account_id: str, types: list[str], start: date, end: date,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read the login-wide native collection before any permissive display normalization."""
+    first_date = None
+    if isinstance(payload, dict):
+        if (payload.get("error") or payload.get("errors")
+                or ("transactions" in payload) == ("items" in payload)):
+            raise ValueError("Unavailable or ambiguous native transaction collection.")
+        rows = payload.get("transactions", payload.get("items"))
+        first_date = payload.get("firstTransactionDate")
+        if (any(payload.get(flag, False) is not False for flag in ("hasMore", "truncated", "truncation_risk", "partial"))
+                or payload.get("complete", True) is not True or payload.get("nextCursor") or payload.get("nextPage")):
+            raise ValueError("Incomplete native transaction history.")
+        if "transactionsFilter" in payload:
+            scope = payload["transactionsFilter"]
+            if (not isinstance(scope, dict) or scope.get("accountIds") not in (None, [account_id])
+                    or scope.get("isin") is not None
+                    or scope.get("dateRange") != {"from": start.isoformat(), "to": end.isoformat()}
+                    or not isinstance(scope.get("transactionTypes"), list)
+                    or not all(isinstance(kind, str) for kind in scope["transactionTypes"])
+                    or sorted(scope["transactionTypes"]) != sorted(types)):
+                raise ValueError("Broker transaction filter does not match the attribution request.")
+        for key in ("totalCount", "totalElements", "transactionsAfterFiltering"):
+            if key in payload and (type(payload[key]) is not int or not isinstance(rows, list)
+                                   or payload[key] != len(rows)):
+                raise ValueError("Incomplete native transaction count.")
+    else:
+        rows = payload
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Native transaction rows unavailable or malformed.")
+    if len(rows) >= limit:
+        raise ValueError("Native transaction history reached the safety cap; attribution is incomplete.")
+    return rows, first_date
+
+
+def _unique_bookings(
+    rows: list[dict[str, Any]], account_id: str, expected_types: set[str], seen: dict[str, dict[str, Any]],
+    first_date: str, last_date: str,
+) -> tuple[int, list[dict[str, Any]]]:
+    """IDs belong to accounts, not display rows. The native endpoint spans the login."""
+    if not account_id:
+        raise ValueError("Cost attribution requires an exact account ID.")
+    unique = []
+    scoped_count = 0
+    for row in rows:
+        if native_account_id(row) != account_id:
+            continue
+        # The provider's booking window can include earlier or later trade dates.
+        if not first_date <= _trade_date(row) <= last_date:
+            continue
+        scoped_count += 1
+        identifier = native_id("transaction ID", row.get("transactionId"), row.get("id"))
+        if (any(key in row and row[key] is not False for key in ("cancelled", "canceled", "isCancelled", "isCanceled"))
+                or row.get("cancelDate")):
+            raise ValueError("Cancelled or ambiguous transaction in cost attribution.")
+        if row.get("type") not in expected_types:
+            raise ValueError("Unexpected transaction type in cost attribution.")
+        status = str(row.get("status") or "").upper()
+        if status not in {"", "FILLED", "EXECUTED", "SETTLED", "BOOKED", "COMPLETED"}:
+            raise ValueError("Unconfirmed or cancelled transaction status in cost attribution.")
+        if "intraday" in row and type(row["intraday"]) is not bool:
+            raise ValueError("Ambiguous native intraday flag.")
+        if not status and "intraday" not in row:
+            raise ValueError("Transaction lacks evidence of booking or provisional status.")
+        if identifier in seen:
+            # Dict equality equates JSON true with the amount 1. Compare typed
+            # native evidence only on collisions; never serialize for display.
+            if (json.dumps(row, sort_keys=True, allow_nan=False)
+                    != json.dumps(seen[identifier], sort_keys=True, allow_nan=False)):
+                raise ValueError("Conflicting native rows for the same transaction ID.")
+            continue
+        seen[identifier] = row
+        unique.append(row)
+    return scoped_count, unique
+
+
+def _provisional(row: dict[str, Any]) -> bool:
+    identifier = row.get("transactionId") or row.get("id")
+    return row.get("intraday") is True or str(identifier).lower().startswith("intra-day-")
+
+
+def _money(row: dict[str, Any], field: str) -> tuple[float | None, str | None]:
+    """Return a native amount and its unit. Missing is not zero; a naked number has no currency."""
+    money = row.get(field)
+    if money is None:
+        return None, None
+    if not isinstance(money, dict):
+        raise ValueError(f"Malformed native {field}.")
+    value = money.get("value")
+    if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+        raise ValueError(f"Invalid native {field} value.")
+    if money.get("unitType") not in (None, "MONETARY"):
+        raise ValueError(f"Invalid native {field} unit type.")
+    unit = money.get("unit")
+    if unit and not (isinstance(unit, str) and len(unit) == 3 and unit.isascii() and unit.isupper() and unit.isalpha()):
+        raise ValueError(f"Invalid native {field} currency.")
+    return value, unit or None
+
+
+def _booked_sek(row: dict[str, Any], value: float | None, unit: str | None) -> float | None:
+    if value is None or _provisional(row):
+        return None
+    if unit == "SEK":
+        return value
+    # Only a directionally labelled rate on this authenticated booking establishes
+    # how to convert this currency. A bare currencyRate or FX fee is not a quote.
+    rate = row.get("currencyRate")
+    if not unit or not isinstance(rate, dict):
+        return None
+    direction = rate.get("unit")
+    if direction not in (f"SEK/{unit}", f"{unit}/SEK"):
+        return None
+    quote = rate.get("value")
+    if (type(quote) not in (int, float) or not math.isfinite(quote) or quote <= 0
+            or rate.get("unitType") not in (None, "EXCHANGE_RATE", "RATIO")):
+        raise ValueError("Invalid native transaction currency rate.")
+    converted = value * quote if direction == f"SEK/{unit}" else value / quote
+    if not math.isfinite(converted):
+        raise ValueError("Non-finite converted transaction amount.")
+    return converted
 
 
 def _trade_date(row: dict[str, Any]) -> str:
-    return str(row.get("Trade Date") or row.get("date") or "").strip()[:10]
-
-
-def _deduplicate_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    result: list[dict[str, Any]] = []
-    for row in rows:
-        fingerprint = json.dumps(row, sort_keys=True, default=str, separators=(",", ":"))
-        if fingerprint in seen:
-            continue
-        seen.add(fingerprint)
-        result.append(row)
-    return result
-
-
-def _cost_date(target_date: str, performance_dates: list[str]) -> str | None:
-    if not target_date:
-        return None
-    index = bisect.bisect_left(performance_dates, target_date)
-    if index >= len(performance_dates):
-        return None
-    return performance_dates[index]
+    return date.fromisoformat(str(row.get("tradeDate") or row.get("date") or "")[:10]).isoformat()
 
 
 def _monthly_summaries(daily_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -93,14 +187,17 @@ def _monthly_summaries(daily_rows: list[dict[str, Any]]) -> list[dict[str, Any]]
     return result
 
 
-def summarize_cash_events(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    deduplicated = _deduplicate_rows(rows)
+def _summarize_cash_events(rows: list[dict[str, Any]], raw_count: int) -> dict[str, Any]:
     counts: Counter[str] = Counter()
+    unresolved: Counter[str] = Counter()
     amounts: defaultdict[str, float] = defaultdict(float)
-    for row in deduplicated:
-        event_type = str(row.get("Type") or "UNKNOWN").upper()
+    for row in rows:
+        event_type = row["type"]
         counts[event_type] += 1
-        amount = _number(row.get("Amount"))
+        amount = _booked_sek(row, *_money(row, "amount"))
+        if amount is None:
+            unresolved[event_type] += 1
+            continue
         if event_type == "DEPOSIT":
             amounts[event_type] += abs(amount)
         elif event_type == "WITHDRAW":
@@ -108,11 +205,14 @@ def summarize_cash_events(rows: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             amounts[event_type] += amount
     return {
-        "raw_rows": len(rows),
-        "deduplicated_rows": len(deduplicated),
+        "raw_rows": raw_count,
+        "deduplicated_rows": len(rows),
         "counts": dict(sorted(counts.items())),
-        "amounts_sek": dict(sorted(amounts.items())),
-        "net_external_flow_sek": amounts["DEPOSIT"] + amounts["WITHDRAW"],
+        "amounts_sek": {kind: None if unresolved[kind] else amounts[kind] for kind in sorted(counts)},
+        "unresolved_amount_rows": dict(sorted(unresolved.items())),
+        "net_external_flow_sek": (
+            None if unresolved["DEPOSIT"] or unresolved["WITHDRAW"] else amounts["DEPOSIT"] + amounts["WITHDRAW"]
+        ),
     }
 
 
@@ -147,40 +247,74 @@ def build_account_cost_attribution(
     performance_dates = [str(point["date"]) for point in usable_points]
     first_date = performance_dates[0]
     last_date = performance_dates[-1]
-    deduplicated_transactions = _deduplicate_rows(transaction_rows)
+    if any(point["account_value"].get("unit") != "SEK" for point in usable_points):
+        raise ValueError("Cost attribution requires SEK account values.")
+    seen: dict[str, dict[str, Any]] = {}
+    raw_count, deduplicated_transactions = _unique_bookings(
+        transaction_rows, account_id, _TRADE_TYPES, seen, first_date, last_date,
+    )
+    cash_count, cash_rows = _unique_bookings(cash_event_rows, account_id, _CASH_TYPES, seen, first_date, last_date)
 
     daily_commission: defaultdict[str, float] = defaultdict(float)
     daily_modeled_fx: defaultdict[str, float] = defaultdict(float)
     daily_turnover: defaultdict[str, float] = defaultdict(float)
     missing_commission_rows = 0
     missing_commission_notional = 0.0
-    unaligned_rows = 0
+    missing_commission_unknown_notional = False
+    unresolved_turnover_rows = 0
+    unresolved_turnover_native: defaultdict[str, float] = defaultdict(float)
+    unresolved_commission_rows = 0
+    missing_fx_classification_rows = 0
+    provisional_rows = 0
 
     for row in deduplicated_transactions:
         transaction_date = _trade_date(row)
-        if not transaction_date or transaction_date < first_date or transaction_date > last_date:
-            continue
-        assigned_date = _cost_date(transaction_date, performance_dates)
-        if assigned_date is None:
-            unaligned_rows += 1
-            continue
-        amount = abs(_number(row.get("Amount")))
-        commission = max(0.0, _number(row.get("Commission")))
-        if _missing_value(row.get("Commission")):
+        assigned_date = performance_dates[bisect.bisect_left(performance_dates, transaction_date)]
+        provisional_rows += int(_provisional(row))
+        native_amount, unit = _money(row, "amount")
+        amount = _booked_sek(row, native_amount, unit)
+        if amount is None:
+            unresolved_turnover_rows += 1
+            if native_amount is not None and unit:
+                unresolved_turnover_native[unit] += abs(native_amount)
+        else:
+            amount = abs(amount)
+            daily_turnover[assigned_date] += amount
+            isin = native_id("ISIN", row.get("isin"), (row.get("orderbook") or {}).get("isin"), required=False)
+            if amount and fx_fee_rate:
+                if not isin:
+                    missing_fx_classification_rows += 1
+                elif not isin.upper().startswith("SE"):
+                    daily_modeled_fx[assigned_date] += amount * fx_fee_rate
+
+        native_commission, commission_unit = _money(row, "commission")
+        commission = _booked_sek(row, native_commission, commission_unit)
+        if native_commission is None:
             missing_commission_rows += 1
-            missing_commission_notional += amount
-        isin = str(row.get("ISIN") or "").upper().strip()
-        modeled_fx = amount * fx_fee_rate if isin and not isin.startswith("SE") else 0.0
-        daily_turnover[assigned_date] += amount
-        daily_commission[assigned_date] += commission
-        daily_modeled_fx[assigned_date] += modeled_fx
+            if amount is not None:
+                missing_commission_notional += amount
+            else:
+                missing_commission_unknown_notional = True
+        if commission is None:
+            unresolved_commission_rows += 1
+        elif commission < 0:
+            raise ValueError("Negative native commission cannot be attributed as a charge.")
+        else:
+            daily_commission[assigned_date] += commission
 
     actual_index = 1.0
     zero_commission_index = 1.0
     zero_commission_fx_index = 1.0
     daily_rows: list[dict[str, Any]] = []
 
-    for previous, current in zip(usable_points, usable_points[1:]):
+    # Charge each date once, against its prior close, independent of how many
+    # intraday observations the provider happened to include. Keep the opening
+    # baseline for the first day, which may itself include a return interval.
+    previous = usable_points[0]
+    for index in range(1, len(usable_points)):
+        if index + 1 < len(usable_points) and performance_dates[index] == performance_dates[index + 1]:
+            continue
+        current = usable_points[index]
         previous_relative = float(previous["development_relative"]["value"]) / 100.0
         current_relative = float(current["development_relative"]["value"]) / 100.0
         actual_daily_return = (1.0 + current_relative) / (1.0 + previous_relative) - 1.0
@@ -189,11 +323,10 @@ def build_account_cost_attribution(
             raise ValueError(f"Non-positive prior account value on {previous['date']}.")
 
         current_date = str(current["date"])
-        # A same-date duplicate performance point is still an interval, but
-        # first-date trades have no preceding day against which to add costs back.
-        is_first_date = current_date == first_date
-        commission = 0.0 if is_first_date else daily_commission[current_date]
-        modeled_fx = 0.0 if is_first_date else daily_modeled_fx[current_date]
+        # Only the interval crossing into a date receives that date's booked costs.
+        new_day = current_date != str(previous["date"])
+        commission = daily_commission[current_date] if new_day else 0.0
+        modeled_fx = daily_modeled_fx[current_date] if new_day else 0.0
         zero_commission_daily_return = actual_daily_return + commission / prior_capital
         zero_commission_fx_daily_return = actual_daily_return + (commission + modeled_fx) / prior_capital
 
@@ -207,18 +340,19 @@ def build_account_cost_attribution(
                 "actual_daily_return": actual_daily_return,
                 "zero_commission_daily_return": zero_commission_daily_return,
                 "zero_commission_fx_daily_return": zero_commission_fx_daily_return,
-                "turnover_sek": 0.0 if is_first_date else daily_turnover[current_date],
+                "turnover_sek": daily_turnover[current_date] if new_day else 0.0,
                 "commission_sek": commission,
                 "modeled_fx_sek": modeled_fx,
             }
         )
 
+        previous = current
+
     # The first performance point has no preceding capital value for a return
     # interval. Its trades still belong to the inclusive cost window.
-    cost_rows = list(daily_rows)
+    cost_rows = daily_rows
     if any((daily_turnover[first_date], daily_commission[first_date], daily_modeled_fx[first_date])):
-        cost_rows.insert(
-            0,
+        cost_rows = [
             {
                 "date": first_date,
                 "account_value_sek": float(usable_points[0]["account_value"]["value"]),
@@ -230,7 +364,8 @@ def build_account_cost_attribution(
                 "modeled_fx_sek": daily_modeled_fx[first_date],
                 "cost_only": True,
             },
-        )
+            *daily_rows,
+        ]
 
     actual_return = (actual_index - 1.0) * 100.0
     zero_commission_return = (zero_commission_index - 1.0) * 100.0
@@ -240,13 +375,17 @@ def build_account_cost_attribution(
     negative_actual = abs(actual_return) if actual_return < 0 else None
 
     cost_days = sorted(
-        cost_rows,
+        (row for row in cost_rows if row["date"] != first_date or row is cost_rows[0]),
         key=lambda row: float(row["commission_sek"]) + float(row["modeled_fx_sek"]),
         reverse=True,
     )[:top_cost_days]
 
+    known_turnover = sum(daily_turnover.values())
+    posted_commission = sum(daily_commission.values())
     result: dict[str, Any] = {
-        "status": "COMPLETE_COMMISSION_LOWER_BOUND_WITH_MODELED_FX",
+        "status": ("PARTIAL_UNVERIFIED_SEK_TURNOVER" if unresolved_turnover_rows
+                   else "PARTIAL_UNKNOWN_FX_CLASSIFICATION" if missing_fx_classification_rows
+                   else "COMPLETE_COMMISSION_LOWER_BOUND_WITH_MODELED_FX"),
         "account_id": account_id,
         "window": {
             "start": first_date,
@@ -258,10 +397,14 @@ def build_account_cost_attribution(
             "commission_path": "Posted commission after the first performance date added back against prior account value; first-date costs included in totals only",
             "fx_path": "Commission path plus modeled FX on non-SE ISIN turnover after the first performance date; first-date FX included in totals only",
             "fx_fee_rate": fx_fee_rate,
-            "deduplication": "Exact normalized transaction-row fingerprint",
+            "deduplication": "Exact account and native transaction ID; conflicting records rejected",
+            "sek_basis": "Booked SEK or directionally labelled FX rate on the same native booking",
             "trade_authority": "NONE_READ_ONLY_ATTRIBUTION",
         },
         "returns": {
+            "cost_addbacks_complete_for_model": not (
+                unresolved_turnover_rows or unresolved_commission_rows or missing_fx_classification_rows
+            ),
             "actual_percent": actual_return,
             "zero_commission_percent": zero_commission_return,
             "zero_commission_plus_modeled_fx_percent": zero_commission_fx_return,
@@ -275,20 +418,28 @@ def build_account_cost_attribution(
             ),
         },
         "costs": {
-            "raw_transaction_rows": len(transaction_rows),
+            "raw_transaction_rows": raw_count,
             "deduplicated_transaction_rows": len(deduplicated_transactions),
-            "turnover_sek": sum(float(row["turnover_sek"]) for row in cost_rows),
-            "posted_commission_sek": sum(float(row["commission_sek"]) for row in cost_rows),
-            "modeled_fx_sek": sum(float(row["modeled_fx_sek"]) for row in cost_rows),
+            "turnover_sek": known_turnover,
+            "total_turnover_sek": None if unresolved_turnover_rows else known_turnover,
+            "posted_commission_sek": posted_commission,
+            "total_commission_sek": None if unresolved_commission_rows else posted_commission,
+            "modeled_fx_sek": sum(daily_modeled_fx.values()),
             "missing_commission_rows": missing_commission_rows,
-            "missing_commission_notional_sek": missing_commission_notional,
-            "unaligned_transaction_rows": unaligned_rows,
+            "missing_commission_notional_sek": None if missing_commission_unknown_notional else missing_commission_notional,
+            "unresolved_commission_rows": unresolved_commission_rows,
+            "missing_fx_classification_rows": missing_fx_classification_rows,
+            "unresolved_turnover_rows": unresolved_turnover_rows,
+            "unresolved_turnover_by_native_currency": dict(sorted(unresolved_turnover_native.items())),
+            "provisional_rows": provisional_rows,
+            "unaligned_transaction_rows": 0,
         },
-        "cash_events": summarize_cash_events(cash_event_rows),
+        "cash_events": _summarize_cash_events(cash_rows, cash_count),
         "monthly": _monthly_summaries(cost_rows),
         "top_cost_days": cost_days,
         "limitations": [
-            "Posted commission is a lower bound where recent rows have no commission value.",
+            "Only verified SEK amounts enter totals or cost add-backs. Where rows are unresolved, these are partial scenarios, not complete cost-free returns.",
+            "Posted commission is a lower bound; a missing charge is unknown, not zero.",
             "Modeled FX is not a broker invoice and infers foreign turnover from non-SE ISINs.",
             "The zero-cost path holds executed trades and gross returns constant; it does not yet model frozen starting holdings or missed participation.",
             "Spread, slippage, taxes, and opportunity cost are not removed.",

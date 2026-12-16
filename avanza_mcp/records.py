@@ -1,7 +1,10 @@
 """Payload normalization: search hits, transactions, orders, stop-losses, movers."""
 
-from datetime import date, datetime
+from bisect import bisect_left
+from datetime import date, datetime, timezone
+from math import isfinite
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from avanza.constants import TransactionsDetailsType
 
@@ -21,6 +24,7 @@ from avanza_mcp.market_data import (
     payload_to_json_safe,
     trailing_parenthesized_symbol,
 )
+from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
 from avanza_mcp.rendering import (
     amount,
     enum_value,
@@ -1088,39 +1092,153 @@ def summarize_stop_protection(position: dict[str, Any] | None, stoplosses: list[
     }
 
 
-def summarize_sold_transactions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    buckets: dict[str, dict[str, Any]] = {}
-    for item in items:
-        if transaction_side(item) != "SELL":
+_BOOKED_TRANSACTION_STATES = frozenset({"BOOKED", "FILLED", "EXECUTED", "COMPLETED", "SETTLED"})
+_STOCKHOLM = ZoneInfo("Europe/Stockholm")
+
+
+def _transaction_states(item: dict[str, Any]) -> set[str]:
+    return {str(item[k]).strip().upper() for k in ("status", "orderStatus", "state")
+            if item.get(k) not in ("", None)}
+
+
+def native_trade_datetime(stamp: str) -> datetime:
+    """Parse a dated native execution clock, never a booking date at assumed midnight."""
+    if len(stamp) < 13 or stamp[10] not in ("T", " ") or not stamp[11:13].isdigit():
+        raise ValueError("Native execution timestamp requires a dated clock, not an implied midnight.")
+    parsed = datetime.fromisoformat(stamp)
+    if parsed.tzinfo is not None:
+        return parsed
+    local = parsed.replace(tzinfo=_STOCKHOLM)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError("Nonexistent or ambiguous Stockholm execution time; a native UTC offset is required.")
+    return local
+
+
+def _sale_window(payload: Any, account_id: str, day: date, cap: int) -> list:
+    """Validate before scoping: a login-wide cut page can omit this account's rows."""
+    if hasattr(payload, "model_dump"):
+        payload = payload.model_dump()
+    allowed = {"transactions", "firstTransactionDate", "transactionsFilter", "transactionsAfterFiltering",
+               "totalCount", "totalElements", "hasMore", "nextPage", "nextCursor", "error", "errors"}
+    if (not account_id or not isinstance(payload, dict) or set(payload) - allowed
+            or payload.get("error") or payload.get("errors") or not isinstance(payload.get("transactions"), list)):
+        raise ValueError("Missing or ambiguous native sale transaction collection.")
+    rows = payload["transactions"]
+    if (len(rows) >= cap or payload.get("hasMore", False) is not False
+            or any(payload.get(k) not in (None, "") for k in ("nextPage", "nextCursor"))
+            or any(type(payload.get(k)) is not int or payload[k] != len(rows)
+                   for k in ("transactionsAfterFiltering", "totalElements", "totalCount")
+                   if k == "transactionsAfterFiltering" or k in payload)):
+        raise ValueError("Native sale transaction window is truncated or its count is unverified.")
+    filters = payload.get("transactionsFilter")
+    expected = {"accountIds": None, "transactionTypes": ["BUY", "SELL"], "isin": None,
+                "dateRange": {"from": day.isoformat(), "to": day.isoformat()},
+                "includeCancelled": False, "includeClosedAccounts": False}
+    if (not isinstance(filters, dict) or set(filters) != set(expected)
+            or not isinstance(filters["transactionTypes"], list)
+            or filters["transactionTypes"] not in (["BUY", "SELL"], ["SELL", "BUY"])
+            or any(filters[k] != v for k, v in expected.items() if k != "transactionTypes")
+            or filters["includeCancelled"] is not False or filters["includeClosedAccounts"] is not False):
+        raise ValueError("Native sale transaction filter does not prove the requested window.")
+    return rows
+
+
+def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap: int) -> list[dict[str, Any]]:
+    """One immutable observation per native booking; later is necessary, not sufficient, for recovery."""
+    seen: dict[str, dict] = {}
+    books: dict[str, dict] = {}
+    for raw in _sale_window(payload, account_id, day, cap):
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid native sale transaction row.")
+        if native_account_id(raw, raw.get("accountNumber")) != account_id:
             continue
-        key = transaction_order_book_id(item) or transaction_stock_name(item)
-        if not key:
+        book = native_book_id(raw)
+        ident = native_id("transaction ID", raw.get("id"), raw.get("transactionId"), raw.get("transaction_id"))
+        side = raw.get("type")
+        if side not in ("SELL", "BUY") or any(raw.get(k) not in ("", None, side) for k in ("side", "transactionType")):
+            raise ValueError("Missing or conflicting native transaction side.")
+        states = _transaction_states(raw)
+        provisional = ident.lower().startswith("intra-day-")
+        if (len(states) > 1 or states - _BOOKED_TRANSACTION_STATES or raw.get("error") or raw.get("errors")
+                or raw.get("cancelDate") not in ("", None)
+                or any(k in raw and raw[k] is not False for k in ("cancelled", "canceled", "isCancelled", "isCanceled"))
+                or "intraday" in raw and type(raw["intraday"]) is not bool):
+            raise ValueError("Sale transaction is cancelled or lacks valid posting evidence.")
+        if provisional:
+            if ident.lower() == "intra-day-":
+                raise ValueError("Missing provisional transaction ID suffix.")
+        elif raw.get("intraday") is True or not states and not (
+                raw.get("intraday") is False and raw.get("cancelled") is False):
+            raise ValueError("Sale transaction lacks confirmed posting evidence.")
+        stamp = raw.get("tradeDate")
+        if provisional and stamp is None:
+            # Intraday rows can have only a reporting date, not an execution clock.
+            stamp = raw.get("date")
+        if not isinstance(stamp, str):
+            raise ValueError("Missing native trade date.")
+        clock = None if len(stamp) == 10 else native_trade_datetime(stamp).astimezone(timezone.utc)
+        trade_day = clock.astimezone(_STOCKHOLM).date() if clock is not None else date.fromisoformat(stamp)
+        if trade_day != day:
+            raise ValueError("Native sale transaction is outside the requested trading day.")
+        quantity = raw.get("volume")
+        if isinstance(quantity, dict):
+            if quantity.get("unitType") not in (None, "UNITLESS") or quantity.get("unit") not in ("", None, "st"):
+                raise ValueError("Native transaction volume is not a share quantity.")
+            quantity = quantity.get("value")
+        if type(quantity) not in (int, float) or not isfinite(quantity) or quantity == 0 or side == "BUY" and quantity < 0:
+            raise ValueError("Missing or invalid native transaction volume.")
+        quantity = abs(quantity)
+        if ident in seen:
+            if seen[ident] != raw:
+                raise ValueError("Conflicting rows for the same native transaction ID.")
             continue
-        volume = abs(transaction_volume(item))
-        price = transaction_price(item)
-        bucket = buckets.setdefault(
-            key,
-            {
-                "orderbook_id": transaction_order_book_id(item),
-                "stock": transaction_stock_name(item),
-                "sold_volume": 0.0,
-                "sold_notional": 0.0,
-                "sell_count": 0,
-                "transactions": [],
-            },
-        )
-        bucket["sold_volume"] += volume
-        if price is not None:
-            bucket["sold_notional"] += volume * price
-        bucket["sell_count"] += 1
-        bucket["transactions"].append(transaction_history_dict_row(item))
-    rows: list[dict[str, Any]] = []
-    for bucket in buckets.values():
-        volume = float(bucket["sold_volume"] or 0.0)
-        notional = float(bucket["sold_notional"] or 0.0)
-        bucket["avg_sell_price"] = (notional / volume) if volume else None
+        seen[ident] = raw
+        bucket = books.get(book)
+        if bucket is None:
+            bucket = books[book] = {"orderbook_id": book, "sale_lots": [], "same_day_buy_fills": [],
+                                    "provisional_fills": [], "transactions": [], "sold_notional": 0.0}
+        if provisional:
+            bucket["provisional_fills"].append({
+                "transaction_id": ident, "side": side, "volume": quantity, "reported_at": stamp,
+                "booking_status": "UNBOOKED", "recovery_credit": False,
+            })
+            if side == "SELL":
+                bucket["stock"] = transaction_stock_name(raw)
+            continue
+        fill = {"transaction_id": ident, "trade_date": stamp, "volume": quantity,
+                "executed_at_utc": clock.isoformat() if clock is not None else None}
+        if side == "BUY":
+            bucket["same_day_buy_fills"].append(fill)
+            continue
+        bucket["sale_lots"].append(fill)
+        bucket["stock"] = transaction_stock_name(raw)
+        bucket["transactions"].append(transaction_history_dict_row(raw))
+        price = transaction_price(raw)
+        if price is None:
+            bucket["sold_notional"] = None
+        elif bucket["sold_notional"] is not None:
+            bucket["sold_notional"] += quantity * price
+
+    rows = []
+    for bucket in books.values():
+        sales = bucket["sale_lots"]
+        if not sales and not any(fill["side"] == "SELL" for fill in bucket["provisional_fills"]):
+            continue
+        bucket["sell_count"] = len(sales)
+        bucket["sold_volume"] = sum(sale["volume"] for sale in sales)
+        notional = bucket["sold_notional"]
+        bucket["avg_sell_price"] = notional / bucket["sold_volume"] if sales and notional is not None else None
+        # A fill can be a candidate for more than one lot; report it once,
+        # without an arbitrary FIFO allocation or multiplying potential volume.
+        timed = sorted((s["executed_at_utc"], s["transaction_id"]) for s in sales if s["executed_at_utc"])
+        for fill in bucket["same_day_buy_fills"]:
+            clock = fill["executed_at_utc"]
+            count = bisect_left(timed, (clock,)) if clock else 0
+            fill["strictly_earlier_sale_count"] = count
+            fill["sole_chronological_candidate_sale_id"] = timed[0][1] if count == 1 and len(timed) == len(sales) else None
+            fill["attribution"] = "NO_DURABLE_SALE_LINK"
         rows.append(bucket)
-    return sorted(rows, key=lambda row: str(row.get("stock") or row.get("orderbook_id") or ""))
+    return sorted(rows, key=lambda row: (row["stock"], row["orderbook_id"]))
 
 
 def first_nested_text_for_keys(data: Any, keys: set[str]) -> str:

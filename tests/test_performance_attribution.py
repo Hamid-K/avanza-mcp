@@ -4,7 +4,7 @@ import pytest
 
 from avanza_mcp.performance_attribution import (
     build_account_cost_attribution,
-    summarize_cash_events,
+    native_cost_collection,
 )
 from avanza_mcp.frozen_holdings_attribution import build_frozen_holdings_attribution
 
@@ -18,6 +18,26 @@ def point(day: str, relative: float, value: float) -> dict:
     }
 
 
+def booking(identifier="trade-1", *, day="2026-05-07", kind="SELL", amount=500, commission=5,
+            currency="SEK", isin="SE0000000001", **fields):
+    return {
+        "id": identifier, "account": {"id": "acc-1"}, "tradeDate": day, "type": kind,
+        "amount": {"value": amount, "unit": currency},
+        "commission": None if commission is None else {"value": commission, "unit": "SEK"},
+        "isin": isin, "intraday": False, "cancelled": False, **fields,
+    }
+
+
+def cost_report(trades=(), cash=(), points=None):
+    return build_account_cost_attribution(
+        account_id="acc-1", performance_points=points or [
+            point("2026-05-06", 0.0, 1000.0), point("2026-05-07", -1.0, 990.0),
+        ],
+        transaction_rows=list(trades), cash_event_rows=list(cash), start_date=None,
+        fx_fee_rate=0.0025, include_daily=True, top_cost_days=5,
+    )
+
+
 def test_cost_attribution_reproduces_actual_path_and_adds_back_costs():
     result = build_account_cost_attribution(
         account_id="acc-1",
@@ -27,13 +47,7 @@ def test_cost_attribution_reproduces_actual_path_and_adds_back_costs():
             point("2026-05-08", -2.0, 980.0),
         ],
         transaction_rows=[
-            {
-                "Trade Date": "2026-05-07T10:00:00",
-                "Type": "BUY",
-                "Amount": "1000 SEK",
-                "Commission": "10 SEK",
-                "ISIN": "US0000000001",
-            }
+            booking(day="2026-05-07T10:00:00", kind="BUY", amount=-1000, commission=10, isin="US0000000001")
         ],
         cash_event_rows=[],
         start_date=date(2026, 5, 6),
@@ -57,13 +71,7 @@ def test_first_performance_date_trade_counts_as_cost_without_return_interval():
         point("2026-02-01", -1.0, 990.0),
         point("2026-02-02", -2.0, 980.0),
     ]
-    later_trade = {
-        "Trade Date": "2026-02-01",
-        "Type": "SELL",
-        "Amount": "500 SEK",
-        "Commission": "5 SEK",
-        "ISIN": "US0000000001",
-    }
+    later_trade = booking("later-sell", day="2026-02-01", isin="US0000000001")
     arguments = {
         "account_id": "acc-1",
         "performance_points": points,
@@ -76,13 +84,7 @@ def test_first_performance_date_trade_counts_as_cost_without_return_interval():
     comparison = build_account_cost_attribution(transaction_rows=[later_trade], **arguments)
     result = build_account_cost_attribution(
         transaction_rows=[
-            {
-                "Trade Date": "2026-01-31",
-                "Type": "BUY",
-                "Amount": "1000 SEK",
-                "Commission": "20 SEK",
-                "ISIN": "US0000000002",
-            },
+            booking("first-buy", day="2026-01-31", kind="BUY", amount=-1000, commission=20, isin="US0000000002"),
             later_trade,
         ],
         **arguments,
@@ -123,15 +125,7 @@ def test_first_date_cost_is_not_counted_twice_when_points_share_that_date():
     )
     comparison = build_account_cost_attribution(transaction_rows=[], **arguments)
     result = build_account_cost_attribution(
-        transaction_rows=[
-            {
-                "Trade Date": "2026-01-31",
-                "Type": "BUY",
-                "Amount": "1000 SEK",
-                "Commission": "20 SEK",
-                "ISIN": "US0000000002",
-            }
-        ],
+        transaction_rows=[booking(day="2026-01-31", kind="BUY", amount=-1000, commission=20, isin="US0000000002")],
         **arguments,
     )
 
@@ -144,21 +138,15 @@ def test_first_date_cost_is_not_counted_twice_when_points_share_that_date():
     assert result["returns"] == comparison["returns"]
 
 
-def test_cost_attribution_deduplicates_exact_transaction_rows():
-    row = {
-        "Trade Date": "2026-05-07",
-        "Type": "SELL",
-        "Amount": "500 SEK",
-        "Commission": "5 SEK",
-        "ISIN": "SE0000000001",
-    }
+def test_cost_attribution_deduplicates_only_the_same_native_transaction():
+    row = booking()
     result = build_account_cost_attribution(
         account_id="acc-1",
         performance_points=[
             point("2026-05-06", 0.0, 1000.0),
             point("2026-05-07", -1.0, 990.0),
         ],
-        transaction_rows=[row, dict(row)],
+        transaction_rows=[row, dict(row), dict(row, id="trade-2")],
         cash_event_rows=[],
         start_date=None,
         fx_fee_rate=0.0025,
@@ -166,9 +154,10 @@ def test_cost_attribution_deduplicates_exact_transaction_rows():
         top_cost_days=1,
     )
 
-    assert result["costs"]["raw_transaction_rows"] == 2
-    assert result["costs"]["deduplicated_transaction_rows"] == 1
-    assert result["costs"]["posted_commission_sek"] == pytest.approx(5.0)
+    assert result["costs"]["raw_transaction_rows"] == 3
+    assert result["costs"]["deduplicated_transaction_rows"] == 2
+    assert result["costs"]["posted_commission_sek"] == pytest.approx(10.0)
+    assert result["costs"]["turnover_sek"] == pytest.approx(1000.0)
     assert "daily" not in result
 
 
@@ -180,13 +169,7 @@ def test_cost_attribution_reports_missing_commission_as_lower_bound():
             point("2026-05-07", -1.0, 990.0),
         ],
         transaction_rows=[
-            {
-                "Trade Date": "2026-05-07",
-                "Type": "SELL",
-                "Amount": "500 SEK",
-                "Commission": "None",
-                "ISIN": "SE0000000001",
-            }
+            booking(commission=None)
         ],
         cash_event_rows=[],
         start_date=None,
@@ -198,6 +181,7 @@ def test_cost_attribution_reports_missing_commission_as_lower_bound():
     assert result["status"] == "COMPLETE_COMMISSION_LOWER_BOUND_WITH_MODELED_FX"
     assert result["costs"]["missing_commission_rows"] == 1
     assert result["costs"]["missing_commission_notional_sek"] == pytest.approx(500.0)
+    assert result["costs"]["total_commission_sek"] is None
 
 
 def test_zero_commission_is_not_reported_as_missing():
@@ -208,13 +192,7 @@ def test_zero_commission_is_not_reported_as_missing():
             point("2026-05-07", -1.0, 990.0),
         ],
         transaction_rows=[
-            {
-                "Trade Date": "2026-05-07",
-                "Type": "SELL",
-                "Amount": "500 SEK",
-                "Commission": 0,
-                "ISIN": "SE0000000001",
-            }
+            booking(commission=0)
         ],
         cash_event_rows=[],
         start_date=None,
@@ -224,19 +202,136 @@ def test_zero_commission_is_not_reported_as_missing():
     )
 
     assert result["costs"]["missing_commission_rows"] == 0
+    assert result["costs"]["total_commission_sek"] == 0
 
 
 def test_cash_event_summary_separates_external_flows():
-    summary = summarize_cash_events(
-        [
-            {"Type": "DEPOSIT", "Amount": "100 SEK"},
-            {"Type": "WITHDRAW", "Amount": "-40 SEK"},
-            {"Type": "DIVIDEND", "Amount": "5 SEK"},
-        ]
-    )
+    summary = cost_report(cash=[
+        booking("deposit", kind="DEPOSIT", amount=100),
+        booking("withdrawal", kind="WITHDRAW", amount=-40),
+        booking("dividend", kind="DIVIDEND", amount=5),
+    ])["cash_events"]
 
     assert summary["net_external_flow_sek"] == pytest.approx(60.0)
     assert summary["amounts_sek"]["DIVIDEND"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"id": None}, "transaction ID"),
+    ({"id": "one", "transactionId": "two"}, "transaction ID"),
+    ({"account": {"name": "acc-1"}}, "account ID"),
+    ({"accountId": "another-account"}, "account ID"),
+    ({"cancelled": True}, "Cancelled"),
+    ({"cancelDate": "2026-05-07"}, "Cancelled"),
+    ({"status": "CANCELLED"}, "cancelled"),
+    ({"amount": {"value": False, "unit": "SEK"}}, "value"),
+    ({"tradeDate": "not-a-date"}, "isoformat"),
+])
+def test_cost_rejects_ambiguous_evidence(changes, message):
+    with pytest.raises(ValueError, match=message):
+        cost_report([dict(booking(), **changes)])
+
+
+@pytest.mark.parametrize("outside", ["2026-05-05", "2026-05-08"])
+def test_cost_window_excludes_lookback_rows_but_keeps_both_endpoints(outside):
+    trades = [booking("first", day="2026-05-06"), booking("last", currency="USD")]
+    cash = [booking("deposit", day="2026-05-06", kind="DEPOSIT"), booking("dividend", kind="DIVIDEND")]
+    result = cost_report(
+        [*trades, booking("outside-trade", day=outside, commission=99)],
+        [*cash, booking("outside-cash", day=outside, kind="WITHDRAW", currency="USD")],
+    )
+    assert result == cost_report(trades, cash)
+    assert result["costs"]["raw_transaction_rows"] == result["cash_events"]["raw_rows"] == 2
+    assert result["costs"]["total_turnover_sek"] is None
+    assert result["cash_events"]["net_external_flow_sek"] == 500
+
+
+def test_cost_window_rejects_malformed_in_window_cash():
+    with pytest.raises(ValueError, match="Invalid native amount"):
+        cost_report(cash=[booking(kind="DEPOSIT", amount=False)])
+
+
+@pytest.mark.parametrize("as_cash", [False, True])
+def test_conflicting_native_identity_aborts_the_report(as_cash):
+    row = booking()
+    with pytest.raises(ValueError, match="Conflicting"):
+        if as_cash:
+            cost_report([row], cash=[dict(row, type="WITHDRAW")])
+        else:
+            cost_report([row, dict(row, amount={"value": 500, "unit": "EUR"})])
+
+
+def test_later_intraday_chart_points_do_not_recharge_bookings():
+    points = [point("2026-05-06", 0, 1000), point("2026-05-07", 10, 1100),
+              point("2026-05-07", -1, 990), point("2026-05-07", 0, 1000)]
+    result = cost_report([booking(isin="US0000000001")], points=points)
+    assert [row["commission_sek"] for row in result["daily"]] == [5]
+    assert result["monthly"][0]["performance_days"] == 1
+    assert result["costs"]["turnover_sek"] == 500
+    assert result["costs"]["posted_commission_sek"] == result["monthly"][0]["commission_sek"] == 5
+    assert result["costs"]["modeled_fx_sek"] == result["monthly"][0]["modeled_fx_sek"] == 1.25
+    assert result["returns"]["zero_commission_plus_modeled_fx_percent"] == pytest.approx(0.625)
+
+
+def test_native_foreign_and_provisional_amounts_do_not_enter_sek_model():
+    rows = [
+        booking("usd", currency="USD", amount=20, isin="US0000000001", currencyRate={"value": 10, "unit": "SEK"}),
+        booking("intra-day-1", currency="EUR", amount=7, commission=None, intraday=True,
+                isin="DE0000000001", currencyRate={"value": 11, "unit": "SEK/EUR"}),
+        booking("sek", amount=200, isin="US0000000001"),
+        booking("unit-missing", currency="", amount=12, commission=None),
+    ]
+    rows[0]["commission"] = {"value": 2, "unit": "USD"}
+    result = cost_report(rows)
+    costs = result["costs"]
+    assert result["status"] == "PARTIAL_UNVERIFIED_SEK_TURNOVER"
+    assert costs["turnover_sek"] == 200 and costs["modeled_fx_sek"] == pytest.approx(0.5)
+    assert costs["posted_commission_sek"] == 5
+    assert costs["missing_commission_rows"] == 2 and costs["unresolved_commission_rows"] == 3
+    assert costs["unresolved_turnover_rows"] == 3 and costs["provisional_rows"] == 1
+    assert costs["unresolved_turnover_by_native_currency"] == {"USD": 20, "EUR": 7}
+    assert costs["total_turnover_sek"] is None and costs["total_commission_sek"] is None
+    assert costs["missing_commission_notional_sek"] is None
+    assert result["returns"]["cost_addbacks_complete_for_model"] is False
+
+
+@pytest.mark.parametrize(("direction", "quote"), [("SEK/USD", 10), ("USD/SEK", 0.1)])
+def test_verified_booking_rate_converts_once_before_fx_model(direction, quote):
+    result = cost_report([booking(currency="USD", amount=20, isin="US0000000001",
+                                  currencyRate={"unit": direction, "value": quote})])
+    assert result["costs"]["turnover_sek"] == pytest.approx(200)
+    assert result["costs"]["modeled_fx_sek"] == pytest.approx(0.5)
+    assert result["costs"]["posted_commission_sek"] == 5
+
+
+def test_missing_isin_does_not_certify_zero_fx_exposure():
+    result = cost_report([booking(isin="")])
+    assert result["costs"]["total_turnover_sek"] == 500
+    assert result["costs"]["missing_fx_classification_rows"] == 1
+    assert result["returns"]["cost_addbacks_complete_for_model"] is False
+
+
+def test_foreign_cash_and_foreign_accounts_do_not_become_sek_flows():
+    row = booking("cash", kind="DEPOSIT", amount=12, currency="USD")
+    other = dict(row, account={"id": "other"}, amount={"value": 1000, "unit": "SEK"})
+    summary = cost_report(cash=[other, row, dict(row), dict(row, id="cash2")])["cash_events"]
+    assert summary["counts"] == {"DEPOSIT": 2}
+    assert summary["net_external_flow_sek"] is None
+    assert summary["amounts_sek"] == {"DEPOSIT": None}
+    assert summary["unresolved_amount_rows"] == {"DEPOSIT": 2}
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"items": None}, {"items": [], "transactions": []}, {"items": [], "error": "unavailable"},
+    {"items": [None]}, {"items": [], "hasMore": True}, {"items": [], "transactionsAfterFiltering": 1},
+    {"items": [booking(), booking()]}, {"items": [], "complete": False},
+    {"items": [], "transactionsFilter": {"accountIds": ["other"], "transactionTypes": ["BUY", "SELL"],
+                                         "dateRange": {"from": "2026-05-06", "to": "2026-05-07"}}},
+])
+def test_cost_history_rejects_unknown_partial_or_capped_collections(payload):
+    with pytest.raises(ValueError):
+        native_cost_collection(payload, limit=2, account_id="acc-1", types=["BUY", "SELL"],
+                               start=date(2026, 5, 6), end=date(2026, 5, 7))
 
 
 def test_cost_attribution_rejects_invalid_inputs():

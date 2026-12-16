@@ -56,6 +56,8 @@ from avanza_mcp.market_data import (
     trailing_parenthesized_symbol,
 )
 from avanza_mcp.models import AccountDataSnapshot, AvanzaTenantSession
+from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
+from avanza_mcp.core.position_strategy import _native_orders, _validate_position_envelope, native_quantity
 from avanza_mcp.performance_attribution import build_account_cost_attribution
 from avanza_mcp.records import (
     flattened_search_hits,
@@ -82,7 +84,6 @@ from avanza_mcp.records import (
     transaction_order_book_id,
     transaction_stock_name,
     transaction_trade_day,
-    transaction_volume,
     transactions_items,
 )
 from avanza_mcp.rendering import (
@@ -92,9 +93,7 @@ from avanza_mcp.rendering import (
     first_known_realtime_status,
     lookup_realtime_status,
     matches_account,
-    looks_like_open_order,
-    open_order_account_id,
-    open_order_items,
+    validated_open_order_items,
     open_order_mcp_dict,
     open_order_order_book_id,
     position_order_book_id,
@@ -517,6 +516,8 @@ class CoreSnapshotsMixin:
         include_daily: bool,
         top_cost_days: int,
     ) -> dict[str, Any]:
+        from avanza_mcp.performance_attribution import native_cost_collection
+
         performance = self.account_performance_snapshot(
             avanza,
             requested_account_id,
@@ -531,44 +532,37 @@ class CoreSnapshotsMixin:
             and point.get("account_value", {}).get("value") is not None
             and (start_date is None or str(point["date"]) >= start_date.isoformat())
         ]
+        if requested_account_id and account_id != str(requested_account_id):
+            raise ValueError("Cost attribution account does not match the requested account.")
         if len(candidate_points) < 2:
             raise ValueError("At least two account-performance points are required for attribution.")
-        effective_start = date.fromisoformat(str(candidate_points[0]["date"]))
-        effective_end = date.fromisoformat(str(candidate_points[-1]["date"]))
+        effective_start = date.fromisoformat(min(str(point["date"]) for point in candidate_points))
+        effective_end = date.fromisoformat(max(str(point["date"]) for point in candidate_points))
 
-        transactions = self.transactions_snapshot(
-            avanza,
-            account_id,
-            transactions_from=effective_start,
-            transactions_to=effective_end,
-            types=[TransactionsDetailsType.BUY, TransactionsDetailsType.SELL],
-            max_elements=20_000,
-            executed_only=True,
-            compact=False,
-        )
-        cash_events = self.transactions_snapshot(
-            avanza,
-            account_id,
-            transactions_from=effective_start,
-            transactions_to=effective_end,
-            types=[
-                TransactionsDetailsType.DIVIDEND,
-                TransactionsDetailsType.WITHDRAW,
-                TransactionsDetailsType.DEPOSIT,
-                TransactionsDetailsType.UNKNOWN,
-            ],
-            max_elements=20_000,
-            executed_only=False,
-            compact=False,
-        )
-        if transactions.get("truncation_risk") or cash_events.get("truncation_risk"):
-            raise RuntimeError("Transaction history reached the 20,000-row safety cap; attribution is incomplete.")
+        def fetch_native(types):
+            limit = 20_000
+            payload = avanza.get_transactions_details(
+                transaction_details_types=types,
+                transactions_from=effective_start,
+                transactions_to=effective_end,
+                max_elements=limit,
+            )
+            return native_cost_collection(
+                payload_to_json_safe(payload), limit=limit, account_id=account_id,
+                types=[kind.value for kind in types], start=effective_start, end=effective_end,
+            )
+
+        trades, first_date = fetch_native([TransactionsDetailsType.BUY, TransactionsDetailsType.SELL])
+        cash, _ = fetch_native([
+            TransactionsDetailsType.DIVIDEND, TransactionsDetailsType.WITHDRAW,
+            TransactionsDetailsType.DEPOSIT, TransactionsDetailsType.UNKNOWN,
+        ])
 
         result = build_account_cost_attribution(
             account_id=account_id,
             performance_points=performance.get("chart_points", []),
-            transaction_rows=transactions.get("transactions", []),
-            cash_event_rows=cash_events.get("transactions", []),
+            transaction_rows=trades,
+            cash_event_rows=cash,
             start_date=start_date,
             fx_fee_rate=fx_fee_rate,
             include_daily=include_daily,
@@ -577,8 +571,8 @@ class CoreSnapshotsMixin:
         result["period"] = performance["period"]
         result["lineage"] = {
             "performance_tool": "avanza_account_performance",
-            "transaction_tool": "avanza_transactions",
-            "transaction_first_available_date": transactions.get("first_available_date"),
+            "transaction_source": "AVANZA_TRANSACTIONS_DETAILS",
+            "transaction_first_available_date": first_date,
             "transaction_truncation_risk": False,
             "cash_event_truncation_risk": False,
         }
@@ -1505,37 +1499,7 @@ class CoreSnapshotsMixin:
             return snapshot.open_orders_payload if require_raw else None, list(snapshot.open_order_items)
         try:
             data = avanza.get_orders()
-            if not isinstance(data, (dict, list)):
-                raise RuntimeError(f"Unexpected open-order response type: {type(data).__name__}")
-            buckets = ("orders", "items", "openOrders", "buyOrders", "sellOrders", "fundOrders", "fund_orders")
-            if isinstance(data, list):
-                if any(not looks_like_open_order(item) for item in data):
-                    raise RuntimeError("Open-order rows must be objects.")
-            else:
-                if data.get("error") or data.get("errors"):
-                    raise RuntimeError("Open-order response reported a provider error.")
-                if not any(key in data for key in (*buckets, "accounts")):
-                    raise RuntimeError("Open-order response has no supported order collection.")
-                containers = [data]
-                if "accounts" in data:
-                    if not isinstance(data["accounts"], list) or any(not isinstance(row, dict) for row in data["accounts"]):
-                        raise RuntimeError("Open-order account collections are invalid.")
-                    for row in data["accounts"]:
-                        if row.get("error") or row.get("errors") or not any(key in row for key in buckets):
-                            raise RuntimeError("Open-order account has no valid order collection.")
-                    containers.extend(data["accounts"])
-                for container in containers:
-                    for key in buckets:
-                        if key in container and (not isinstance(container[key], list)
-                                                or any(not isinstance(row, dict) for row in container[key])):
-                            raise RuntimeError("Open-order collections must be lists of objects.")
-                        if key not in ("fundOrders", "fund_orders") and any(
-                            not looks_like_open_order(row) for row in container.get(key, [])
-                        ):
-                            raise RuntimeError("Open-order row has no supported order fields.")
-            items = open_order_items(data)
-            if any(not open_order_account_id(item) for item in items):
-                raise RuntimeError("Open-order row is missing its account identity.")
+            items = validated_open_order_items(data)
         except Exception:
             # An unavailable read is not evidence of zero exposure, even if a
             # previous response is still inside the monitoring cache window.
@@ -1712,6 +1676,8 @@ class CoreSnapshotsMixin:
         refresh: bool = False,
         require_raw: bool = False,
     ) -> tuple[Any, list[dict[str, Any]]]:
+        if side and side.strip().upper() not in {"BUY", "SELL"}:
+            raise ValueError("Open-order side filter must be BUY or SELL.")
         data, items = self.cached_open_order_items(avanza, account_id, refresh=refresh, require_raw=require_raw)
         filtered_items = [
             item
@@ -1749,10 +1715,13 @@ class CoreSnapshotsMixin:
             side=side,
             status=status,
             refresh=refresh,
-            require_raw=include_raw,
+            require_raw=True,
         )
         orders = [open_order_mcp_dict(item) for item in filtered_items]
-        fund_orders = fund_order_items(data) if isinstance(data, dict) else []
+        fund_orders = fund_order_items(
+            data, account_id=account_id, orderbook_id=orderbook_id,
+            instrument_name=instrument_name, side=side, status=status,
+        )
         if compact:
             orders = [
                 {
@@ -1772,10 +1741,12 @@ class CoreSnapshotsMixin:
             "account_id": account_id or None,
             "orders": orders,
             "fund_orders": payload_to_json_safe(fund_orders),
-            "fund_order_count": len(fund_orders),
+            "fund_order_count": len(fund_orders) if fund_orders is not None else None,
+            "fund_orders_available": fund_orders is not None,
         }
         if include_raw:
             snapshot["raw"] = payload_to_json_safe(data)
+            snapshot["raw_scope"] = "TENANT_LOGIN"
         return snapshot
 
     def transactions_snapshot(
@@ -2178,58 +2149,98 @@ class CoreSnapshotsMixin:
         tight_trigger_percent_max: float = 8.0,
     ) -> dict[str, Any]:
         account_id = account_id or self.require_selected_account_id()
-        target_date = trade_date or date.today()
+        target_date = trade_date or datetime.now(STOCKHOLM_TIMEZONE).date()
         transaction_types = [TransactionsDetailsType.BUY, TransactionsDetailsType.SELL]
+        cap = 5000
         payload = avanza.get_transactions_details(
             transaction_details_types=transaction_types,
             transactions_from=target_date,
             transactions_to=target_date,
-            max_elements=5000,
+            max_elements=cap,
         )
-        items, _first_date = transactions_items(payload)
-        items = [
-            item
-            for item in items
-            if transaction_in_date_range(item, target_date, target_date)
-        ]
-        sold_rows = summarize_sold_transactions(
-            [
-                item
-                for item in items
-                if transaction_matches_instrument_filters(
-                    item,
-                    account_id=account_id,
-                    side="SELL",
-                    executed_only=True,
-                )
-            ]
-        )
-        _portfolio_data, positions = self.filtered_portfolio_items(avanza, account_id)
-        positions_by_orderbook = {position_order_book_id(item): item for item in positions}
-        stoploss_items = self.filtered_stoploss_items(avanza, account_id)
-        _orders_payload, order_items = self.filtered_open_order_items(avanza, account_id)
-        # Same-day executed BUY fills per orderbook: already-completed buy-backs
-        # must be netted so they are not reported as missing again.
-        buy_fill_volume_by_orderbook: dict[str, float] = {}
-        for item in items:
-            if not transaction_matches_instrument_filters(item, account_id=account_id, side="BUY", executed_only=True):
-                continue
-            fill_orderbook = transaction_order_book_id(item)
-            if fill_orderbook:
-                buy_fill_volume_by_orderbook[fill_orderbook] = (
-                    buy_fill_volume_by_orderbook.get(fill_orderbook, 0.0) + transaction_volume(item)
-                )
+        sold_rows = summarize_sold_transactions(payload, account_id=account_id, day=target_date, cap=cap)
+        books = {row["orderbook_id"] for row in sold_rows}
+        holdings: dict[str, float] = {}
+        stops_by_book: dict[str, list] = {}
+        failed_buy_stops_by_book: dict[str, list] = {}
+        orders_by_book: dict[str, list] = {}
+        if books:
+            # Work from the full native collections: display deduplication and
+            # account-name fallbacks are not proof that no other exposure exists.
+            portfolio = self.cached_portfolio_data(avanza, account_id, refresh=True)
+            _validate_position_envelope(portfolio)
+            for section in ("withOrderbook", "withoutOrderbook"):
+                for item in portfolio[section]:
+                    if native_account_id(item) != account_id:
+                        continue
+                    book = native_book_id(item)
+                    if book not in books:
+                        continue
+                    volume = native_quantity(item.get("volume"))
+                    if volume < 0 or book in holdings:
+                        raise ValueError("Ambiguous native sale-book holding.")
+                    holdings[book] = volume
+
+            stop_items = avanza.get_all_stop_losses()
+            if not isinstance(stop_items, list) or not all(isinstance(item, dict) for item in stop_items):
+                raise ValueError("Sale recovery requires the complete native stop collection.")
+            seen_stops = set()
+            for item in stop_items:
+                if native_account_id(item) != account_id:
+                    continue
+                book = native_book_id(item)
+                sid = native_id("stop ID", item.get("id"), item.get("stopLossId"))
+                if sid in seen_stops:
+                    raise ValueError("Duplicate native stop ID in sale recovery inventory.")
+                seen_stops.add(sid)
+                if book not in books:
+                    continue
+                status = native_id("stop status", item.get("status"), item.get("state")).upper()
+                if status in {"CANCELLED", "CANCELED", "DELETED", "EXPIRED", "TRIGGERED", "FILLED"}:
+                    continue
+                side = native_id("stop side", nested_value(item, "order", "type"), item.get("side"), item.get("orderType")).upper()
+                if side not in ("BUY", "SELL"):
+                    raise ValueError("Unknown sale-book stop side.")
+                if status in {"ERROR", "FAILED", "REJECTED", "FAULTY", "FELAKTIG"}:
+                    if side == "BUY":
+                        failed_buy_stops_by_book.setdefault(book, []).append({"stop_loss_id": sid, "status": status})
+                    continue
+                if (status != "ACTIVE" or item.get("error") or item.get("errors")
+                        or any(k in item and item[k] is not False for k in ("cancelled", "canceled"))
+                        or item.get("cancelDate") not in (None, "")):
+                    raise ValueError("Unresolved sale-book stop status.")
+                if side == "BUY":
+                    volume = native_quantity(nested_value(item, "order", "volume"))
+                    if volume <= 0 or item.get("volume") is not None and native_quantity(item["volume"]) != volume:
+                        raise ValueError("Unresolved sale-book BUY stop quantity.")
+                    stops_by_book.setdefault(book, []).append(item)
+
+            orders, _ = self.cached_open_order_items(avanza, account_id, refresh=True, require_raw=True)
+            seen_orders = set()
+            for bucket, item, group in _native_orders(orders, account_id, require_funds=False, include_cancelled=True):
+                if native_account_id(item, group) != account_id or bucket in ("fundOrders", "fund_orders"):
+                    continue
+                book = native_book_id(item)
+                oid = native_id("order ID", item.get("id"), item.get("orderId"), item.get("order_id"))
+                if oid in seen_orders:
+                    raise ValueError("Duplicate native order ID in sale recovery inventory.")
+                seen_orders.add(oid)
+                if book not in books:
+                    continue
+                side = native_id("order side", item.get("side"), item.get("type"), item.get("orderType"),
+                                 item.get("order_type"), {"buyOrders": "BUY", "sellOrders": "SELL"}.get(bucket)).upper()
+                if side not in ("BUY", "SELL"):
+                    raise ValueError("Unknown sale-book order side.")
+                order = open_order_mcp_dict(item)
+                order.update({"order_id": oid, "Order ID": oid, "Account ID": account_id, "account_id": account_id,
+                              "Side": side, "side": side, "Order Book ID": book, "order_book_id": book})
+                orders_by_book.setdefault(book, []).append(order)
         rows: list[dict[str, Any]] = []
         for sold in sold_rows:
-            orderbook_id = str(sold.get("orderbook_id") or "")
-            stock = str(sold.get("stock") or "")
-            buy_stops = [
-                item
-                for item in stoploss_items
-                if stop_loss_order_book_id(item) == orderbook_id
-                and stop_loss_side(item) == "BUY"
-                and str(item.get("status", "")).upper() == "ACTIVE"
-            ]
+            orderbook_id = sold["orderbook_id"]
+            buy_stops = stops_by_book.get(orderbook_id, ())
+            sale_lots = sold["sale_lots"]
+            sale_clock = sale_lots[0]["executed_at_utc"] if len(sale_lots) == 1 else None
             tight_volume = 0.0
             deep_volume = 0.0
             unclassified_volume = 0.0
@@ -2253,7 +2264,16 @@ class CoreSnapshotsMixin:
                     target_date=target_date,
                 )
                 if counts_as_recovery:
-                    attributed_active_buyback_volume += volume
+                    recorded = strategy_row.get("strategy_updated_at") or strategy_row.get("strategy_recorded_at")
+                    try:
+                        review = datetime.fromisoformat(str(recorded))
+                    except ValueError:
+                        review = None
+                    if not sale_clock or review is None or review.tzinfo is None or review <= datetime.fromisoformat(sale_clock):
+                        counts_as_recovery = False
+                        attribution_reason = "NO_UNIQUE_VERIFIED_POST_SALE_REVIEW"
+                    else:
+                        attributed_active_buyback_volume += volume
                 active_buy_stop_attribution.append(
                     {
                         "stop_loss_id": strategy_row.get("stop_loss_id"),
@@ -2267,46 +2287,33 @@ class CoreSnapshotsMixin:
                         "attribution_reason": attribution_reason,
                     }
                 )
-            generated_orders = [
-                open_order_mcp_dict(item)
-                for item in order_items
-                if open_order_order_book_id(item) == orderbook_id
-            ]
-            failed_statuses = {"ERROR", "FAILED", "REJECTED", "FAULTY", "FELAKTIG"}
-            failed_orders = [
-                row
-                for row in generated_orders
-                if str(row.get("Status", "")).upper() in failed_statuses
-            ]
-            open_buy_order_volume = 0.0
-            failed_buy_order_volume = 0.0
-            for row in generated_orders:
-                if str(row.get("Side", "")).upper() != "BUY":
-                    continue
-                volume = utils.scalar_number(row.get("Volume")) or 0.0
-                if str(row.get("Status", "")).upper() in failed_statuses:
-                    failed_buy_order_volume += volume
-                else:
-                    open_buy_order_volume += volume
-            current_holding = position_volume(positions_by_orderbook.get(orderbook_id, {}))
-            sold_volume = float(sold.get("sold_volume") or 0.0)
+            observed_orders = orders_by_book.get(orderbook_id, [])
+            generated_orders = [o for o in observed_orders if o["remaining_volume"] is not None and o["remaining_volume"] > 0]
+            unknown_orders = [o for o in observed_orders if o["remaining_volume"] is None]
+            failed_orders = [o for o in observed_orders if o["Status"].upper() in {"ERROR", "FAILED", "REJECTED", "FAULTY", "FELAKTIG"}]
+            failed_buys = [o for o in failed_orders if o["side"] == "BUY"]
+            failed_buy_order_volume = (sum(o["ordered_volume"] for o in failed_buys)
+                                       if all(o["ordered_volume"] is not None for o in failed_buys) else None)
+            open_buy_order_volume = (None if any(o["side"] == "BUY" for o in unknown_orders) else
+                                     sum(o["remaining_volume"] for o in generated_orders if o["side"] == "BUY"))
+            sold_volume = sold["sold_volume"]
             active_buy_stop_volume = tight_volume + deep_volume + unclassified_volume
-            filled_buyback_volume = buy_fill_volume_by_orderbook.get(orderbook_id, 0.0)
-            # Regular BUY orders do not yet have durable per-order recovery intent.
-            # Surface their conditional exposure, but do not silently call it repair.
-            attributed_open_buyback_volume = 0.0
-            missing = max(
-                sold_volume
-                - filled_buyback_volume
-                - attributed_active_buyback_volume
-                - attributed_open_buyback_volume,
-                0.0,
-            )
+            attributed_active_buyback_volume = min(attributed_active_buyback_volume, sold_volume)
+            # Native bookings do not carry a durable source-sale allocation.
+            # Even a sole strictly earlier sale is only a potential link.
+            raw_buy_volume = sum(fill["volume"] for fill in sold["same_day_buy_fills"])
+            for lot in sale_lots:
+                lot["disposition_status"] = "NOT_VERIFIED"
+                lot["economically_unrestored_volume"] = lot["volume"]
+                lot["reserved_volume"] = attributed_active_buyback_volume if len(sale_lots) == 1 else 0
+            missing = sold_volume - attributed_active_buyback_volume
             rows.append(
                 {
                     **sold,
-                    "current_holding": current_holding,
-                    "same_day_buy_fill_volume": filled_buyback_volume,
+                    "current_holding": holdings.get(orderbook_id, 0),
+                    "same_day_buy_fill_volume": raw_buy_volume,
+                    "attributed_buy_fill_volume": 0,
+                    "economically_unrestored_volume": sold_volume,
                     "active_tight_buyback_volume": tight_volume,
                     "active_deep_buyback_volume": deep_volume,
                     "active_unclassified_buyback_volume": unclassified_volume,
@@ -2318,18 +2325,22 @@ class CoreSnapshotsMixin:
                     ),
                     "active_buy_stop_attribution": active_buy_stop_attribution,
                     "open_buy_order_volume": open_buy_order_volume,
-                    "attributed_open_buyback_volume": attributed_open_buyback_volume,
+                    "attributed_open_buyback_volume": 0,
                     "unattributed_open_buy_order_volume": open_buy_order_volume,
                     "failed_buy_order_volume": failed_buy_order_volume,
                     "generated_open_orders": generated_orders,
+                    "observed_regular_orders": observed_orders,
+                    "unknown_regular_orders": unknown_orders,
+                    "order_exposure_complete": not unknown_orders and orderbook_id not in failed_buy_stops_by_book,
+                    "failed_buy_stops": failed_buy_stops_by_book.get(orderbook_id, []),
                     "failed_raw_orders": failed_orders,
                     "missing_buyback_volume": missing,
                     "tight_trigger_percent_max": tight_trigger_percent_max,
                     "coverage_semantics": "POST_SALE_ATTRIBUTED_RECOVERY_ONLY",
                     "coverage_note": (
-                        "Same-day BUY fills offset sold volume. Active BUY stops count only with "
-                        "recorded sold-slice recovery intent attributable to this trade date; "
-                        "regular BUY orders remain conditional exposure but are not assumed to be repair."
+                        "Same-day BUY fills are observations, not proof of repair. A dated, reviewed active "
+                        "BUY stop may reserve a unique sold lot but cannot restore inventory. Missing volume "
+                        "is unreserved exposure, not a buy instruction. No regular order implies a parent link."
                     ),
                 }
             )
@@ -2337,6 +2348,8 @@ class CoreSnapshotsMixin:
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "account_id": account_id,
             "date": target_date.isoformat(),
+            "transaction_window_complete": True,
+            "order_exposure_complete": all(row["order_exposure_complete"] for row in rows),
             "items": rows,
         }
 

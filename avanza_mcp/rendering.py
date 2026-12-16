@@ -1,6 +1,7 @@
 """Rich rendering, row builders, badges, parsers, and order previews."""
 
 import argparse
+import math
 import re
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -28,6 +29,7 @@ from avanza_mcp.config import (
     WINDOW_PERFORMANCE_KEYS,
     console,
 )
+from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
 from avanza_mcp.stoploss_rules import (
     max_valid_until_date,
     normalize_stoploss_order_valid_days,
@@ -468,6 +470,84 @@ def open_order_valid_until(item: dict[str, Any]) -> str:
     return str(item.get("validUntil") or item.get("valid_until") or "")
 
 
+_WORKING_ORDER_STATES = {"OPEN", "ACTIVE", "WAITING", "PENDING", "QUEUED"}
+_PARTIAL_ORDER_STATES = {"PARTIAL", "PARTIALLY_FILLED"}
+_CANCELLED_ORDER_STATES = {"CANCELLED", "EXPIRED", "DELETED", "REJECTED"}
+_FILLED_ORDER_STATES = {"FILLED", "EXECUTED", "COMPLETED", "SETTLED"}
+
+
+def _order_quantity(item: dict[str, Any], *keys: str) -> int | float | None:
+    quantity = None
+    for key in keys:
+        if key not in item:
+            continue
+        raw = item[key]
+        if isinstance(raw, dict):
+            if raw.get("unitType") not in (None, "UNITLESS") or raw.get("unit") not in (None, "", "st"):
+                raise ValueError("Not a share quantity")
+            raw = raw.get("value")
+        if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0:
+            raise ValueError("Invalid order quantity")
+        if quantity is not None and quantity != raw:
+            raise ValueError("Conflicting order quantities")
+        quantity = raw
+    return quantity
+
+
+def _open_order_quantities(item: dict[str, Any]) -> tuple[int | float | None, int | float | None, int | float | None]:
+    """Ordered, filled and still working. Terminal unfilled shares are not working."""
+    try:
+        ordered = _order_quantity(item, "volume", "totalVolume", "orderedVolume", "orderedQuantity")
+        filled = _order_quantity(item, "filledVolume", "executedVolume", "filledQuantity", "executedQuantity",
+                                 "matchedVolume", "tradedVolume")
+        remaining = _order_quantity(item, "remainingVolume", "remainingQuantity")
+    except ValueError:
+        return None, None, None
+    states = {str(item[key]).strip().upper().replace("CANCELED", "CANCELLED")
+              for key in ("status", "state") if key in item}
+    if len(states) != 1:
+        return ordered, filled, None
+    state = states.pop()
+    if any(type(item[key]) is not bool or item[key] != (state == "CANCELLED")
+           for key in ("cancelled", "canceled") if key in item):
+        return ordered, filled, None
+    if ((item.get("cancelDate") not in (None, "") and state != "CANCELLED")
+            or item.get("error") or item.get("errors")):
+        return ordered, filled, None
+    if ordered is not None and any(q is not None and q > ordered for q in (filled, remaining)):
+        return ordered, filled, None
+    if state in _FILLED_ORDER_STATES:
+        if remaining not in (None, 0) or (filled is not None and ordered is not None and filled != ordered):
+            return ordered, filled, None
+        return ordered, ordered if filled is None else filled, 0
+    if state in _CANCELLED_ORDER_STATES:
+        # Some terminal rows retain the unfilled quantity; others zero their
+        # working balance. Neither quantity is pending, nor is zero a fill.
+        if (remaining not in (0, None) and ordered is not None and filled is not None
+                and ordered - filled != remaining):
+            return ordered, filled, None
+        return ordered, filled, 0
+    if state not in _WORKING_ORDER_STATES and state not in _PARTIAL_ORDER_STATES:
+        return ordered, filled, None
+    if ordered is not None and filled is not None:
+        calculated = ordered - filled
+        if remaining is not None and remaining != calculated:
+            return ordered, filled, None
+        remaining = calculated
+    elif ordered is not None and remaining is not None:
+        filled = ordered - remaining
+    elif remaining is None and state not in _PARTIAL_ORDER_STATES:
+        remaining = ordered
+    if state in _PARTIAL_ORDER_STATES and (remaining == 0 or filled == 0):
+        return ordered, filled, None
+    return ordered, filled, remaining
+
+
+def open_order_remaining_volume(item: dict[str, Any]) -> int | float | None:
+    """Return only established outstanding shares; None means unresolved."""
+    return _open_order_quantities(item)[2]
+
+
 def open_order_mcp_dict(item: dict[str, Any]) -> dict[str, Any]:
     order_id = open_order_id(item)
     account_id = open_order_account_id(item)
@@ -476,6 +556,7 @@ def open_order_mcp_dict(item: dict[str, Any]) -> dict[str, Any]:
     stock = open_order_stock_name(item)
     side = open_order_side_value(item)
     volume = open_order_volume_value(item)
+    ordered, filled, remaining = _open_order_quantities(item)
     price = open_order_price_value(item)
     return {
         "Order ID": order_id,
@@ -485,9 +566,12 @@ def open_order_mcp_dict(item: dict[str, Any]) -> dict[str, Any]:
         "Stock": stock,
         "Side": side or "-",
         "Volume": volume,
+        "ordered_volume": ordered,
+        "filled_volume": filled,
+        "remaining_volume": remaining,
         "Price": price,
         "Valid Until": open_order_valid_until(item),
-        "Status": str(item.get("status", "") or ""),
+        "Status": str(item.get("status") or item.get("state") or ""),
         # Machine-friendly aliases for direct tool chaining.
         "order_id": order_id,
         "id": str(item.get("id", "") or ""),
@@ -498,30 +582,146 @@ def open_order_mcp_dict(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fund_order_items(payload: Any) -> list[dict[str, Any]]:
-    """Collect fund orders, which live outside the equity open-order buckets.
+_REGULAR_ORDER_BUCKETS = ("orders", "items", "openOrders", "buyOrders", "sellOrders")
+_FUND_ORDER_BUCKETS = ("fundOrders", "fund_orders")
 
-    Fund orders cannot be normalized into the equity order shape (no
-    orderbook trading semantics) but hiding them entirely understates open
-    order exposure, so they are surfaced as their own collection.
-    """
+
+def _order_groups(payload: dict[str, Any]):
+    yield "", payload
+    accounts = payload.get("accounts", [])
+    if not isinstance(accounts, list):
+        raise RuntimeError("Open-order account collections are invalid.")
+    for group in accounts:
+        if not isinstance(group, dict):
+            raise RuntimeError("Open-order account collections are invalid.")
+        try:
+            parent = native_account_id(group, group.get("id"))
+        except ValueError as exc:
+            raise RuntimeError("Open-order account group has no unambiguous account identity.") from exc
+        yield parent, group
+
+
+def validated_open_order_items(payload: Any) -> list[dict[str, Any]]:
+    """Validate the login-wide read before projecting or deduplicating any rows."""
+    if isinstance(payload, list):
+        payload = {"orders": payload}
     if not isinstance(payload, dict):
-        return []
-    collected: list[dict[str, Any]] = []
-    for key in ("fundOrders", "fund_orders"):
-        entries = payload.get(key)
-        if isinstance(entries, list):
-            collected.extend(item for item in entries if isinstance(item, dict))
-    accounts = payload.get("accounts")
-    if isinstance(accounts, list):
-        for account in accounts:
-            if not isinstance(account, dict):
+        raise RuntimeError(f"Unexpected open-order response type: {type(payload).__name__}")
+    buckets = (*_REGULAR_ORDER_BUCKETS, *_FUND_ORDER_BUCKETS)
+    regular = []
+    seen = {}
+    for parent, container in _order_groups(payload):
+        if container.get("error") not in (None, "") or container.get("errors") not in (None, []):
+            raise RuntimeError("Open-order response reported a provider error.")
+        if (any(container.get(key) not in (None, False) for key in ("hasMore", "truncated", "partial"))
+                or any(container.get(key) not in (None, "") for key in ("nextCursor", "nextPageToken"))):
+            raise RuntimeError("Open-order response is partial.")
+        if not any(key in container for key in buckets) and (parent or "accounts" not in container):
+            raise RuntimeError("Open-order response has no supported order collection.")
+        for key in buckets:
+            if key not in container:
                 continue
-            for key in ("fundOrders", "fund_orders"):
-                entries = account.get(key)
-                if isinstance(entries, list):
-                    collected.extend(item for item in entries if isinstance(item, dict))
-    return collected
+            rows = container[key]
+            if not isinstance(rows, list):
+                raise RuntimeError("Open-order collections must be lists of objects.")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise RuntimeError("Open-order rows must be objects.")
+                try:
+                    owner = native_account_id(row, parent)
+                except ValueError as exc:
+                    raise RuntimeError("Open-order row has missing or conflicting account identity.") from exc
+                if key in _FUND_ORDER_BUCKETS:
+                    continue
+                if not looks_like_open_order(row):
+                    raise RuntimeError("Open-order row has no supported order fields.")
+                if not open_order_account_id(row):
+                    row = {**row, "accountId": owner}
+                if key in ("buyOrders", "sellOrders") and not open_order_side_value(row):
+                    row = {**row, "__bucket_side": "BUY" if key == "buyOrders" else "SELL"}
+                order_id = open_order_id(row)
+                if order_id:
+                    identity = (owner, order_id)
+                    previous = seen.get(identity)
+                    if previous is not None:
+                        if previous != row:
+                            raise RuntimeError("Open-order ID has conflicting rows in one account.")
+                        continue
+                    seen[identity] = row
+                regular.append(row)
+    return regular
+
+
+def _fund_label(*markers: Any) -> str | None:
+    values = set()
+    for value in markers:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        values.add(value.strip().upper())
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def fund_order_items(
+    payload: Any, *, account_id: str, orderbook_id: str | None = None,
+    instrument_name: str | None = None, side: str | None = None, status: str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Project scoped fund rows from a validated envelope. None means unknown, not zero."""
+    if not isinstance(payload, dict) or not account_id:
+        return None
+    covered = False
+    result = []
+    seen = {}
+    for parent, container in _order_groups(payload):
+        if parent and parent != account_id:
+            continue
+        for key in _FUND_ORDER_BUCKETS:
+            if key not in container:
+                continue
+            covered = True
+            for row in container[key]:
+                if native_account_id(row, parent) != account_id:
+                    continue
+                try:
+                    book = native_book_id(row, required=False) or None
+                    order_id = native_id("fund order ID", row.get("id"), row.get("orderId"), required=False) or None
+                except ValueError:
+                    return None
+                name = next((name.strip() for name in (
+                    nested_value(row, "fund", "name"), row.get("fundName"), nested_value(row, "orderbook", "name"),
+                    nested_value(row, "instrument", "name"), row.get("instrumentName"), row.get("name"),
+                ) if isinstance(name, str) and name.strip()), None)
+                direction = _fund_label(*(row[k] for k in ("side", "orderType", "order_type", "fundOrderType", "type") if k in row))
+                state = _fund_label(*(row[k] for k in ("status", "state") if k in row))
+                if direction not in {"BUY", "SELL"}:
+                    direction = None
+                unit = nested_value(row, "amount", "unit")
+                currency = _fund_label(*(value for value in (unit, row.get("currency")) if value not in ("", None)))
+                if unit in ("", None) and row.get("currency") in ("", None):
+                    currency = _fund_label(*(value for value in (
+                        nested_value(row, "orderbook", "currency"), nested_value(row, "orderBook", "currency"),
+                        nested_value(row, "instrument", "currency"), nested_value(row, "fund", "currency"),
+                    ) if value not in ("", None)))
+                projected = {
+                    "order_id": order_id, "account_id": account_id, "orderbook_id": book,
+                    "instrument_name": name, "side": direction, "status": state,
+                    "volume": value_number(row, "volume"), "amount": value_number(row, "amount"), "currency": currency,
+                }
+                if order_id:
+                    if order_id in seen:
+                        if seen[order_id] != projected:
+                            return None
+                        continue
+                    seen[order_id] = projected
+                filters = ((book, orderbook_id), (direction, side and side.strip().upper()),
+                           (state, status and status.strip().upper()))
+                if any(expected and actual and actual != expected for actual, expected in filters):
+                    continue
+                if instrument_name and name and instrument_name.casefold() not in str(name).casefold():
+                    continue
+                if any(expected and not actual for actual, expected in filters) or (instrument_name and not name):
+                    return None
+                result.append(projected)
+    return result if covered else None
 
 
 def open_order_items(payload: Any) -> list[dict[str, Any]]:

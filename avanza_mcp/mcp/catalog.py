@@ -562,7 +562,7 @@ MCP_TOOLS = [
     },
     {
         "name": "avanza_account_cost_attribution",
-        "description": "Replay one account's Avanza cash-flow-adjusted return with posted commission and modeled FX removed. Read-only and fail-closed on truncated history.",
+        "description": "Replay one account's cash-flow-adjusted return using scoped trade identities and posted SEK costs. Unconverted amounts cannot establish SEK turnover or FX costs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1305,7 +1305,7 @@ MCP_TOOLS = [
     },
     {
         "name": "avanza_ongoing_orders",
-        "description": "List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders.",
+        "description": "List scoped broker stops, regular and fund orders, plus optional active paper orders. A missing fund collection is unavailable, not zero.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1475,9 +1475,8 @@ MCP_TOOLS = [
     {
         "name": "avanza_sold_today_buyback_state",
         "description": (
-            "Summarize same-day sold instruments and fail closed on economic recovery coverage. "
-            "Same-day BUY fills offset sold volume; active BUY stops count only with durable "
-            "sold-slice recovery attribution, and regular BUY orders remain unattributed exposure."
+            "Report sales by lot. Same-day BUYs alone do not prove recovery. Only a uniquely "
+            "attributed active BUY stop can reserve coverage; unfilled orders never restore exposure."
         ),
         "inputSchema": {
             "type": "object",

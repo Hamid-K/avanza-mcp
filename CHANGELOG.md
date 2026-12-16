@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.2.51 - 2026-12-16
+
+- Campaign replay separates cash dividends from share executions. Fund orders
+  retain the order-book currency when the amount has no unit. Cost reports
+  ignore transactions outside the performance window.
+- Same-day sale reviews show unbooked fills separately without recovery credit.
+  A complete no-halt report no longer blocks an otherwise verified regular
+  session. An incomplete RSS feed still cannot establish halt clearance.
+
 - Added registry-only reconciliation for frozen campaigns with mixed booked
   fills or active BUY stops. It preserves gross sale charges and the frozen
   floor, records exact native evidence, and leaves protection unresolved.

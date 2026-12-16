@@ -25,7 +25,7 @@ from avanza_mcp.config import (
 )
 from avanza_mcp.core.position_strategy import (
     _REGULAR_BUCKETS, _WORKING_ORDER_STATUSES, _native_order_status, _native_orders,
-    evidence_digest, native_account_id, native_book_id, native_id, native_quantity,
+    evidence_digest, native_quantity,
 )
 from avanza_mcp.external import feeds, tradingview_data as tv_data, zacks as zacks_feed
 from avanza_mcp.external.tradingview_data import (
@@ -62,6 +62,7 @@ from avanza_mcp.mcp.server import (
     remove_mcp_session_file,
     write_mcp_session_file,
 )
+from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
 from avanza_mcp.paper import (
     append_paper_event,
     cancel_paper_order,
@@ -93,6 +94,7 @@ from avanza_mcp.records import (
     index_constituent_row,
     mcp_orderbook_filter,
     movers_rows_from_payload,
+    native_trade_datetime,
     normalized_search_rows,
     parse_optional_iso_date,
     parse_transaction_types,
@@ -166,20 +168,6 @@ def _native_stop_execution_terms(raw, normalized):
         if any(unit not in ("", None) for unit in units):
             raise ValueError("Ambiguous native campaign stop currency.")
     return {"order_valid_days": _native_order_validity(raw.get("order") or {}), "currency": currency}
-
-
-def _native_trade_datetime(stamp: str) -> datetime:
-    """Avanza native tradeDate clocks without an offset are Stockholm-local, not UTC."""
-    if len(stamp) < 13 or stamp[10] not in ("T", " ") or not stamp[11:13].isdigit():
-        raise ValueError("Native execution timestamp requires a dated clock, not an implied midnight.")
-    parsed = datetime.fromisoformat(stamp)
-    if parsed.tzinfo is not None:
-        return parsed
-    stockholm = ZoneInfo("Europe/Stockholm")
-    local = parsed.replace(tzinfo=stockholm)
-    if local.utcoffset() != local.replace(fold=1).utcoffset():
-        raise ValueError("Nonexistent or ambiguous Stockholm execution time; a native UTC offset is required.")
-    return local
 
 
 def _reviewed_cash_source_id(raw: dict[str, Any], *, mixed: bool = False) -> str | None:
@@ -475,7 +463,7 @@ class CoreBridgeMixin:
                     continue
                 earlier = day < anchor_day
             else:
-                executed = _native_trade_datetime(stamp)
+                executed = native_trade_datetime(stamp)
                 if executed.astimezone(stockholm).date() == anchor_day:
                     timed_anchor_day = True
                     earlier_anchor_day |= executed <= start
@@ -704,7 +692,7 @@ class CoreBridgeMixin:
             if datetime.fromisoformat(executed_at).tzinfo is None:
                 # Preserve the exact native spelling of already-aware timestamps so
                 # immutable historical proofs still replay (e.g. Z, millisecond precision).
-                executed_at = _native_trade_datetime(executed_at).isoformat()
+                executed_at = native_trade_datetime(executed_at).isoformat()
         if len(executed_at) == 10:
             broker_day = date.fromisoformat(executed_at)
             prior_day = datetime.fromisoformat(anchor).astimezone(ZoneInfo("Europe/Stockholm")).date()
@@ -3025,35 +3013,26 @@ class CoreBridgeMixin:
             )
 
         if tool == "avanza_ongoing_orders":
-            include_paper = bool(arguments.get("include_paper", True))
-            orderbook_id = mcp_orderbook_filter(arguments)
-            instrument_name = str(arguments.get("instrument_name") or "") or None
-            side = str(arguments.get("side") or "") or None
-            status = str(arguments.get("status") or "") or None
-            compact = bool(arguments.get("compact", False))
+            filters = {
+                "orderbook_id": mcp_orderbook_filter(arguments),
+                "instrument_name": str(arguments.get("instrument_name") or "") or None,
+                "side": str(arguments.get("side") or "") or None,
+                "status": str(arguments.get("status") or "") or None,
+                "compact": bool(arguments.get("compact", False)),
+                "refresh": bool(arguments.get("refresh", False)),
+            }
+            stops = self.stoploss_snapshot(avanza, account_id, **filters)
+            orders = self.open_orders_snapshot(avanza, account_id, **filters)
             return {
                 "account_id": account_id or None,
-                "stoplosses": self.stoploss_snapshot(
-                    avanza,
-                    account_id,
-                    orderbook_id=orderbook_id,
-                    instrument_name=instrument_name,
-                    side=side,
-                    status=status,
-                    compact=compact,
-                )["stoplosses"],
-                "open_orders": self.open_orders_snapshot(
-                    avanza,
-                    account_id,
-                    orderbook_id=orderbook_id,
-                    instrument_name=instrument_name,
-                    side=side,
-                    status=status,
-                    compact=compact,
-                )["orders"],
+                "stoplosses": stops["stoplosses"],
+                "open_orders": orders["orders"],
+                "fund_orders": orders["fund_orders"],
+                "fund_order_count": orders["fund_order_count"],
+                "fund_orders_available": orders["fund_orders_available"],
                 "paper_orders": (
                     paper_orders(self.paper_session, account_id or None, active_only=True)
-                    if include_paper
+                    if arguments.get("include_paper", True)
                     else []
                 ),
             }

@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "avanza-mcp"
-version = "0.2.49"
+version = "0.2.51"
 source = { editable = "." }
 dependencies = [
     { name = "avanza-api" },
