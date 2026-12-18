@@ -427,6 +427,9 @@ replace or govern that path.
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
+| `avanza_portfolio_review` | Capture one fresh account and a verified transaction window. `view=changes` needs a previous fingerprint or returns the full capture. |
+| `avanza_review_price_path` | Observe completed daily price paths against recorded stages. Unknown provenance, service or chronology blocks conclusions. |
+| `avanza_validate_review_packet` | Recheck one exact packet against fresh broker observations and a remembered receipt. Never submits, authenticates the reviewer or authorizes trading. |
 | `avanza_review_evidence` | Fresh exception index or compact details for up to 20 books. Use the exact tenant/account pair. Not a governance checkpoint. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
 | `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |

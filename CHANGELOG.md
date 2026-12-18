@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added a fresh account review with change detection, daily price-path
+  observations and packet validation. The offline `review` command checks
+  pinned policies, history and lifecycle evidence, renders private reports
+  and can summarize per-review OMP usage. None of these tools grants trade
+  authority or publishes governance evidence.
+
 - Added the read-only MCP review profile, fresh exposure exception index and
   scoped evidence fingerprints. Live snapshots can skip unneeded sections;
   instrument filters now cover quotes and paper records. Chart, transaction

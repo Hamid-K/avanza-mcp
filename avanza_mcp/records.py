@@ -1114,7 +1114,7 @@ def native_trade_datetime(stamp: str) -> datetime:
     return local
 
 
-def _sale_window(payload: Any, account_id: str, day: date, cap: int) -> list:
+def _sale_window(payload: Any, account_id: str, start: date, end: date, cap: int) -> list:
     """Validate before scoping: a login-wide cut page can omit this account's rows."""
     if hasattr(payload, "model_dump"):
         payload = payload.model_dump()
@@ -1132,7 +1132,7 @@ def _sale_window(payload: Any, account_id: str, day: date, cap: int) -> list:
         raise ValueError("Native sale transaction window is truncated or its count is unverified.")
     filters = payload.get("transactionsFilter")
     expected = {"accountIds": None, "transactionTypes": ["BUY", "SELL"], "isin": None,
-                "dateRange": {"from": day.isoformat(), "to": day.isoformat()},
+                "dateRange": {"from": start.isoformat(), "to": end.isoformat()},
                 "includeCancelled": False, "includeClosedAccounts": False}
     if (not isinstance(filters, dict) or set(filters) != set(expected)
             or not isinstance(filters["transactionTypes"], list)
@@ -1143,11 +1143,12 @@ def _sale_window(payload: Any, account_id: str, day: date, cap: int) -> list:
     return rows
 
 
-def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap: int) -> list[dict[str, Any]]:
-    """One immutable observation per native booking; later is necessary, not sufficient, for recovery."""
+def confirmed_trade_window(payload: Any, *, account_id: str, start: date, end: date, cap: int):
+    """Yield distinct native observations, explicitly separating provisional trades."""
+    if start > end:
+        raise ValueError("Invalid native transaction window.")
     seen: dict[str, dict] = {}
-    books: dict[str, dict] = {}
-    for raw in _sale_window(payload, account_id, day, cap):
+    for raw in _sale_window(payload, account_id, start, end, cap):
         if not isinstance(raw, dict):
             raise ValueError("Invalid native sale transaction row.")
         if native_account_id(raw, raw.get("accountNumber")) != account_id:
@@ -1179,7 +1180,7 @@ def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap
             raise ValueError("Missing native trade date.")
         clock = None if len(stamp) == 10 else native_trade_datetime(stamp).astimezone(timezone.utc)
         trade_day = clock.astimezone(_STOCKHOLM).date() if clock is not None else date.fromisoformat(stamp)
-        if trade_day != day:
+        if not start <= trade_day <= end:
             raise ValueError("Native sale transaction is outside the requested trading day.")
         quantity = raw.get("volume")
         if isinstance(quantity, dict):
@@ -1194,6 +1195,15 @@ def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap
                 raise ValueError("Conflicting rows for the same native transaction ID.")
             continue
         seen[ident] = raw
+        yield raw, ident, book, side, quantity, stamp, clock, provisional
+
+
+def summarize_sold_transactions(payload: Any, *, account_id: str, day: date, cap: int) -> list[dict[str, Any]]:
+    """One immutable observation per native booking; later is necessary, not sufficient, for recovery."""
+    books: dict[str, dict] = {}
+    for raw, ident, book, side, quantity, stamp, clock, provisional in confirmed_trade_window(
+        payload, account_id=account_id, start=day, end=day, cap=cap,
+    ):
         bucket = books.get(book)
         if bucket is None:
             bucket = books[book] = {"orderbook_id": book, "sale_lots": [], "same_day_buy_fills": [],

@@ -71,8 +71,9 @@ Open OMP at the repository root with `uv` on `PATH`. `.omp/mcp.json` registers
 Both connect to the same operator-controlled UI; neither authenticates a
 separate session. Only the operator should reload the UI when upgrading the
 bridge. Check the actual mode and grants after a restart. In a fresh OMP
-session, verify both profiles in `/mcp list` and `avanza_review_evidence` in
-the running bridge's `avanza_status.available_tools` before relying on it.
+session, verify both profiles in `/mcp list` and the three deterministic
+review tools in the running bridge's `avanza_status` with `review_startup=true`
+before relying on the [review workflow](mcp-performance.md#deterministic-review-workflow).
 A new proxy catalog alone does not upgrade the running bridge.
 
 `.omp/config.yml` scopes `slow` and `advisor` to the review profile and

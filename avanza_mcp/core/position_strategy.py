@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from datetime import datetime
 from itertools import chain
 from math import isfinite
 from typing import Any, Iterable
@@ -377,6 +378,7 @@ class CorePositionStrategyMixin:
         *,
         prune_stale: bool = False,
         orderbook_ids: Iterable[str] | None = None,
+        as_of: datetime | None = None,
     ) -> dict[str, Any]:
         return self.position_strategy_registry.reconcile_account(
             account_id,
@@ -385,6 +387,7 @@ class CorePositionStrategyMixin:
             open_orders,
             prune_stale=prune_stale,
             orderbook_ids=orderbook_ids,
+            as_of=as_of,
         )
 
     def ensure_position_strategy_registry_writable(self) -> None:

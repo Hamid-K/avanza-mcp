@@ -213,9 +213,9 @@ def mcp_discovery_result(*, review_only: bool = False) -> dict[str, Any]:
         "capabilities": mcp_server_capabilities(),
         "serverInfo": {"name": "avanza_review" if review_only else "avanza_cli", "version": APP_VERSION},
         "instructions": (
-            "avanza_review is read-only. Begin with avanza_status then avanza_sessions. "
-            "Use exact tenant_session_id and account_id. Prefer avanza_review_evidence; "
-            "it is not a full governance checkpoint or trade authority."
+            "avanza_review is read-only. Begin with avanza_status(review_startup=true) and inspect sessions. "
+            "Verify exact tenant_session_id and account_id. Prefer avanza_portfolio_review for a full capture "
+            "and avanza_review_evidence for specific exceptions. No review grants trade authority."
             if review_only else MCP_SERVER_INSTRUCTIONS
         ),
     }

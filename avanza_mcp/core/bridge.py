@@ -23,6 +23,7 @@ from avanza_mcp.config import (
     TRADINGVIEW_LOGIN_URL,
     TRADINGVIEW_WATCHLIST_ROW_LIMIT,
 )
+from avanza_mcp.core.portfolio_review import native_price_path, portfolio_capture, read_review_sources, review_startup
 from avanza_mcp.core.position_strategy import (
     _REGULAR_BUCKETS, _WORKING_ORDER_STATUSES, _native_order_status, _native_orders,
     evidence_digest, native_quantity,
@@ -132,6 +133,9 @@ from avanza_mcp.rendering import (
     position_order_book_id,
     rows_as_dicts,
 )
+from avanza_mcp.review_contract import exact_scope as review_scope, require, text
+from avanza_mcp.review_delta import packet_evidence, project_capture
+from avanza_mcp.review_packet import validate_review_packet
 from avanza_mcp.stoploss_rules import validate_valid_until
 from avanza_mcp.stoploss_strategy_registry import (
     StopLossStrategyRegistry,
@@ -1334,10 +1338,13 @@ class CoreBridgeMixin:
         orderbook_ids: list[str] | None = None,
         compact: bool = False,
         review_request: dict[str, Any] | None = None,
+        portfolio_sources: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Audit exact account exposure, optionally restricted to instruments."""
-        if review_request is not None and (not refresh or prune_stale):
+        if (review_request is not None or portfolio_sources is not None) and (not refresh or prune_stale):
             raise ValueError("Review evidence requires a fresh, read-only audit.")
+        if portfolio_sources is not None and (review_request is not None or orderbook_ids is not None):
+            raise ValueError("Portfolio review requires a full account inventory.")
 
         started = time.monotonic()
         selected_ids = set(orderbook_ids) if orderbook_ids is not None else None
@@ -1434,6 +1441,7 @@ class CoreBridgeMixin:
             for row in open_orders
             if str(row.get("Status") or "").strip().upper() in failed_statuses
         ]
+        captured_at = datetime.now(timezone.utc)
         position_strategy = self.position_strategy_summary(
             account_id,
             positions,
@@ -1441,6 +1449,7 @@ class CoreBridgeMixin:
             open_orders,
             prune_stale=prune_stale,
             orderbook_ids=orderbook_ids,
+            as_of=captured_at,
         )
         event_protection_screen = build_event_protection_screen(
             positions,
@@ -1466,7 +1475,6 @@ class CoreBridgeMixin:
         # Filtered success is not a whole-account checkpoint. Explicit cached
         # monitoring never earns fresh governance eligibility, even on a miss.
         account_checkpoint = selected_ids is None and refresh
-        captured_at = datetime.now(timezone.utc)
         snapshot, _context = self.account_snapshot_for_cache(account_id)
         after = {
             "portfolio": snapshot.portfolio_refreshed_at,
@@ -1512,6 +1520,19 @@ class CoreBridgeMixin:
             "compact": compact,
             "snapshot_atomic": False,
         }
+        if portfolio_sources is not None:
+            safety = {
+                "read_write": self.mcp_write_enabled,
+                "paper_trading_enabled": self.paper_mode_enabled,
+                "authorization_revision": self.live_authorization_revision,
+                "authorization_state": self.live_authorization_status()["authorization_state"],
+                "live_trading_allowed_for_account": self.account_live_trading_authorized(account_id),
+            }
+            return portfolio_capture(
+                result, tenant=self.active_session_id, sources=portfolio_sources,
+                portfolio=_portfolio, holdings=position_items, stops=stop_items, metadata=metadata_stop_rows,
+                orders=open_order_items, order_payload=_orders_payload, safety=safety, as_of=captured_at,
+            )
         if review_request is not None:
             return review_evidence(
                 result, tenant_session_id=self.active_session_id,
@@ -1566,9 +1587,11 @@ class CoreBridgeMixin:
         return ids
 
     def handle_mcp_tool_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        marker = self.mcp_stock_marker_for_call(arguments)
-        self.write_mcp_log(mcp_call_log_line(tool, arguments, marker_override=marker))
-        self.record_event("mcp", "tool_call", {"tool": tool, "arguments": arguments})
+        # A proposed packet can contain long private free text. Do not copy it to logs.
+        safe_args = {} if tool == "avanza_validate_review_packet" else arguments
+        marker = self.mcp_stock_marker_for_call(safe_args)
+        self.write_mcp_log(mcp_call_log_line(tool, safe_args, marker_override=marker))
+        self.record_event("mcp", "tool_call", {"tool": tool, "arguments": safe_args})
         try:
             result = self.execute_mcp_tool(tool, arguments)
             verification_ok: bool | None = None
@@ -1581,7 +1604,9 @@ class CoreBridgeMixin:
             self.record_event(
                 "mcp",
                 "tool_result",
-                {"tool": tool, "ok": True, "verification_ok": verification_ok, "summary": summarize_mcp_result(result)},
+                {"tool": tool, "ok": True, "verification_ok": verification_ok,
+                 "summary": ({"status": result["status"]} if tool == "avanza_validate_review_packet"
+                             else summarize_mcp_result(result))},
             )
             response = {
                 "ok": True,
@@ -1646,7 +1671,10 @@ class CoreBridgeMixin:
         try:
             with self.temporary_tenant_scope(session_scope_id):
                 if tool in {"avanza_status", "avanza_capabilities"}:
-                    return self.mcp_status_payload(account_id=arguments.get("account_id"))
+                    status = self.mcp_status_payload(account_id=arguments.get("account_id"))
+                    if _bool_option(arguments, "review_startup", default=False):
+                        return review_startup(status)
+                    return status
                 try:
                     return self._execute_mcp_tool_inner(tool, arguments)
                 except Exception as exc:
@@ -2377,6 +2405,39 @@ class CoreBridgeMixin:
                 "strategy_metadata": active_snapshot["strategy_metadata"],
                 "stoplosses": active_snapshot["stoplosses"],
             }
+
+        if tool in {"avanza_portfolio_review", "avanza_validate_review_packet", "avanza_review_price_path"}:
+            review_scope(arguments)
+            scope = self.require_exact_position_scope(arguments)
+            if tool == "avanza_review_price_path":
+                return native_price_path(avanza, arguments)
+            snapshot, _ = self.account_snapshot_for_cache(account_id)
+            source_request = arguments
+            if tool == "avanza_validate_review_packet":
+                require(not arguments.keys() - {"tenant_session_id", "session_id", "account_id", "transactions_from",
+                                                "packet", "previous", "verdict", "receipt_sha256", "dependency_fingerprint"},
+                        "Unsupported packet selector.")
+                packet = arguments.get("packet")
+                require(review_scope(packet) == review_scope(scope), "Packet scope mismatch.")
+                receipt_id = text(arguments.get("receipt_sha256"), "receipt_sha256")
+                source_request = {**scope, "transactions_from": arguments.get("transactions_from")}
+            captures = read_review_sources(avanza, account_id, source_request)
+            capture = self.position_strategy_live_snapshot(avanza, account_id, portfolio_sources=captures)
+            if tool == "avanza_portfolio_review":
+                return project_capture(capture, arguments, snapshot.review_indexes)
+            # Match the original observation *and* an independent fresh read. The
+            # remembered index has no positions, proposals or trading authority.
+            index = snapshot.review_indexes.get(capture["evidence_fingerprint"], {})
+            original_time = index.get("receipts", {}).get(receipt_id)
+            require(original_time is not None, "Original receipt missing, evicted or native evidence changed.")
+            evidence = packet_evidence(capture, arguments.get("dependency_fingerprint"), blockers=[])
+            evidence["captured_at"] = original_time
+            checked = validate_review_packet(
+                packet, evidence, as_of=datetime.now(timezone.utc),
+                previous=arguments.get("previous"), verdict=arguments.get("verdict"),
+            )
+            return {**checked, "native_rechecked_at": capture["captured_at"],
+                    "external_dependencies_verified": False, "reviewer_identity_verified": False}
 
         if tool == "avanza_review_evidence":
             if arguments.keys() - {"tenant_session_id", "session_id", "account_id", "orderbook_id",

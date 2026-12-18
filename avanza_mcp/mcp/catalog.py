@@ -430,16 +430,31 @@ MCP_LIVE_BATCH_STOP_METADATA_CONDITION = {
 }
 
 
+_REVIEW_SCOPE = {
+    "tenant_session_id": {"type": "string", "minLength": 1},
+    "account_id": {"type": "string", "minLength": 1},
+    "transactions_from": {"type": "string", "format": "date", "description": "First required native booking date."},
+}
+_REVIEW_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_REVIEW_STARTUP = {
+    "account_id": {"type": "string"},
+    "review_startup": {
+        "type": "boolean", "default": False,
+        "description": "One compact status, capabilities and session inventory for review startup.",
+    },
+}
+
+
 MCP_TOOLS = [
     {
         "name": "avanza_status",
-        "description": "Show TUI MCP bridge status, selected account, and current safety mode.",
-        "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string"}}, "additionalProperties": False},
+        "description": "Show UI-owned MCP status, account, sessions and safety mode.",
+        "inputSchema": {"type": "object", "properties": _REVIEW_STARTUP, "additionalProperties": False},
     },
     {
         "name": "avanza_capabilities",
-        "description": "Return consolidated MCP safety/capability status for automation loops (paper/live guards, account context, and tool availability).",
-        "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string"}}, "additionalProperties": False},
+        "description": "Same status and capability evidence as avanza_status; do not duplicate within a checkpoint.",
+        "inputSchema": {"type": "object", "properties": _REVIEW_STARTUP, "additionalProperties": False},
     },
     {
         "name": "avanza_live_session_authorize",
@@ -1062,6 +1077,59 @@ MCP_TOOLS = [
             },
             "required": ["account_id", "items"],
             "additionalProperties": False,
+        },
+    },
+    {
+        "name": "avanza_portfolio_review",
+        "description": (
+            "Refresh account overview, booking window, holdings, stops and orders. "
+            "Full capture for private reports; changes requires a remembered fingerprint, else returns full. "
+            "No trade authority or final governance credit."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object", "required": list(_REVIEW_SCOPE), "additionalProperties": False,
+            "properties": {**_REVIEW_SCOPE, "view": {"enum": ["full", "changes"], "type": "string", "default": "full"},
+                           "previous_fingerprint": _REVIEW_DIGEST},
+        },
+    },
+    {
+        "name": "avanza_validate_review_packet",
+        "description": (
+            "Compare a versioned analyst packet to a prior receipt and freshly re-read native evidence. "
+            "Optional verdict verifies binding, not reviewer identity, local policy or execution authority."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {**_REVIEW_SCOPE, "packet": {"type": "object"}, "previous": {"type": "object"},
+                           "verdict": {"type": "object"}, "receipt_sha256": _REVIEW_DIGEST,
+                           "dependency_fingerprint": _REVIEW_DIGEST},
+            "required": [*_REVIEW_SCOPE, "packet", "receipt_sha256", "dependency_fingerprint"],
+        },
+    },
+    {
+        "name": "avanza_review_price_path",
+        "description": (
+            "Summarize completed daily bars since an exact booked sale against recorded stages. "
+            "Unverified adjustments, sessions, chronology and coverage stay blocked."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                **_REVIEW_SCOPE, "orderbook_id": {"type": "string"}, "sale_id": {"type": "string"},
+                "market": {"type": "string", "enum": ["NYSE", "NASDAQ"]},
+                "through": {"type": "string", "format": "date-time"},
+                "period": {"type": "string", "enum": ACCOUNT_PERFORMANCE_PERIOD_CHOICES, "default": "ONE_YEAR"},
+                "stages": {"type": "array", "minItems": 1, "maxItems": 100, "items": {
+                    "type": "object", "required": ["stage_id", "threshold_drop_percent"],
+                    "properties": {"stage_id": {"type": "string"}, "threshold_drop_percent": {"type": "string"},
+                                   "allocation_id": {"type": "string"}, "fill_id": {"type": "string"},
+                                   "allocated_quantity": {"type": "string"}}, "additionalProperties": False,
+                }},
+            },
+            "required": [*_REVIEW_SCOPE, "orderbook_id", "sale_id", "through", "market", "stages"],
         },
     },
     {
@@ -2134,6 +2202,9 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_stoplosses",
     "avanza_stoploss_strategy_audit",
     "avanza_stoploss_strategy_register_batch",
+    "avanza_portfolio_review",
+    "avanza_validate_review_packet",
+    "avanza_review_price_path",
     "avanza_review_evidence",
     "avanza_position_strategy_audit",
     "avanza_position_strategy_register_batch",

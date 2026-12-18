@@ -412,7 +412,9 @@ def _exact_fingerprint(row: dict[str, Any]) -> None:
             raise ValueError(f"Inconsistent {group} volume and count.")
 
 
-def _pending_review(value: Any, state: dict[str, Any], *, post_sale_matched: bool = False) -> tuple[str, list[str]]:
+def _pending_review(
+    value: Any, state: dict[str, Any], *, post_sale_matched: bool = False, now: datetime | None = None,
+) -> tuple[str, list[str]]:
     fields = {"target_sell_antal", "retained_core_antal", "decision_at",
               "next_review_at", "evidence_source_ids"}
     if not isinstance(value, dict) or set(value) != fields:
@@ -429,7 +431,7 @@ def _pending_review(value: Any, state: dict[str, Any], *, post_sale_matched: boo
         return "INVALID", [str(exc)]
     decision = _aware_timestamp(value["decision_at"])
     review = _aware_timestamp(value["next_review_at"])
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     if not decision or not review or decision > now or review <= decision:
         return "INVALID", ["pending_protection requires an aware nonfuture decision_at and later next_review_at"]
     if _normalized_source_ids(value["evidence_source_ids"]) is None:
@@ -447,6 +449,7 @@ def _pending_review(value: Any, state: dict[str, Any], *, post_sale_matched: boo
 def _position_protection_evaluation(
     plan: dict[str, Any] | None,
     live_state: dict[str, Any],
+    *, now: datetime | None = None,
 ) -> tuple[str, list[str]]:
     """Validate explicit protection semantics against the exact live row."""
 
@@ -478,7 +481,7 @@ def _position_protection_evaluation(
     if pending is not None:
         if classification != "REPAIR_REQUIRED":
             invalid.append("pending_protection is allowed only for REPAIR_REQUIRED")
-        pending_status, issues = _pending_review(pending, live_state)
+        pending_status, issues = _pending_review(pending, live_state, now=now)
         if pending_status == "INVALID":
             invalid.extend(issues)
         elif pending_status == "CONTRADICTION":
@@ -492,7 +495,7 @@ def _position_protection_evaluation(
     )
     if no_stop_required or no_stop_value is not None:
         evidence_status, _, evidence_issues = (
-            _no_stop_exception_evidence_evaluation(no_stop_value)
+            _no_stop_exception_evidence_evaluation(no_stop_value, now=now)
         )
         if evidence_status == "MISSING":
             missing.extend(
@@ -514,7 +517,7 @@ def _position_protection_evaluation(
     non_stop_value = plan.get("non_stop_eligible_evidence")
     if classification == "NON_STOP_ELIGIBLE" or non_stop_value is not None:
         eligibility_status, _, eligibility_issues = (
-            _non_stop_eligible_evidence_evaluation(non_stop_value)
+            _non_stop_eligible_evidence_evaluation(non_stop_value, now=now)
         )
         if eligibility_status == "MISSING":
             missing.extend(
@@ -587,7 +590,7 @@ def _position_protection_evaluation(
         contradictions.append("MARKER_EXCEPTION requires live holding at or below one")
 
     no_stop_evidence_status, normalized_no_stop, _ = (
-        _no_stop_exception_evidence_evaluation(no_stop_value)
+        _no_stop_exception_evidence_evaluation(no_stop_value, now=now)
         if no_stop_value is not None
         else ("NOT_APPLICABLE", None, [])
     )
@@ -618,7 +621,7 @@ def _position_protection_evaluation(
     return POSITION_PROTECTION_VALID, []
 
 
-def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
+def _broker_sell_protection_evaluation(row: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
     """Measure actual broker SELL protection without changing plan validity.
 
     A reviewed exception may be classification-valid while still having no
@@ -638,7 +641,7 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
     active_sell_count = int(fingerprint["active_sell_count"])
     non_stop_evidence_status, _, non_stop_evidence_issues = (
         _non_stop_eligible_evidence_evaluation(
-            plan.get("non_stop_eligible_evidence")
+            plan.get("non_stop_eligible_evidence"), now=now
         )
         if classification == "NON_STOP_ELIGIBLE"
         else ("NOT_APPLICABLE", None, [])
@@ -667,7 +670,7 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
     )
     evidence_status, _, evidence_issues = (
         _no_stop_exception_evidence_evaluation(
-            plan.get("no_stop_exception_evidence")
+            plan.get("no_stop_exception_evidence"), now=now
         )
         if evidence_applicable
         else ("NOT_APPLICABLE", None, [])
@@ -689,7 +692,7 @@ def _broker_sell_protection_evaluation(row: dict[str, Any]) -> dict[str, Any]:
     pending = plan.get("pending_protection")
     pending_metrics = {}
     if pending is not None:
-        review, _ = _pending_review(pending, row)
+        review, _ = _pending_review(pending, row, now=now)
         if isinstance(pending, dict):
             target = scalar_number(pending.get("target_sell_antal"))
             retained = scalar_number(pending.get("retained_core_antal"))
@@ -3405,7 +3408,7 @@ class PositionStrategyRegistry:
                 self._save_locked()
             return [deepcopy(entry) for _, _, entry in prepared]
 
-    def enrich(self, live_state: dict[str, Any]) -> dict[str, Any]:
+    def enrich(self, live_state: dict[str, Any], *, as_of: datetime | None = None) -> dict[str, Any]:
         enriched = dict(live_state)
         fingerprint = position_strategy_live_fingerprint(live_state)
         entry = self.lookup(
@@ -3470,8 +3473,7 @@ class PositionStrategyRegistry:
                 if any(r.get("broker_fingerprint") != expected[r["stop_loss_id"]] for r in actual):
                     mismatches.append("active_sell_rows")
         protection_status, protection_issues = _position_protection_evaluation(
-            entry,
-            live_state,
+            entry, live_state, now=as_of,
         )
         enriched.update(
             {
@@ -3534,8 +3536,12 @@ class PositionStrategyRegistry:
         *,
         prune_stale: bool = False,
         orderbook_ids: Iterable[str] | None = None,
+        as_of: datetime | None = None,
     ) -> dict[str, Any]:
         """Reconcile live exposure without altering plans in an instrument scope."""
+        as_of = as_of or datetime.now(timezone.utc)
+        if as_of.utcoffset() is None:
+            raise ValueError("An aware review timestamp is required.")
 
         scope = _validated_orderbook_scope(orderbook_ids)
         if scope is not None and prune_stale:
@@ -3568,11 +3574,9 @@ class PositionStrategyRegistry:
             open_orders,
             stop_fingerprint_books=stop_fingerprint_books,
         )
-        enriched = [self.enrich(state) for state in states]
+        enriched = [self.enrich(state, as_of=as_of) for state in states]
         for row in enriched:
-            row["broker_sell_protection"] = _broker_sell_protection_evaluation(
-                row
-            )
+            row["broker_sell_protection"] = _broker_sell_protection_evaluation(row, now=as_of)
         missing = [
             row
             for row in enriched

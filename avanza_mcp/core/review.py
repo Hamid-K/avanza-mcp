@@ -6,6 +6,16 @@ from avanza_mcp.core.position_strategy import evidence_digest
 from avanza_mcp.position_strategy_registry import position_strategy_live_fingerprint
 
 
+def canonical_position(row: dict[str, Any]) -> dict[str, Any]:
+    """Sort only set-like broker collections; preserve ordered campaign history."""
+    return {
+        **row,
+        **{key: sorted(row[key], key=evidence_digest)
+           for key in ("active_sell_rows", "active_buy_rows", "open_order_rows", "position_strategy_mismatches")
+           if len(row.get(key, ())) > 1},
+    }
+
+
 def _position(row: dict[str, Any]) -> dict[str, Any]:
     protection = row["broker_sell_protection"]
     plan = row.get("position_strategy") or {}
@@ -35,16 +45,16 @@ def review_evidence(
     events = audit["event_protection_screen"]
     requested = positions["requested_orderbook_ids"]
     issues = {
-        key: ids for key, ids in positions.items()
+        key: sorted(ids) for key, ids in positions.items()
         if key.endswith("_orderbook_ids") and key != "requested_orderbook_ids" and ids
     }
     if positions["zero_sell_material_positions"]:
-        issues["zero_sell_orderbook_ids"] = [row["orderbook_id"] for row in positions["zero_sell_material_positions"]]
+        issues["zero_sell_orderbook_ids"] = sorted(row["orderbook_id"] for row in positions["zero_sell_material_positions"])
     if events["rows"]:
-        issues["event_review_orderbook_ids"] = [row["orderbook_id"] for row in events["rows"]]
+        issues["event_review_orderbook_ids"] = sorted(row["orderbook_id"] for row in events["rows"])
     for key in ("missing_stop_loss_ids", "mismatched_stop_loss_ids"):
         if stops[key]:
-            issues[key] = stops[key]
+            issues[key] = sorted(stops[key])
 
     summary = {
         "schema_version": 1,
@@ -60,16 +70,16 @@ def review_evidence(
         "position_count": positions["row_count"],
         "active_stop_count": stops["row_count"],
         "open_order_count": audit["open_order_count"],
-        "stop_errors": audit["stop_errors"],
-        "order_errors": audit["order_errors"],
+        "stop_errors": sorted(audit["stop_errors"], key=evidence_digest),
+        "order_errors": sorted(audit["order_errors"], key=evidence_digest),
         "issues": issues,
     }
     # Exclude read times and timings, but bind plans and native terms, not just
     # aggregate quantities. In particular a repriced BUY can leave totals intact.
     fingerprint = evidence_digest({
         "scope": summary,
-        "positions": positions["positions"],
-        "events": events["rows"],
+        "positions": [canonical_position(row) for row in positions["positions"]],
+        "events": sorted(events["rows"], key=evidence_digest),
         "stops": sorted(evidence_digest((item, stop_rows[id(item)])) for item in stop_items),
         "orders": sorted(evidence_digest(item) for item in order_items),
     })

@@ -13,6 +13,7 @@ class AccountDataSnapshot:
     stoploss_items: list[dict[str, Any]] = field(default_factory=list)
     open_order_items: list[dict[str, Any]] = field(default_factory=list)
     open_orders_payload: Any = None
+    review_indexes: dict[str, dict] = field(default_factory=dict)
     refreshed_at: datetime | None = None
     portfolio_refreshed_at: datetime | None = None
     orders_refreshed_at: datetime | None = None

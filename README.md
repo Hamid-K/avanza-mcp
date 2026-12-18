@@ -375,6 +375,10 @@ uses this profile for analysis and independent review. It rejects even
 dry-run mutation tools. See [compact review evidence](docs/mcp-performance.md#review-evidence)
 for fresh scoped reads without full ledger payloads.
 
+For a private report from saved evidence, run `uv run python avanza_cli.py review --help`.
+The [deterministic workflow](docs/mcp-performance.md#deterministic-review-workflow)
+requires explicit scopes and source times and has no trading or publication path.
+
 ### 1) Start and authenticate the TUI
 
 ```bash
@@ -484,6 +488,9 @@ For multi-session setups:
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
+| `avanza_portfolio_review` | One fresh account inventory with booking window, source times, blockers and optional per-book changes. |
+| `avanza_review_price_path` | Check an exact booked sale against recorded stages on completed daily bars. Unproven service or coverage remains blocked. |
+| `avanza_validate_review_packet` | Recheck native evidence and validate the analyst packet and any supplied verdict. No order action or reviewer authentication. |
 | `avanza_review_evidence` | Refresh one tenant/account for an exception index, or up to 20 instruments for compact exposure and protection details. Fingerprints never replace a fresh read or full audit. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans; optional `orderbook_id(s)` and `compact` reduce unrelated/repeated data. Fresh by default; explicit cached monitoring and instrument-only results never certify whole-account governance. |
 | `avanza_position_strategy_register_batch` | Preview or register reviewed plans against exact live exposure. For a frozen campaign, verify order changes or BUY-only fills without resetting sale limits; a new campaign SELL requires an explicit verified `campaign_transition`. Private metadata only. |

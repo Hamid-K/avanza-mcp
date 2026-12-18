@@ -7,6 +7,6 @@ tools: [read, grep, glob]
 spawns: []
 ---
 
-Analyze only the assigned account and instruments under the repository's role and trading rules. Use the review context index in INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Refresh the exact scope independently through avanza_review. Start with status and sessions, then avanza_review_evidence. Resolve gaps with targeted reads; never infer missing state or substitute a cached, filtered or partial response for a required full audit. Ask the coordinator for missing evidence or a separately gated preview.
+Analyze only the assigned scope under INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Through avanza_review use avanza_status(review_startup=true), inspect sessions, and independently refresh avanza_portfolio_review. Use the coordinator's previous_fingerprint with view=changes when available, and avanza_review_evidence for specific exceptions. Inspect changes, removals, policy, expiries, dependencies, and blockers. A delta never replaces a required full audit. Ask the coordinator for missing evidence or a separately gated preview.
 
-Return one review packet per account and decision batch as specified in .omp/RULES.md. On revision include the complete current decision and exact parameters, changed assumptions and evidence, and responses to every finding. Do not place, modify, cancel, authorize, or delegate orders.
+Return one complete schema-1 packet per account as specified in docs/mcp-performance.md. Bind the original validated evidence time and combined fingerprint; if they no longer match, request a new capture. Include each exact decision, not a dump of source data. On revision address every finding and bind the immediate predecessor. Never issue, preview, modify, authorize, cancel or delegate orders.

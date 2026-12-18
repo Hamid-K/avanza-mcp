@@ -1465,6 +1465,11 @@ class CoreSnapshotsMixin:
             if any(not stop_loss_account_id(item) or not stop_loss_order_book_id(item)
                    or not str(item.get("status") or "").strip() for item in data):
                 raise RuntimeError("Stop-loss row is missing account, orderbook or status identity.")
+            # Validate aliases before selecting one account; contradictory rows
+            # cannot silently vanish from its fresh inventory.
+            for row in data:
+                native_account_id(row)
+                native_book_id(row)
         except Exception:
             snapshot.stoploss_refreshed_at = None
             raise

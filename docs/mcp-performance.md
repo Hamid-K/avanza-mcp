@@ -4,6 +4,151 @@ Broker/provider request cost, local reconciliation and LLM response cost are
 separate. Smaller JSON byte counts are not model-token counts or guaranteed
 billing savings.
 
+## Deterministic review workflow
+
+This is a screening and validation path, not a way to execute a plan, bypass
+a full governance checkpoint, or start a second broker client. Use the existing
+operator-controlled MCP. Do not copy credentials, account data or review
+files into Git. All examples below are synthetic.
+
+1. Call `avanza_status` with `review_startup: true`. Inspect the combined
+   session inventory, actual paper mode, read/write flags, grants and supported
+   review tools. `avanza_capabilities` returns the same observation. If a
+   separate check is mandated, still do it. A missing `review_version: 1`
+   means the running bridge has not supplied this contract.
+2. Call `avanza_portfolio_review` with explicit `tenant_session_id`, `account_id`
+   and `transactions_from` (Stockholm date, covering all required bookings).
+   Save the original full client result privately, not the terminal preview.
+   This performs a new overview, booking window, portfolio, stop and order
+   read. Missing identities, partial history or the 20,000-row cap cannot
+   establish coverage. Fund availability, booked and provisional observations,
+   actual protection and unresolved orders remain distinct. Reads are not atomic.
+3. For repeat screening, pass `view: "changes"` and `previous_fingerprint`
+   from the previous full result or delta. Every source is still refreshed.
+   The account's eight recent in-memory indexes retain fingerprints, not
+   inventories. Unknown or evicted keys return a full capture. Changes in
+   buying power, fund commitments, safety state or the booking window invalidate
+   the shared comparison. Review removals, due items and blockers even when
+   other books are unchanged. A delta is **not** valid report input.
+4. For a booked sale, `avanza_review_price_path` takes the same scope and
+   booking start, `orderbook_id`, `sale_id`, `market` (NYSE or NASDAQ),
+   aware `through`, optional chart `period`, and existing `stages` with
+   `stage_id` and decimal-string `threshold_drop_percent`. Optional
+   `allocation_id`, `fill_id` and `allocated_quantity` must refer to an
+   explicitly allocated later booking. Daily OHLC can establish a crossing
+   window, not the intraday clock. Session ambiguity, missing bars, unsupported
+   years, unverified currency, adjustment, timestamp basis or completeness
+   remain blocked. The offline exchange calendar covers 2026 only. The 8%
+   alarm is not an order stage. A rebound or later fill never erases a missed
+   crossing; current orders cannot prove continuous historical coverage.
+5. Assemble the local review below. Supply the short queue, evidence references
+   and complete constraints to the analyst. Do not substitute cached quotes for
+   fresh independent reads. Re-run local validation with the packet and then
+   with the actual independent verdict. Recheck the same native receipt using
+   `avanza_validate_review_packet` at each gate. A failed gate returns to the
+   analyst, not to an order tool.
+
+### Offline report and evidence
+
+Run at repository root, against a private JSON input. No Avanza session,
+registry, configuration secret or broker interface is opened by this command.
+
+```bash
+uv run python avanza_cli.py review --input output/run.json --output-dir output/run-review
+```
+
+Omit `--output-dir` to print only the operator summary. With an output
+directory, the command publishes a new owner-only directory containing
+`review.json`, `review.md`, `coverage.json`, `scheduler.json`, `governance.json`
+and `operator.json` bound by the same review digest. It refuses to overwrite a
+prior review. A successful render is **not** a passed review. For example, an
+unavailable account produces a blocked record, not an empty portfolio:
+
+```json
+{
+  "schema_version": 1,
+  "review_id": "example",
+  "as_of": "2026-03-10T20:30:00Z",
+  "max_age_seconds": 300,
+  "accounts": [{"tenant_session_id": "demo", "account_id": "example"}]
+}
+```
+
+Use a frozen, timezone-aware `as_of` per evaluation, never a backdated
+timestamp to renew evidence. List every assigned account. Add `capture` for
+a full native result, `master` for the instrument master (`instruments[].accounts`),
+`path` for the pinned path role (`generated_at`, `lots`, both current lot ID
+sets), and `policy` for structured obligations. These fields, `price_paths[]`,
+`previous_index`, `packet`, `previous_packet` and `verdict` accept decoded
+objects or source references. In the top-level `sources` map each reference
+to `{"file":"output/evidence.json","sha256":"..."}` with the actual file's
+lowercase SHA-256. Only unlinked Markdown and JSON under `output/` or
+`INSTRUCTIONS/` are supported. The previous index may be the previous
+`review.json` reference. Supply `schedule_ref` for an active scheduler ledger.
+
+- `policy.mandates` and `policy.schedule` are arrays. Each record has `id`,
+  `source_ref`, `source_sha256`, `observed_at`, `expires_at`, and either
+  `scope: "global"` or the exact tenant/account pair with optional
+  `orderbook_id`. List mandatory refs in `policy.required_source_refs`.
+  Mandates add `effective_at`, structured `rule` and `restriction` tokens,
+  and optional `supersedes` IDs. Schedule records add `status`, `due_at`
+  and optional `due_until`, IANA `timezone` and market. Supersession gaps,
+  cycles, conflicts, failed source checks and ambiguous prose require review.
+  Existing free-text mandates must be mapped and verified by their owner,
+  never inferred by this tool. The index is not permission to trade.
+- `allocations` require the exact scope and book, unique `allocation_id`,
+  `sale_id`, `fill_id`, decimal `quantity` and `source_id`. Only explicit,
+  unambiguous later posted fills beyond the publication day count. Prior
+  reservations are historical, never restored shares. Missing master or
+  history is a blocker. `price_paths` contains the exact scoped MCP results.
+- `events` are observations, not broker commands. Each includes the exact
+  tenant/account/book, `intent_id`, `event_id`, `observed_at`, `state`,
+  `ordered_volume`, cumulative `filled_volume`, and `broker_id` when known.
+  Include `valid_until` for active orders. The reducer preserves partial fills,
+  rejection without a broker ID, unknown states and contradictory transitions.
+- No review file updates a standing strategy, scheduler, streak, permission
+  or publication. Verify all real identities, evidence and approvals separately.
+
+### Versioned analyst packet and verdict
+
+The packet has `schema_version: 1`, `packet_id`, `revision` (starts at 1),
+`tenant_session_id`, `account_id`, combined `evidence_fingerprint` from the
+offline report, original `evidence_as_of` (capture time), `valid_until`,
+`analyst_model`, string lists `source_ids`, `constraints`, `preconditions`,
+`unresolved_risks` and one `decisions` row per book. Each row has `orderbook_id`,
+`disposition` (`ACTION_PREPARED`, `NO_ACTION_DECISION` or `EVIDENCE_BLOCKED`),
+`reason`, `next_gate` and `actions`. Each proposed action has `id`, `tool`
+and complete scoped `arguments`, without `confirm`. No quantity or price
+is inferred. A revision supplies `predecessor_digest` and requires the actual
+immediate predecessor. No supplied predecessor proves that none was omitted.
+
+The verdict binds `packet_id`, `revision`, `packet_digest`, both scope keys,
+`evidence_fingerprint`, `reviewer_model`, `fallback_used`, `fallback_reason`
+(null without fallback), `reviewed_at`, `valid_until`, `result` (`APPROVE`,
+`REVISE` or `BLOCKED`) and `findings` (empty only on approval). Provide the
+original scope, `transactions_from`, `receipt_sha256`, `dependency_fingerprint`,
+`packet`, and optionally `previous` and `verdict` to `avanza_validate_review_packet`.
+The bridge requires a remembered original receipt and matching fresh native
+evidence. The coordinator must verify the model route, external dependencies
+and latest revision. Neither hashes nor supplied model names authenticate a
+reviewer. An expired or missing receipt requires a new capture.
+
+### Review usage and duplicate work
+
+Supply a `usage` object with the canonical OMP `session_id`, aware `started_at`,
+decimal strings `warn_usd` and `budget_usd`, and optional `max_age_seconds`.
+Give `--stats-db` explicitly. `--usage-only` checks the optional-work budget
+without account inputs. It reads OMP counters, not message bodies or credentials.
+Use an up-to-date OMP stats export. Missing, stale, ambiguous or unpriced data
+stops optional work. Required verification, readback and safety cleanup continue.
+
+For duplicate detection append each capture's `observation` to
+`usage.observations` with an `actor` and `purpose` (`optional`, `required`,
+`independent_refresh` or `readback`). Only equal scope, argument and result
+fingerprints count as repeats. Size alone proves nothing. Costs are local
+estimates, not invoices. The offline screening comparison is exercised by
+`tests/test_review_workload.py`; its fixture inputs are synthetic.
+
 ## Review evidence
 
 Use `avanza_review_evidence` with explicit `tenant_session_id` and `account_id`.

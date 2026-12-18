@@ -108,9 +108,15 @@ established, report the gap and block. Independent live checks remain mandatory.
   It cannot submit previews, grant access, or perform mutations.
 - The authenticated TUI or Web UI owns Avanza sessions. It must be running with
   MCP enabled before account tools can execute.
-- Begin account work with `avanza_status` or `avanza_capabilities`, then inspect
-  `avanza_sessions` and use explicit `tenant_session_id` plus `account_id` when
-  account identity matters.
+- Begin account work with `avanza_status` or `avanza_capabilities`. Inspect
+  the session inventory returned by `review_startup=true` or explicitly call
+  `avanza_sessions` when required. Use explicit `tenant_session_id` plus
+  `account_id` when account identity matters. Duplicate aliases are not
+  independent observations. Keep stricter private checks in force.
+- The [review workflow](../docs/mcp-performance.md) combines fresh captures
+  with local validation. Neither the offline report nor a change index is a
+  live checkpoint. Missing, stale or unbound evidence never earns review
+  credit. Do not skip required safety work to meet a budget.
 - Read-only and paper mode are the defaults. Live broker mutations require all
   server-side gates, explicit current-session user authorization, and exact
   post-mutation readback. Client trust or auto-approval does not grant trading

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 # Positive selection: a new tool is never exposed to reviewers by default.
 REVIEW_ACCOUNT_TOOLS = {
+    "avanza_portfolio_review", "avanza_validate_review_packet", "avanza_review_price_path",
     "avanza_review_evidence", "avanza_position_strategy_audit", "avanza_stoploss_strategy_audit",
     "avanza_live_snapshot", "avanza_instrument_stoplosses", "avanza_instrument_open_orders",
     "avanza_transactions", "avanza_instrument_transactions", "avanza_verify_no_raw_failed_orders",
