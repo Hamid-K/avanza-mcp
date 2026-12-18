@@ -427,6 +427,7 @@ replace or govern that path.
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
+| `avanza_review_evidence` | Fresh exception index or compact details for up to 20 books. Use the exact tenant/account pair. Not a governance checkpoint. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
 | `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |
 | `avanza_position_strategy_reconcile_pending` | Reconcile a stale position or an existing pending plan against native fills and current stops. Record an uncovered residual as pending, or an exactly covered post-sale residual as calibrated. Confirm with the preview fingerprint; private metadata only. |
@@ -438,7 +439,7 @@ replace or govern that path.
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
 | `avanza_transactions` | List executed orders/history with optional account/date/type/instrument filters; `include_raw` opt-in preserves the unnormalized broker payload for read-only evidence. |
-| `avanza_live_snapshot` | Read a decision-ready polling snapshot, with optional compact instrument filtering. |
+| `avanza_live_snapshot` | Select a nonempty `sections` list to skip unrelated work. Omitted sections do not certify empty collections. |
 | `avanza_position` | Read one account position by orderbook ID. |
 | `avanza_instrument_stoplosses` | Read stop-loss rows for one instrument/account. |
 | `avanza_instrument_open_orders` | Read open/pending regular orders for one instrument/account. |

@@ -109,7 +109,7 @@ def cmd_web(args: argparse.Namespace) -> None:
 
 
 def cmd_mcp(args: argparse.Namespace) -> None:
-    run_mcp_stdio_proxy(Path(args.session_file))
+    run_mcp_stdio_proxy(Path(args.session_file), review_only=args.review_only)
 
 
 def cmd_accounts(args: argparse.Namespace) -> None:
@@ -440,6 +440,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--session-file",
         default=str(MCP_SESSION_FILE),
         help="Path to the TUI-written MCP session file. Default: .avanza_mcp_session.json next to avanza_cli.py.",
+    )
+    mcp.add_argument(
+        "--review-only",
+        action="store_true",
+        help="Expose only the read-only review tools; reject all other calls before connecting.",
     )
     mcp.set_defaults(func=cmd_mcp)
 

@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterable
 from copy import deepcopy
 from datetime import date
 
@@ -1561,6 +1562,9 @@ class CoreSnapshotsMixin:
             instrument_name=instrument_name,
             refresh=refresh,
         )
+        return self.portfolio_from_items(account_id, items, compact=compact)
+
+    def portfolio_from_items(self, account_id: str, items: list[dict], *, compact: bool) -> dict[str, Any]:
         positions = [position_mcp_dict(item, self.realtime_status_for_position(item)) for item in items]
         if compact:
             positions = [
@@ -1766,6 +1770,7 @@ class CoreSnapshotsMixin:
         executed_only: bool = True,
         compact: bool = False,
         include_raw: bool = False,
+        include_rows: bool = True,
     ) -> dict[str, Any]:
         transaction_types = parse_transaction_types(types)
         account = self.account_by_id(account_id) if account_id else None
@@ -1791,9 +1796,8 @@ class CoreSnapshotsMixin:
             for item in items
             if local_date_filter_applied and transaction_trade_day(item) is None
         )
-        rows = [
-            transaction_history_dict_row(item)
-            for item in items
+        matching = (
+            item for item in items
             if transaction_in_date_range(item, transactions_from, transactions_to)
             and transaction_matches_instrument_filters(
                 item,
@@ -1805,8 +1809,9 @@ class CoreSnapshotsMixin:
                 status=status,
                 executed_only=executed_only,
             )
-        ]
-        if compact:
+        )
+        rows = [transaction_history_dict_row(item) for item in matching] if include_rows else []
+        if compact and include_rows:
             rows = [
                 {
                     "date": row["Trade Date"],
@@ -1834,8 +1839,11 @@ class CoreSnapshotsMixin:
             "out_of_range_rows_filtered": out_of_range_rows_filtered,
             "unparseable_date_rows_filtered": unparseable_date_rows_filtered,
             "truncation_risk": truncation_risk,
-            "transactions": rows,
         }
+        if include_rows:
+            response["transactions"] = rows
+        else:
+            response["omitted_row_count"] = sum(1 for _ in matching)
         if include_raw:
             safe_payload = payload_to_json_safe(payload)
             safe_items, _safe_first_date = transactions_items(safe_payload)
@@ -2951,27 +2959,29 @@ class CoreSnapshotsMixin:
         if not isinstance(positions_data, dict):
             return []
 
+        return self.realtime_quotes_from_items(
+            item for section in ("withOrderbook", "withoutOrderbook")
+            for item in positions_data.get(section, [])
+            if isinstance(item, dict) and matches_account(item, account_id or None)
+        )
+
+    def realtime_quotes_from_items(self, items: Iterable[dict]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for section in ("withOrderbook", "withoutOrderbook"):
-            for item in positions_data.get(section, []):
-                if not isinstance(item, dict) or not matches_account(item, account_id or None):
-                    continue
-                order_book_id = position_order_book_id(item)
-                if not order_book_id or order_book_id in seen:
-                    continue
-                seen.add(order_book_id)
-                quote_payload = self.quote_payload_for_order_book(order_book_id) or {}
-                rows.append(
-                    {
-                        "stock": str(nested_value(item, "instrument", "name")),
-                        "order_book_id": order_book_id,
-                        "last": market_quote_last(quote_payload),
-                        "change_percent": market_quote_change_percent(quote_payload),
-                        "realtime_status": self.realtime_status_for_position(item, quote_payload),
-                        "updated_at": datetime.now().isoformat(timespec="seconds"),
-                    }
-                )
+        for item in items:
+            order_book_id = position_order_book_id(item)
+            if not order_book_id or order_book_id in seen:
+                continue
+            seen.add(order_book_id)
+            quote_payload = self.quote_payload_for_order_book(order_book_id) or {}
+            rows.append({
+                "stock": str(nested_value(item, "instrument", "name")),
+                "order_book_id": order_book_id,
+                "last": market_quote_last(quote_payload),
+                "change_percent": market_quote_change_percent(quote_payload),
+                "realtime_status": self.realtime_status_for_position(item, quote_payload),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            })
         return rows
 
     def realtime_status_for_position(

@@ -1,9 +1,51 @@
 # MCP Performance And Response Size
 
-This developer review covers the 85-tool catalog as of 2026-10-07. It separates
-broker/provider request cost from local reconciliation and LLM response cost.
-No live account or provider requests were used for the review. Smaller JSON
-byte counts are not measured model-token counts or guaranteed billing savings.
+Broker/provider request cost, local reconciliation and LLM response cost are
+separate. Smaller JSON byte counts are not model-token counts or guaranteed
+billing savings.
+
+## Review evidence
+
+Use `avanza_review_evidence` with explicit `tenant_session_id` and `account_id`.
+Without an instrument selector the result is an account exception index, not
+an inventory. Use `orderbook_id` or `orderbook_ids` (1–20) for compact rows.
+It refreshes holdings, active stops and regular orders on every request.
+Read `issues`, registry availability, failed rows and per-source timestamps
+even on a repeat. These sequential reads are not atomic.
+
+`evidence_fingerprint` identifies the exposure review for this tenant,
+account, requested set, position plans, stop and order terms and findings.
+It does not cover balances, market quotes, grants or order authority. Sending
+the previous value as `previous_fingerprint` can omit unchanged clean details
+(`view: UNCHANGED`); it never suppresses refreshes or unresolved findings.
+Keep the original packet with its ID and revision. If evidence changes, review
+the affected decisions again, including shared account constraints.
+
+For exceptions, request the specific book's `avanza_position_strategy_audit`
+and the necessary native reads. For an account checkpoint run the full fresh
+audit without selectors. Neither a projection nor a matching digest counts
+as independent approval, a governance checkpoint or execution preflight.
+
+### Response controls
+
+- `avanza_live_snapshot.sections` selects `capabilities`, `portfolio`,
+  `stoplosses`, `open_orders`, `realtime_quotes`, `paper_orders`,
+  `paper_positions` and/or `paper_trades`. Omit the option for all sections.
+  The selected set must be nonempty and unique. Omitted sections are named,
+  not reported as empty. Quotes and paper rows respect instrument selection.
+  The quote section needs holdings, but omitted order and stop sections do
+  not fetch those collections.
+- `include_points: false` on `avanza_instrument_chart` or its `_bundle`
+  omits chart points while preserving period, resolution and point counts.
+  The bundle still reports event coverage and warnings.
+- `include_rows: false` on either transaction tool omits normalized rows but
+  retains counts and truncation warnings. `include_raw` is independent; use
+  it only for required native evidence. On `avanza_recovery_reachability`
+  the same switch omits individual BUY rows, not per-instrument findings,
+  raw issues or governance results. These options reduce output, not the
+  provider history window. Details are included by default.
+- The stdio proxy minifies JSON text and preserves negotiated structured
+  results. The [review-only profile](clients.md#omp) also reduces the catalog.
 
 ## Implemented Position Audit
 
@@ -95,11 +137,10 @@ Each implementation needs its own approved file/scope plan.
 
 | Priority | Tools / Current Issue | Proposed Response Control | Upstream Effect |
 |---|---|---|---|
-| High | `avanza_live_snapshot`: instrument filtering leaves broad quote/paper sections and repeats capabilities | Selectable sections; consistently scoped quote/paper rows; capability revision instead of repeated discovery | Saves requests only where omitted sections skip fetching |
 | High | `avanza_market_movers`, `avanza_index_constituents`: normalized data repeats unrestricted raw payloads; movers fetch filter options separately | Optional raw/options; compact rows; explicit returned/total counts | Optional options/enrichment can save requests; local limits alone do not |
 | High | `signal_context_bundle`: single-symbol compact is ignored; batch compact drops some already-fetched enabled sources | Consistent per-source summaries, source status/errors, bounded/deduplicated symbols and text/row budgets | Source switches and one shared FRED fetch can save requests |
 | High | `zacks_scrape_symbol`: selected analysis repeats inside source summaries/excerpts | Rank-only or bounded summary mode; source references; optional raw analysis | Rank-only mode can avoid analysis-page requests |
-| High | `avanza_account_performance`, instrument chart/bundle: all points and/or raw series sent for summary questions | Optional points/raw; summary mode; explicit aggregation/point coverage | Provider-dependent; presentation limits must not change analysis horizon silently |
+| High | `avanza_account_performance`: all points and/or raw series sent for summary questions | Optional points/raw; summary mode; explicit aggregation/point coverage | Provider-dependent; presentation limits must not change analysis horizon silently |
 | High | Paper orders/trades: growing history; account-filtered orders still carry session-wide events | Account/session/date-scoped events; optional events; cursor pagination and summary | Local-only savings |
 | High | Instrument orders/state: raw/fund sections can bypass the instrument filter; state always fetches history and drops truncation metadata | Scope all sections; preserve history coverage; optional history/quote sections and limits | Skipping history/quotes saves requests |
 | Medium | Full TradingView and portfolio pre-open tools: deep profiles/related symbols; portfolio enrichment is sequential | Expose profile switch, selected fields/related-symbol limits; reuse existing bulk pre-open fetch | Avoids profile calls and per-symbol requests where bulk fields suffice |
@@ -107,7 +148,6 @@ Each implementation needs its own approved file/scope plan.
 | Medium | Quotes/index/scalp baskets: weak schema bounds, duplicate IDs, sequential enrichment | Schema caps, deduplication, selected enrichment; safe bounded scheduling | Deduplication/omission reduce calls; concurrency only reduces latency |
 | Medium | TradingView heatmap/custom lists: broad collection before local limiting; large list inventory | Provider-side filters/adaptive fetching, list summary, fields and explicit pagination | Provider-dependent; partial collection must be reported |
 | Medium | `data_source_status`: small output but several sequential provider probes, including Zacks analysis | Selected-source probes or timestamped cached health | Fewer provider calls; distinguish configured from verified healthy |
-| Medium | MCP proxy text: pretty JSON plus structured response content | Compact JSON text; investigate client treatment before removing either representation | No provider savings; transport/prompt savings depend on client |
 
 Portfolio/stop/order display aliases also duplicate machine-readable fields in
 full responses. Protection/verification summaries can deduplicate repeated

@@ -136,6 +136,28 @@ def test_nested_resolution_reaches_bundle_and_keeps_period_resolution_cache_keys
     assert broker.calls == [("1234", "ONE_MONTH", "HOUR"), ("1234", "THREE_MONTHS", "HOUR"), ("1234", "ONE_MONTH", "WEEK")]
 
 
+@pytest.mark.parametrize("tool", ["avanza_instrument_chart", "avanza_instrument_chart_bundle"])
+def test_summary_omits_points_without_changing_provider_range_or_cached_series(kernel, monkeypatch, tool):
+    broker = ChartBroker()
+    kernel.load_active_state_from_tenant(session(kernel, broker, "account-one", "One"))
+    monkeypatch.setattr(kernel, "orderbook_metadata_for_quote", lambda *args, **kwargs: {"currency": "USD"})
+    args = {"orderbook_id": "1234", "period": "ONE_MONTH", "resolution": "DAY"}
+    with pytest.raises(ValueError, match="include_points"):
+        kernel.execute_mcp_tool(tool, {**args, "include_points": "false"})
+    assert not broker.calls
+    summary = kernel.execute_mcp_tool(tool, {**args, "include_points": False})
+    full = kernel.execute_mcp_tool(tool, args)
+    series = summary.get("chart", summary)
+    original = full.get("chart", full)
+    assert series["point_count"] == len(original["points"]) == 2
+    assert series["points_omitted"] and series["returned_point_count"] == 0 and "points" not in series
+    assert (series["from"], series["to"], series["resolution"]) == (original["from"], original["to"], "DAY")
+    if "chart" in full:
+        assert summary["coverage"]["chart"] == full["coverage"]["chart"]
+        assert summary["warnings"] == full["warnings"]
+        assert broker.calls == [("1234", "ONE_MONTH", "DAY")]
+
+
 def test_existing_period_and_resolution_choices_still_reach_provider_unchanged(kernel):
     broker = ChartBroker()
     for period in ACCOUNT_PERFORMANCE_PERIOD_CHOICES:

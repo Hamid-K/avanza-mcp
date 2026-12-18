@@ -50,3 +50,8 @@ refresh live state before account conclusions or mutations.
 ## Decisions, Risks, And Blockers
 
 - Record explicit decisions and unresolved blockers without hidden reasoning.
+
+## Historical handoffs
+
+Keep older entries below this heading. Carry forward unresolved items and
+link to prior evidence rather than copying the history into the active section.

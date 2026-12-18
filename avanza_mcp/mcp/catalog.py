@@ -29,6 +29,20 @@ MCP_COMPACT_FILTER_PROPERTIES = {
     "refresh": {"type": "boolean", "default": False},
 }
 
+LIVE_SNAPSHOT_SECTIONS = (
+    "capabilities", "portfolio", "stoplosses", "open_orders", "realtime_quotes",
+    "paper_orders", "paper_positions", "paper_trades",
+)
+REVIEW_BOOK_LIMIT = 20
+_INCLUDE_POINTS = {
+    "type": "boolean", "default": True,
+    "description": "False omits the series, retaining its count, period and coverage metadata.",
+}
+_INCLUDE_ROWS = {
+    "type": "boolean", "default": True,
+    "description": "False omits the detail rows, retaining counts, warnings and coverage.",
+}
+
 MCP_DATE_FILTER_PROPERTIES = {
     "transactions_from": {"type": "string"},
     "transactions_to": {"type": "string"},
@@ -532,6 +546,7 @@ MCP_TOOLS = [
                 "orderbook_id": {"type": ["string", "integer"]},
                 "period": {"type": "string", "enum": ACCOUNT_PERFORMANCE_PERIOD_CHOICES, "default": "THREE_MONTHS"},
                 "resolution": {"type": "string", "enum": INSTRUMENT_CHART_RESOLUTION_CHOICES, "default": "DAY"},
+                "include_points": _INCLUDE_POINTS,
             },
             "required": ["orderbook_id"],
             "additionalProperties": False,
@@ -548,6 +563,7 @@ MCP_TOOLS = [
                 "tv_symbol": {"type": "string", "description": "Exchange-qualified TradingView symbol, e.g. NASDAQ:AAPL."},
                 "period": {"type": "string", "enum": ACCOUNT_PERFORMANCE_PERIOD_CHOICES, "default": "ONE_MONTH"},
                 "resolution": {"type": "string", "enum": INSTRUMENT_CHART_RESOLUTION_CHOICES, "default": "DAY"},
+                "include_points": _INCLUDE_POINTS,
                 "include_private_markers": {"type": "boolean", "default": False},
                 "account_id": {"type": "string"},
                 "tenant_session_id": {"type": "string"},
@@ -1049,6 +1065,32 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "avanza_review_evidence",
+        "description": (
+            "Fresh, read-only exposure and protection review. Omit books for an account "
+            "exception index, or request up to 20 books for compact rows. A matching "
+            "previous_fingerprint suppresses unchanged clean rows, never issues or refresh. "
+            "Not a full audit, quote, order preview or trade authority."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_session_id": {"type": "string"},
+                "account_id": {"type": "string"},
+                "orderbook_id": {"type": ["string", "integer"]},
+                "orderbook_ids": {
+                    "type": "array", "minItems": 1, "maxItems": REVIEW_BOOK_LIMIT,
+                    "items": {"type": ["string", "integer"]},
+                },
+                "previous_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            "required": ["tenant_session_id", "account_id"],
+            "not": {"required": ["orderbook_id", "orderbook_ids"]},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "avanza_position_strategy_audit",
         "description": (
             "Refresh exact holdings, active stop exposure, regular open orders, "
@@ -1330,6 +1372,7 @@ MCP_TOOLS = [
                 "isin": {"type": "string"},
                 "max_elements": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 1000},
                 "executed_only": {"type": "boolean", "default": True},
+                "include_rows": _INCLUDE_ROWS,
                 "include_raw": {
                     "type": "boolean",
                     "default": False,
@@ -1341,10 +1384,16 @@ MCP_TOOLS = [
     },
     {
         "name": "avanza_live_snapshot",
-        "description": "Read a decision-ready snapshot for polling loops; supports compact instrument filtering to reduce payload size.",
+        "description": "Read account or instrument state. Select sections to omit unrelated reads; omitted sections are not empty evidence.",
         "inputSchema": {
             "type": "object",
-            "properties": MCP_COMPACT_FILTER_PROPERTIES,
+            "properties": {
+                **MCP_COMPACT_FILTER_PROPERTIES,
+                "sections": {
+                    "type": "array", "minItems": 1, "uniqueItems": True,
+                    "items": {"type": "string", "enum": list(LIVE_SNAPSHOT_SECTIONS)},
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -1402,6 +1451,7 @@ MCP_TOOLS = [
                 "orderbook_id": {"type": ["string", "integer"]},
                 "max_elements": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 1000},
                 "executed_only": {"type": "boolean", "default": True},
+                "include_rows": _INCLUDE_ROWS,
                 "include_raw": {
                     "type": "boolean",
                     "default": False,
@@ -1499,6 +1549,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "account_id": {"type": "string"},
+                "include_rows": _INCLUDE_ROWS,
                 "max_fixed_distance_percent": {"type": "number", "default": 15.0},
                 "max_practical_fixed_distance_percent": {"type": "number", "default": 8.0},
                 "max_reversal_trigger_percent": {"type": "number", "default": 4.0},
@@ -2083,6 +2134,7 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_stoplosses",
     "avanza_stoploss_strategy_audit",
     "avanza_stoploss_strategy_register_batch",
+    "avanza_review_evidence",
     "avanza_position_strategy_audit",
     "avanza_position_strategy_register_batch",
     "avanza_position_strategy_reconcile_pending",

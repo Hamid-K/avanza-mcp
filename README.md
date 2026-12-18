@@ -369,6 +369,12 @@ and [widget FAQ](https://www.tradingview.com/widget-docs/faq/general/).
 
 This project exposes MCP through `python avanza_cli.py mcp` (stdio transport).
 
+`python avanza_cli.py mcp --review-only` exposes a smaller, read-only catalog
+on the same UI-owned bridge. The project [OMP setup](docs/clients.md#omp)
+uses this profile for analysis and independent review. It rejects even
+dry-run mutation tools. See [compact review evidence](docs/mcp-performance.md#review-evidence)
+for fresh scoped reads without full ledger payloads.
+
 ### 1) Start and authenticate the TUI
 
 ```bash
@@ -478,6 +484,7 @@ For multi-session setups:
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
+| `avanza_review_evidence` | Refresh one tenant/account for an exception index, or up to 20 instruments for compact exposure and protection details. Fingerprints never replace a fresh read or full audit. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans; optional `orderbook_id(s)` and `compact` reduce unrelated/repeated data. Fresh by default; explicit cached monitoring and instrument-only results never certify whole-account governance. |
 | `avanza_position_strategy_register_batch` | Preview or register reviewed plans against exact live exposure. For a frozen campaign, verify order changes or BUY-only fills without resetting sale limits; a new campaign SELL requires an explicit verified `campaign_transition`. Private metadata only. |
 | `avanza_position_strategy_reconcile_pending` | Reconcile native fills and current SELL stops. Record a shortfall as `REPAIR_REQUIRED`, or record calibrated protection when verified stops exactly cover an existing pending target remaining after sales and any ordered rebuys. |
@@ -489,7 +496,7 @@ For multi-session setups:
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
 | `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
 | `avanza_transactions` | List executed orders/history with optional account/date/type/instrument filters; `include_raw` opt-in preserves the unnormalized broker payload for read-only evidence. |
-| `avanza_live_snapshot` | Read a decision-ready polling snapshot, with optional compact instrument filtering. |
+| `avanza_live_snapshot` | Select `sections` for monitoring. Instrument filters also scope quotes and paper records. |
 | `avanza_position` | Read one account position by orderbook ID. |
 | `avanza_instrument_stoplosses` | Read stop-loss rows for one instrument/account. |
 | `avanza_instrument_open_orders` | Read open/pending regular orders for one instrument/account. |

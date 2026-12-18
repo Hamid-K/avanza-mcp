@@ -64,6 +64,31 @@ token-protected bridge.
 
 Replace `/ABSOLUTE/PATH/TO/avanza-mcp` in these commands.
 
+### OMP
+
+Open OMP at the repository root with `uv` on `PATH`. `.omp/mcp.json` registers
+`avanza_cli` and `avanza_review` (the same command with `--review-only`).
+Both connect to the same operator-controlled UI; neither authenticates a
+separate session. Only the operator should reload the UI when upgrading the
+bridge. Check the actual mode and grants after a restart. In a fresh OMP
+session, verify both profiles in `/mcp list` and `avanza_review_evidence` in
+the running bridge's `avanza_status.available_tools` before relying on it.
+A new proxy catalog alone does not upgrade the running bridge.
+
+`.omp/config.yml` scopes `slow` and `advisor` to the review profile and
+the executor to the standard profile. The reviewer gets no mutation, preview,
+credential management, account switching or raw login-wide order tools.
+Status reports the underlying bridge mode and grants separately from profile
+permissions. The profile narrows the MCP interface, not local OS access.
+
+The project disables background advisors and progress-estimation requests.
+`/advisor off` affects only the current session's automatic reviewer, not
+explicit review tasks. An explicit financial review still requires an
+independent verdict on the exact current packet. The 25-request soft budget
+is a wrap-up signal, not an approval deadline; a stopped review is incomplete.
+Developer tasks and prompt changes require Astra 6.3. See `.omp/RULES.md`.
+Keep local credentials, runtime data and personal overrides out of Git.
+
 ### Codex
 
 ```bash

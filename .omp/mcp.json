@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "avanza_cli": {
+      "command": "uv",
+      "args": ["run", "python", "avanza_cli.py", "mcp"]
+    },
+    "avanza_review": {
+      "command": "uv",
+      "args": ["run", "python", "avanza_cli.py", "mcp", "--review-only"]
+    }
+  }
+}

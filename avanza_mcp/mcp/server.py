@@ -24,9 +24,25 @@ from avanza_mcp.mcp.catalog import (
 if TYPE_CHECKING:
     from avanza_mcp.tui.app import AvanzaTradingTui
 
-def mcp_tools_catalog() -> list[dict[str, Any]]:
+
+# Positive selection: a new tool is never exposed to reviewers by default.
+REVIEW_ACCOUNT_TOOLS = {
+    "avanza_review_evidence", "avanza_position_strategy_audit", "avanza_stoploss_strategy_audit",
+    "avanza_live_snapshot", "avanza_instrument_stoplosses", "avanza_instrument_open_orders",
+    "avanza_transactions", "avanza_instrument_transactions", "avanza_verify_no_raw_failed_orders",
+    "avanza_venue_state", "avanza_fee_estimate", "avanza_recovery_reachability",
+}
+_REVIEW_TOOLS = REVIEW_ACCOUNT_TOOLS | {
+    "avanza_status", "avanza_capabilities", "avanza_sessions", "avanza_accounts",
+    "avanza_orderbook_quotes", "avanza_instrument_chart", "avanza_instrument_chart_bundle",
+}
+
+
+def mcp_tools_catalog(*, review_only: bool = False) -> list[dict[str, Any]]:
     """Return MCP tool schemas with normalized multi-tenant scope fields."""
-    tools: list[dict[str, Any]] = copy.deepcopy(MCP_TOOLS)
+    tools = copy.deepcopy(
+        [tool for tool in MCP_TOOLS if tool["name"] in _REVIEW_TOOLS] if review_only else MCP_TOOLS
+    )
     for tool in tools:
         if not isinstance(tool, dict):
             continue
@@ -50,7 +66,19 @@ def mcp_tools_catalog() -> list[dict[str, Any]]:
                 },
             )
 
-        if (
+        if review_only:
+            properties.pop("session_id", None)
+            if name == "avanza_instrument_open_orders":
+                # The raw order envelope is login-wide, not instrument-scoped.
+                properties.pop("include_raw", None)
+            if name in REVIEW_ACCOUNT_TOOLS:
+                schema["required"] = list(dict.fromkeys(
+                    ["tenant_session_id", "account_id", *schema.get("required", [])]
+                ))
+            elif name in {"avanza_accounts", "avanza_instrument_chart"}:
+                schema["required"] = ["tenant_session_id", *schema.get("required", [])]
+            tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
+        elif (
             name in TENANT_SESSION_SCOPED_TOOLS
             and name not in PAPER_SESSION_ID_TOOLS
             and name != "avanza_select_session"

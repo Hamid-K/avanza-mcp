@@ -27,6 +27,7 @@ from avanza_mcp.core.position_strategy import (
     _REGULAR_BUCKETS, _WORKING_ORDER_STATUSES, _native_order_status, _native_orders,
     evidence_digest, native_quantity,
 )
+from avanza_mcp.core.review import review_evidence
 from avanza_mcp.external import feeds, tradingview_data as tv_data, zacks as zacks_feed
 from avanza_mcp.external.tradingview_data import (
     tradingview_heatmap_snapshot,
@@ -53,7 +54,9 @@ from avanza_mcp.market_data import (
     payload_to_json_safe,
 )
 from avanza_mcp.mcp import server as mcp_server
-from avanza_mcp.mcp.catalog import PAPER_SESSION_ID_TOOLS, TENANT_SESSION_SCOPED_TOOLS
+from avanza_mcp.mcp.catalog import (
+    LIVE_SNAPSHOT_SECTIONS, PAPER_SESSION_ID_TOOLS, REVIEW_BOOK_LIMIT, TENANT_SESSION_SCOPED_TOOLS,
+)
 from avanza_mcp.mcp.proxy import load_mcp_session
 from avanza_mcp.mcp.server import (
     AvanzaMcpRequestHandler,
@@ -70,6 +73,8 @@ from avanza_mcp.paper import (
     create_paper_stop_loss_order,
     paper_exit_position,
     paper_open_position,
+    paper_order_book_id,
+    paper_order_side,
     paper_orders,
     paper_positions,
     paper_risk_state,
@@ -94,6 +99,7 @@ from avanza_mcp.records import (
     index_constituent_row,
     mcp_orderbook_filter,
     movers_rows_from_payload,
+    name_matches_filter,
     native_trade_datetime,
     normalized_search_rows,
     parse_optional_iso_date,
@@ -146,6 +152,31 @@ from avanza_mcp.utils import (
     summarize_mcp_result,
 )
 COURTAGE_MUTATION_LOCK = threading.RLock()
+
+
+def _bool_option(arguments: dict[str, Any], key: str, *, default: bool = True) -> bool:
+    value = arguments.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean.")
+    return value
+
+
+def _omit_points(chart: dict[str, Any]) -> None:
+    chart["point_count"] = len(chart.pop("points"))
+    chart["points_omitted"] = True
+    chart["returned_point_count"] = 0
+
+
+def _paper_rows(rows, *, orderbook_id, instrument_name, side, status):
+    if not (orderbook_id or instrument_name or side or status):
+        return rows
+    return [
+        row for row in rows
+        if (not orderbook_id or (paper_order_book_id(row) if "request" in row else row.get("orderbook_id")) == orderbook_id)
+        and name_matches_filter(row.get("instrument") or row.get("name") or row.get("ticker"), instrument_name)
+        and (not side or (paper_order_side(row) if "request" in row else str(row.get("side"))).upper() == side.upper())
+        and (not status or str(row.get("status")).upper() == status.upper())
+    ]
 
 
 def _native_order_validity(order):
@@ -1040,18 +1071,16 @@ class CoreBridgeMixin:
         }
 
     def resolve_session_id_for_mcp(self, tool: str, arguments: dict[str, Any]) -> str | None:
-        requested_tenant_session_id = str(arguments.get("tenant_session_id", "") or "").strip() or None
-        if requested_tenant_session_id:
-            _ = self.tenant_session_by_id(requested_tenant_session_id)
-            return requested_tenant_session_id
-
+        requested_session_id = str(arguments.get("tenant_session_id") or "").strip()
         # Paper-ledger tools reserve session_id for paper strategy grouping.
-        requested_session_id = None
-        if tool not in PAPER_SESSION_ID_TOOLS:
-            requested_session_id = str(arguments.get("session_id", "") or "").strip() or None
-        requested_account_id = str(arguments.get("account_id", "") or "").strip() or None
+        if not requested_session_id and tool not in PAPER_SESSION_ID_TOOLS:
+            requested_session_id = str(arguments.get("session_id") or "").strip()
+        requested_account_id = str(arguments.get("account_id") or "").strip()
         if requested_session_id:
-            _ = self.tenant_session_by_id(requested_session_id)
+            context = self.tenant_session_by_id(requested_session_id)
+            if (tool in mcp_server.REVIEW_ACCOUNT_TOOLS and "account_id" in arguments
+                    and not any(str(row.get("id")) == requested_account_id for row in context.accounts)):
+                raise ValueError("Account does not belong to the authenticated tenant session.")
             return requested_session_id
         if requested_account_id:
             matching_sessions = [
@@ -1304,8 +1333,11 @@ class CoreBridgeMixin:
         prune_stale: bool = False,
         orderbook_ids: list[str] | None = None,
         compact: bool = False,
+        review_request: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Audit exact account exposure, optionally restricted to instruments."""
+        if review_request is not None and (not refresh or prune_stale):
+            raise ValueError("Review evidence requires a fresh, read-only audit.")
 
         started = time.monotonic()
         selected_ids = set(orderbook_ids) if orderbook_ids is not None else None
@@ -1480,6 +1512,12 @@ class CoreBridgeMixin:
             "compact": compact,
             "snapshot_atomic": False,
         }
+        if review_request is not None:
+            return review_evidence(
+                result, tenant_session_id=self.active_session_id,
+                previous_fingerprint=review_request.get("previous_fingerprint"),
+                stop_items=metadata_stop_items, stop_rows=metadata_stop_rows, order_items=open_order_items,
+            )
         if compact:
             result["position_strategy"] = self.compact_position_audit_summary(position_strategy)
         timings["total"] = round((time.monotonic() - started) * 1000, 3)
@@ -1566,6 +1604,7 @@ class CoreBridgeMixin:
 
     def execute_mcp_tool(self, tool: str, arguments: dict[str, Any]) -> Any:
         if tool == "avanza_instrument_chart_bundle":
+            include_points = _bool_option(arguments, "include_points")
             include_private = bool(arguments.get("include_private_markers", False))
             session_id = str(arguments.get("tenant_session_id") or "").strip() or None
             account_id = str(arguments.get("account_id") or "").strip() or None
@@ -1576,11 +1615,14 @@ class CoreBridgeMixin:
                 if account_id and not any(str(account.get("id")) == account_id for account in context.accounts):
                     raise ValueError("Account does not belong to the requested tenant session.")
             with self.temporary_tenant_scope(session_id):
-                return self.instrument_chart_bundle_snapshot(
+                bundle = self.instrument_chart_bundle_snapshot(
                     orderbook_id=arguments.get("orderbook_id"), tv_symbol=arguments.get("tv_symbol"),
                     period=arguments.get("period", "ONE_MONTH"), resolution=arguments.get("resolution", "DAY"),
                     include_private_markers=include_private, account_id=account_id, tenant_session_id=session_id,
                 )
+                if not include_points:
+                    _omit_points(bundle["chart"])
+                return bundle
         if tool == "avanza_sessions":
             return self.tenant_sessions_payload()
 
@@ -1802,12 +1844,16 @@ class CoreBridgeMixin:
             return self.account_performance_snapshot(avanza, requested_account_id, requested_period)
 
         if tool == "avanza_instrument_chart":
-            return self.instrument_chart_snapshot(
+            include_points = _bool_option(arguments, "include_points")
+            chart = self.instrument_chart_snapshot(
                 avanza,
                 arguments.get("orderbook_id"),
                 arguments.get("period", "THREE_MONTHS"),
                 arguments.get("resolution", "DAY"),
             )
+            if not include_points:
+                _omit_points(chart)
+            return chart
 
         if tool == "avanza_account_cost_attribution":
             requested_account_id = str(arguments.get("account_id") or self.selected_account_id or "")
@@ -2331,6 +2377,27 @@ class CoreBridgeMixin:
                 "strategy_metadata": active_snapshot["strategy_metadata"],
                 "stoplosses": active_snapshot["stoplosses"],
             }
+
+        if tool == "avanza_review_evidence":
+            if arguments.keys() - {"tenant_session_id", "session_id", "account_id", "orderbook_id",
+                                  "orderbook_ids", "previous_fingerprint"}:
+                raise ValueError("Unsupported review argument; evidence always refreshes.")
+            tenant = arguments.get("tenant_session_id")
+            if (not isinstance(tenant, str) or not tenant or tenant != self.active_session_id
+                    or arguments.get("session_id", tenant) != tenant
+                    or arguments.get("account_id") != account_id or not account_id
+                    or self.account_by_id(account_id) is None):
+                raise ValueError("Review requires exact tenant_session_id and account_id for the same login.")
+            if "previous_fingerprint" in arguments:
+                previous = arguments["previous_fingerprint"]
+                if not isinstance(previous, str) or len(previous) != 64 or any(c not in "0123456789abcdef" for c in previous):
+                    raise ValueError("previous_fingerprint must be a lowercase SHA-256 digest.")
+            ids = self.position_audit_orderbook_ids(arguments)
+            if len(arguments.get("orderbook_ids", ())) > REVIEW_BOOK_LIMIT:
+                raise ValueError(f"Review at most {REVIEW_BOOK_LIMIT} instruments per request.")
+            return self.position_strategy_live_snapshot(
+                avanza, account_id, refresh=True, orderbook_ids=ids, review_request=arguments,
+            )
 
         if tool == "avanza_position_strategy_audit":
             for option in ("refresh", "compact"):
@@ -3110,17 +3177,27 @@ class CoreBridgeMixin:
                 executed_only=bool(arguments.get("executed_only", True)),
                 compact=bool(arguments.get("compact", False)),
                 include_raw=bool(arguments.get("include_raw", False)),
+                include_rows=_bool_option(arguments, "include_rows"),
             )
 
         if tool == "avanza_live_snapshot":
             account_id = account_id or self.require_selected_account_id()
-            orderbook_id = mcp_orderbook_filter(arguments)
-            instrument_name = str(arguments.get("instrument_name") or "") or None
-            side = str(arguments.get("side") or "") or None
-            status = str(arguments.get("status") or "") or None
-            compact = bool(arguments.get("compact", False))
-            realtime_quotes = self.realtime_quotes_snapshot(account_id)
-            return {
+            sections = LIVE_SNAPSHOT_SECTIONS
+            if "sections" in arguments:
+                sections = arguments["sections"]
+                if (not isinstance(sections, list) or not sections
+                        or any(name not in LIVE_SNAPSHOT_SECTIONS for name in sections)
+                        or len(set(sections)) != len(sections)):
+                    raise ValueError("sections must be a non-empty array of unique snapshot section names.")
+            filters = {
+                "orderbook_id": mcp_orderbook_filter(arguments),
+                "instrument_name": str(arguments.get("instrument_name") or "") or None,
+                "side": str(arguments.get("side") or "") or None,
+                "status": str(arguments.get("status") or "") or None,
+            }
+            compact = _bool_option(arguments, "compact", default=False)
+            refresh = _bool_option(arguments, "refresh", default=False)
+            result = {
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "account_id": account_id,
                 "read_write": self.mcp_write_enabled,
@@ -3128,37 +3205,28 @@ class CoreBridgeMixin:
                 "live_trading_allowed_for_this_session": self.account_live_trading_authorized(account_id),
                 "live_trading_allowed_for_account": self.account_live_trading_authorized(account_id),
                 "poll_interval_seconds": LIVE_REFRESH_SECONDS,
-                "capabilities": self.mcp_status_payload(account_id=account_id),
-                "portfolio": self.portfolio_snapshot(
-                    avanza,
-                    account_id,
-                    orderbook_id=orderbook_id,
-                    instrument_name=instrument_name,
-                    compact=compact,
-                ),
-                "stoplosses": self.stoploss_snapshot(
-                    avanza,
-                    account_id,
-                    orderbook_id=orderbook_id,
-                    instrument_name=instrument_name,
-                    side=side,
-                    status=status,
-                    compact=compact,
-                ),
-                "open_orders": self.open_orders_snapshot(
-                    avanza,
-                    account_id,
-                    orderbook_id=orderbook_id,
-                    instrument_name=instrument_name,
-                    side=side,
-                    status=status,
-                    compact=compact,
-                ),
-                "realtime_quotes": realtime_quotes,
-                "paper_orders": paper_orders(self.paper_session, account_id),
-                "paper_positions": paper_positions(self.paper_session, account_id=account_id, active_only=False),
-                "paper_trades": paper_trades(self.paper_session, account_id=account_id),
             }
+            if "sections" in arguments:
+                result["omitted_sections"] = [name for name in LIVE_SNAPSHOT_SECTIONS if name not in sections]
+            if "capabilities" in sections:
+                result["capabilities"] = self.mcp_status_payload(account_id=account_id)
+            if "portfolio" in sections or "realtime_quotes" in sections:
+                _, items = self.filtered_portfolio_items(
+                    avanza, account_id, orderbook_id=filters["orderbook_id"],
+                    instrument_name=filters["instrument_name"], refresh=refresh,
+                )
+                if "portfolio" in sections:
+                    result["portfolio"] = self.portfolio_from_items(account_id, items, compact=compact)
+                if "realtime_quotes" in sections:
+                    result["realtime_quotes"] = self.realtime_quotes_from_items(items)
+            if "stoplosses" in sections:
+                result["stoplosses"] = self.stoploss_snapshot(avanza, account_id, **filters, compact=compact, refresh=refresh)
+            if "open_orders" in sections:
+                result["open_orders"] = self.open_orders_snapshot(avanza, account_id, **filters, compact=compact, refresh=refresh)
+            for name, read in (("paper_orders", paper_orders), ("paper_positions", paper_positions), ("paper_trades", paper_trades)):
+                if name in sections:
+                    result[name] = _paper_rows(read(self.paper_session, account_id), **filters)
+            return result
 
         if tool == "avanza_position":
             requested_orderbook = str(arguments["orderbook_id"])
@@ -3213,6 +3281,7 @@ class CoreBridgeMixin:
                 executed_only=bool(arguments.get("executed_only", True)),
                 compact=bool(arguments.get("compact", False)),
                 include_raw=bool(arguments.get("include_raw", False)),
+                include_rows=_bool_option(arguments, "include_rows"),
             )
 
         if tool == "avanza_instrument_state":
@@ -3485,7 +3554,8 @@ class CoreBridgeMixin:
             )
 
         if tool == "avanza_recovery_reachability":
-            return self.recovery_reachability_snapshot(
+            include_rows = _bool_option(arguments, "include_rows")
+            recovery = self.recovery_reachability_snapshot(
                 avanza,
                 account_id,
                 max_fixed_distance_percent=float(
@@ -3498,6 +3568,10 @@ class CoreBridgeMixin:
                     arguments.get("max_reversal_trigger_percent", 4.0)
                 ),
             )
+            if not include_rows:
+                recovery["omitted_row_count"] = len(recovery.pop("rows"))
+                recovery["returned_row_count"] = 0
+            return recovery
 
         if tool == "avanza_recent_fills_needing_protection":
             return self.recent_fills_needing_protection_snapshot(

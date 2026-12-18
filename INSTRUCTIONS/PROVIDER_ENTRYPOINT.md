@@ -30,9 +30,10 @@ Start every session by reading the files that apply to the selected role.
 
 All roles:
 
-1. `INSTRUCTIONS/SESSION_HANDOFF.md`, when present. This is the provider-neutral
-   work-in-progress handoff. It may be stale and never overrides live state.
-2. `README.md` for supported workflows and canonical MCP tool names.
+1. `INSTRUCTIONS/SESSION_HANDOFF.md`, when present. Read the active handoff
+   above `## Historical handoffs` and follow relevant references. It may be
+   stale and never overrides live state.
+2. `README.md` for the relevant workflow and canonical MCP tool names.
 3. `docs/architecture.md`, `docs/development.md`, and `docs/operations.md` as
    needed for the task.
 4. Current Git branch, status, and recent history before editing.
@@ -40,6 +41,7 @@ All roles:
 Trading assistant role only:
 
 1. `INSTRUCTIONS/INSTRUCTIONS.md` - private operating contract and safety rules.
+   Read the private `INSTRUCTIONS/MANDATES.md` before applying older plans.
 2. `INSTRUCTIONS/MEMORY.md` - durable lessons, never current account state.
 3. `INSTRUCTIONS/TRACKER_STATE.md` - private working ledger, requiring live
    MCP refresh before use.
@@ -51,6 +53,27 @@ Trading assistant role only:
 Files ending in `.template.md` are public examples. They are not live context.
 If a private file is absent, report that context is unavailable rather than
 substituting its template.
+
+### Review context index
+
+Keep the full binding rules and mandates in force. The coordinator loads the
+applicable stack once per run, including every active scheduler row. Distinguish
+the current working set from historical evidence:
+
+- Handoff: current objective, unresolved items and authoritative references.
+- Memory: current interpretation, standing lessons, open process items and
+  applicable later corrections. Tracker and priority plan: latest entries for
+  the assigned account and instruments, outstanding blockers and linked evidence.
+- Scheduler: `## Active Schedule` through the start of `## Completed Archive`.
+  Read historical entries for relevant dependencies, conflicts and lineage.
+
+Each delegated review loads its role instructions, binding rules, mandates,
+applicable policy and the relevant ledger sections, not a second copy of the
+coordinator's entire history. Use the packet's source references and search
+by exact scope, including account-wide constraints. Expand to original sources
+on gaps, conflicts, changed evidence or a required history audit. Never infer
+completion from a truncated read or a missing match. If coverage cannot be
+established, report the gap and block. Independent live checks remain mandatory.
 
 ## Parallel Agent Work
 
@@ -79,8 +102,10 @@ substituting its template.
 
 ## MCP Contract
 
-- Every supported client starts the same local server command:
-  `python avanza_cli.py mcp` (or `uv run python avanza_cli.py mcp`).
+- The standard proxy command is `python avanza_cli.py mcp` (or
+  `uv run python avanza_cli.py mcp`). The `avanza_review` profile uses the
+  same proxy with `--review-only` and the same user-controlled bridge.
+  It cannot submit previews, grant access, or perform mutations.
 - The authenticated TUI or Web UI owns Avanza sessions. It must be running with
   MCP enabled before account tools can execute.
 - Begin account work with `avanza_status` or `avanza_capabilities`, then inspect

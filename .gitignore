@@ -46,5 +46,16 @@ INSTRUCTIONS/*
 .avanza_ui.lock
 .avanza_governance_scope.json
 /.mcp.json
+# Only portable, reviewed OMP settings are shared. Keep local overrides private.
+!/.omp/
+/.omp/*
+!/.omp/config.yml
+!/.omp/mcp.json
+!/.omp/RULES.md
+!/.omp/agents/
+/.omp/agents/*
+!/.omp/agents/slow.md
+!/.omp/agents/advisor.md
+!/.omp/agents/avanza-executor.md
 /.gemini/
 /GOAL-PROMPT.md

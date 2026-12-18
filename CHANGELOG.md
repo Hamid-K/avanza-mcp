@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added the read-only MCP review profile, fresh exposure exception index and
+  scoped evidence fingerprints. Live snapshots can skip unneeded sections;
+  instrument filters now cover quotes and paper records. Chart, transaction
+  and recovery details are optional. OMP runs financial reviews explicitly
+  rather than attaching background reviewers to each worker.
+
 ## 0.2.52 - 2026-12-16
 
 - Campaign replay recognizes paired dividend withholding debits by posting

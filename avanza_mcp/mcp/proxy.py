@@ -89,7 +89,7 @@ def mcp_tool_response(
         "content": [
             {
                 "type": "text",
-                "text": json.dumps(payload, indent=2, ensure_ascii=False, default=str),
+                "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str),
             }
         ],
         "isError": not bool(payload.get("ok", True)),
@@ -156,7 +156,7 @@ def write_mcp_message(
     *,
     framing: str = MCP_STDIO_NEWLINE,
 ) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if framing == MCP_STDIO_CONTENT_LENGTH:
         stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
     elif framing == MCP_STDIO_NEWLINE:
@@ -206,18 +206,23 @@ def mcp_request_protocol_version(
     return active_protocol_version
 
 
-def mcp_discovery_result() -> dict[str, Any]:
+def mcp_discovery_result(*, review_only: bool = False) -> dict[str, Any]:
     return {
         "resultType": "complete",
         "supportedVersions": list(MCP_SUPPORTED_PROTOCOL_VERSIONS),
         "capabilities": mcp_server_capabilities(),
-        "serverInfo": {"name": "avanza_cli", "version": APP_VERSION},
-        "instructions": MCP_SERVER_INSTRUCTIONS,
+        "serverInfo": {"name": "avanza_review" if review_only else "avanza_cli", "version": APP_VERSION},
+        "instructions": (
+            "avanza_review is read-only. Begin with avanza_status then avanza_sessions. "
+            "Use exact tenant_session_id and account_id. Prefer avanza_review_evidence; "
+            "it is not a full governance checkpoint or trade authority."
+            if review_only else MCP_SERVER_INSTRUCTIONS
+        ),
     }
 
 
-def mcp_tools_list_result(protocol_version: str | None) -> dict[str, Any]:
-    result: dict[str, Any] = {"tools": mcp_server.mcp_tools_catalog()}
+def mcp_tools_list_result(protocol_version: str | None, tools: list[dict[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {"tools": tools}
     if protocol_version == MCP_STATELESS_PROTOCOL_VERSION:
         result.update(
             {
@@ -229,7 +234,37 @@ def mcp_tools_list_result(protocol_version: str | None) -> dict[str, Any]:
     return result
 
 
-def run_mcp_stdio_proxy(session_file: Path | None = None) -> None:
+def _check_review_call(schemas: dict[str, dict[str, Any]], name: str, arguments: dict[str, Any]) -> None:
+    schema = schemas.get(name)
+    if schema is None:
+        raise PermissionError("Tool not available in the read-only review profile.")
+    if arguments.keys() - schema["properties"].keys():
+        raise ValueError("Unsupported argument for the read-only review profile.")
+    required = set(schema.get("required", ()))
+    if "account_id" in arguments or arguments.get("include_private_markers"):
+        required.update(("tenant_session_id", "account_id"))
+    missing = required - arguments.keys()
+    if missing:
+        raise ValueError("Missing review scope or arguments: " + ", ".join(sorted(missing)))
+    for field in ("tenant_session_id", "account_id"):
+        if field in arguments:
+            value = arguments[field]
+            if not isinstance(value, str) or not value or value != value.strip() or "*" in value:
+                raise ValueError(f"Review requires an exact {field}.")
+
+
+def _scope_review_status(status: dict[str, Any], schemas: dict[str, dict[str, Any]]) -> None:
+    # Preserve the actual bridge mode and live grants, not its broader tool permissions.
+    status["review_only"] = True
+    status["available_tools"] = [name for name in status.get("available_tools", []) if name in schemas]
+    for key in ("can_place_live_orders", "can_cancel_live_orders", "can_place_paper_orders"):
+        status[key] = False
+
+
+def run_mcp_stdio_proxy(session_file: Path | None = None, *, review_only: bool = False) -> None:
+    discovery = mcp_discovery_result(review_only=review_only)
+    tools = mcp_server.mcp_tools_catalog(review_only=review_only)
+    schemas = {tool["name"]: tool["inputSchema"] for tool in tools} if review_only else None
     input_stream = sys.stdin.buffer
     output_stream = sys.stdout.buffer
     active_protocol_version: str | None = None
@@ -253,9 +288,9 @@ def run_mcp_stdio_proxy(session_file: Path | None = None) -> None:
                         message_id,
                         {
                             "protocolVersion": active_protocol_version,
-                            "capabilities": mcp_server_capabilities(),
-                            "serverInfo": {"name": "avanza_cli", "version": APP_VERSION},
-                            "instructions": MCP_SERVER_INSTRUCTIONS,
+                            "capabilities": discovery["capabilities"],
+                            "serverInfo": discovery["serverInfo"],
+                            "instructions": discovery["instructions"],
                         },
                     ),
                     framing=framing,
@@ -263,7 +298,7 @@ def run_mcp_stdio_proxy(session_file: Path | None = None) -> None:
             elif method == "server/discover":
                 write_mcp_message(
                     output_stream,
-                    mcp_success(message_id, mcp_discovery_result()),
+                    mcp_success(message_id, discovery),
                     framing=framing,
                 )
             elif method == "notifications/initialized":
@@ -292,7 +327,7 @@ def run_mcp_stdio_proxy(session_file: Path | None = None) -> None:
                     output_stream,
                     mcp_success(
                         message_id,
-                        mcp_tools_list_result(protocol_version),
+                        mcp_tools_list_result(protocol_version, tools),
                     ),
                     framing=framing,
                 )
@@ -311,11 +346,22 @@ def run_mcp_stdio_proxy(session_file: Path | None = None) -> None:
                     )
                     continue
                 tool_name = str(params.get("name", ""))
-                arguments = params.get("arguments") or {}
+                arguments = params.get("arguments", {})
                 if not isinstance(arguments, dict):
                     raise ValueError("arguments must be an object.")
+                if schemas is not None:
+                    _check_review_call(schemas, tool_name, arguments)
+                    if tool_name == "avanza_instrument_open_orders":
+                        # Older bridges default to the full login envelope.
+                        arguments["include_raw"] = False
                 session = load_mcp_session(session_file)
                 payload = call_mcp_bridge(session, tool_name, arguments)
+                if schemas is not None and payload.get("ok"):
+                    result = payload.get("result")
+                    if tool_name in {"avanza_status", "avanza_capabilities"}:
+                        _scope_review_status(result, schemas)
+                    elif tool_name == "avanza_live_snapshot" and "capabilities" in result:
+                        _scope_review_status(result["capabilities"], schemas)
                 write_mcp_message(
                     output_stream,
                     mcp_success(

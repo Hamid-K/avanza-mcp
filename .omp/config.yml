@@ -1,0 +1,68 @@
+modelRoleStorage: project
+modelRoles:
+  default: google-vertex/gemini-4-neon:medium
+  advisor: google-vertex/gemini-4-carbon:high
+  slow: google-vertex/gemini-4-neon:high
+  plan: google-vertex/gemini-4-neon:high
+  developer: openai-codex/gpt-6.3-astra:high
+  task: openai-codex/gpt-6.3-astra:high
+  vision: google-vertex/gemini-4-hydrogen:high
+  executor: google-vertex/gemini-4-hydrogen:low
+  smol: google-vertex/gemini-3.5-flash-lite:low
+  commit: google-vertex/gemini-3.5-flash-lite:low
+  tiny: google-vertex/gemini-3.5-flash-lite:low
+  memory: google-vertex/gemini-3.5-flash-lite:low
+  widget: google-vertex/gemini-3.5-flash-lite:low
+  judge: google-vertex/gemini-3.5-flash-lite
+
+# The explicit advisor task resolves @advisor independently of the watchdog.
+advisor:
+  enabled: false
+  reviewMode: agent-end
+  evictStaleResults: true
+
+mcp:
+  shared: false
+
+retry:
+  fallbackChains:
+    default: [openai-codex/gpt-6-astra:medium]
+    advisor: [openai-codex/gpt-6.3-astra:high]
+    slow: [openai-codex/gpt-6.2-astra:high]
+    plan: [openai-codex/gpt-6.2-astra:high]
+    vision: [openai-codex/gpt-6.2-sol:high]
+    executor: [openai-codex/gpt-6.2-sol:low]
+    smol: [openai-codex/gpt-6-luna:low]
+    commit: [openai-codex/gpt-6-luna:low]
+    tiny: [openai-codex/gpt-6-luna:low]
+    memory: [openai-codex/gpt-6-luna:low]
+    widget: [openai-codex/gpt-6-luna:low]
+    judge: [openai-codex/gpt-6-luna]
+
+prewalk:
+  enabled: false
+  auto: "off"
+
+task:
+  prewalk: false
+  completionProbe: false
+  showResolvedModelBadge: true
+  agentAdvisor:
+    slow: "off"
+    advisor: "off"
+    task: "off"
+    reviewer: "off"
+    security-reviewer: "off"
+  agentSoftRequestBudget:
+    advisor: 25
+  agentMcp:
+    slow: [avanza_review]
+    advisor: [avanza_review]
+    avanza-executor: [avanza_cli]
+  agentModelOverrides:
+    task: "@developer"
+    reviewer: "@slow"
+    scout: "@smol"
+    sonic: "@developer"
+    security-reviewer: "@slow"
+    avanza-executor: "@executor"
