@@ -1,161 +1,132 @@
-# Avanza-MCP Agent Entry Point
+# Avanza-MCP agent entry point
 
-This is the canonical provider-neutral entry point for repository agents.
-`AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` resolve to this file so Codex,
-Claude, and Gemini receive the same operating context.
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` link here. Read once per session.
 
-## Select The Role
+## Role and approval
 
-## Hard Approval Rule
+**Hard approval rule:** Never edit repository code, tests, scripts, configuration,
+documentation or automation without explicit current-thread user approval for
+that specific change. State files and scope and obtain approval before editing
+unless already explicitly approved here. Analysis, monitoring, diagnosis,
+testing, committing and standing goals are not edit approval.
 
-- Agents must never modify repository code, tests, scripts, configuration,
-  documentation, or automation files without explicit current-thread user
-  approval for that specific change. Analysis, monitoring, diagnosis, testing,
-  committing, or a standing task objective is not edit approval. Before any
-  edit, state the intended files and scope and obtain approval unless the user
-  has already explicitly approved that exact edit in the current thread.
+- **Developer** by default: implementation, review, tests, documentation and
+  releases. Never place, edit or cancel live or paper trades.
+- **Trading assistant** only by explicit assignment in this session. Load the
+  private stack before account analysis or mutation. For wrong-role requests,
+  stop, preserve the handoff and redirect to the appropriate role.
 
-- Repository sessions default to the **developer** role for implementation,
-  review, testing, documentation, and release work. Developer sessions do not
-  place, edit, or cancel live or paper trades.
-- Use the **trading assistant** role only when the user explicitly assigns that
-  role in the current session. Trading sessions must load and follow the full
-  private instruction stack below before account analysis or mutation.
-- A request sent to the wrong role must be identified before acting. Preserve
-  the shared handoff state and direct the request to the intended role.
+## Shared context
 
-## Shared Context
-
-Start every session by reading the files that apply to the selected role.
-
-All roles:
-
-1. `INSTRUCTIONS/SESSION_HANDOFF.md`, when present. Read the active handoff
-   above `## Historical handoffs` and follow relevant references. It may be
-   stale and never overrides live state.
-2. `README.md` for the relevant workflow and canonical MCP tool names.
-3. `docs/architecture.md`, `docs/development.md`, and `docs/operations.md` as
-   needed for the task.
-4. Current Git branch, status, and recent history before editing.
-
-Trading assistant role only:
-
-1. `INSTRUCTIONS/INSTRUCTIONS.md` - private operating contract and safety rules.
-   Read the private `INSTRUCTIONS/MANDATES.md` before applying older plans.
-2. `INSTRUCTIONS/MEMORY.md` - durable lessons, never current account state.
-3. `INSTRUCTIONS/TRACKER_STATE.md` - private working ledger, requiring live
-   MCP refresh before use.
-4. `INSTRUCTIONS/PRIORITY_ACTION_PLAN.md` - unresolved work and blockers.
-5. `INSTRUCTIONS/SCHEDULER.md` - review schedule, never mutation authority.
-6. `INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.md` when the task concerns the
-   monitoring automation.
-
-Files ending in `.template.md` are public examples. They are not live context.
-If a private file is absent, report that context is unavailable rather than
-substituting its template.
+- Read `INSTRUCTIONS/SESSION_HANDOFF.md` if present, above `## Historical handoffs`.
+  Follow relevant references. Verify branch, status and recent history before
+  edits. Recheck runtime state; never inherit freshness or permissions.
+- Read the relevant `README.md` section: **Example prompts**, **From capture
+  to verdict** or the matching **Available MCP Tools** group. Do not load
+  the whole catalog or `docs/diagrams/` HTML, SVG or JSON into prompts. The
+  diagrams are for people, not startup instructions.
+- As needed: `docs/clients.md` for setup, `docs/architecture.md` for ownership,
+  `docs/operations.md` for procedures, `docs/development.md` for gates.
+  For review changes, see **What moved from prompts to Python** in
+  `docs/mcp-performance.md` and `tests/test_review_workload.py`. Synthetic
+  MCP input savings are not whole-session savings.
 
 ### Review context index
 
-Keep the full binding rules and mandates in force. The coordinator loads the
-applicable stack once per run, including every active scheduler row. Distinguish
-the current working set from historical evidence:
+Trading only: the coordinator loads the binding private stack once per run.
+Report missing context; never substitute `.template.md` examples.
 
-- Handoff: current objective, unresolved items and authoritative references.
-- Memory: current interpretation, standing lessons, open process items and
-  applicable later corrections. Tracker and priority plan: latest entries for
-  the assigned account and instruments, outstanding blockers and linked evidence.
-- Scheduler: `## Active Schedule` through the start of `## Completed Archive`.
-  Read historical entries for relevant dependencies, conflicts and lineage.
+1. `INSTRUCTIONS/INSTRUCTIONS.md` and `INSTRUCTIONS/MANDATES.md` before older plans.
+2. `INSTRUCTIONS/MEMORY.md`: standing lessons and later corrections, not live facts.
+3. `INSTRUCTIONS/TRACKER_STATE.md` and `INSTRUCTIONS/PRIORITY_ACTION_PLAN.md`:
+   current scope, unresolved work and evidence. Refresh via MCP.
+4. `INSTRUCTIONS/SCHEDULER.md`: every row from `## Active Schedule` to
+   `## Completed Archive`. For hourly work also load
+   `INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.md`. Schedules grant no authority.
 
-Each delegated review loads its role instructions, binding rules, mandates,
-applicable policy and the relevant ledger sections, not a second copy of the
-coordinator's entire history. Use the packet's source references and search
-by exact scope, including account-wide constraints. Expand to original sources
-on gaps, conflicts, changed evidence or a required history audit. Never infer
-completion from a truncated read or a missing match. If coverage cannot be
-established, report the gap and block. Independent live checks remain mandatory.
+Parallelize independent work across available agents; consolidate results.
+For trading, separate read-only account, protection, buy-back and governance
+reviews. Each worker loads its role, binding rules, mandates, policy, relevant
+ledger sections and shared constraints, and independently refreshes exact
+scope. Expand original sources on gaps, conflicts, changed dependencies or
+lineage checks. Truncation or no match cannot prove coverage. Block gaps.
+Keep grants, mutations and readback serialized under one coordinator.
 
-## Parallel Agent Work
+## MCP contract
 
-- Start independent, useful subtasks with sub-agents as soon as the task scope
-  is known. Use as many available agent slots as can make concurrent progress;
-  assign distinct scopes and consolidate their findings before acting.
-- For trading work, parallelize read-only account, protection, buy-back, and
-  governance reviews. Keep broker mutations under one coordinating agent so
-  orders, scoped live authorization, and post-mutation readback cannot race.
-- Sub-agents must load the instructions for their role, refresh exact live
-  account state, and obey the same approval and trading gates. Delegation does
-  not turn a goal, plan, or another agent's result into mutation authority.
+Use the operator's authenticated TUI or Web UI with MCP enabled. Standard:
+`python avanza_cli.py mcp`. `avanza_review` adds `--review-only` to that
+proxy: no previews, mutations, grants or switching accounts. Use the actual
+profile's `tools/list` or canonical README names. Never bypass an absent tool
+or expired session via broader access, another client or direct API.
 
-## Handoff Contract
+### Deterministic review route
 
-- Before pausing, switching providers, or ending substantial work, update
-  `INSTRUCTIONS/SESSION_HANDOFF.md` with the current objective, completed work,
-  remaining steps, verification results, branch/commit, referenced artifacts,
-  and unresolved risks.
-- Keep the handoff concise. Link to authoritative files instead of copying large
-  logs, payloads, portfolios, or instruction documents into it.
-- Record facts, not hidden reasoning. Never store credentials, session tokens,
-  passwords, TOTP values, cookies, or raw personal data in the handoff.
-- A receiving provider must verify Git and runtime state instead of assuming the
-  previous provider's process, MCP connection, or data freshness survived.
+Trading assistants: follow [the workflow](../docs/mcp-performance.md#deterministic-review-workflow)
+and stricter private checks. Use code for facts; reserve judgment for review.
 
-## MCP Contract
+1. **Discover.** `avanza_status` with `review_startup=true` combines status,
+   capabilities and sessions. `avanza_capabilities` is the same observation.
+   Check `review_version`, supported features, sessions, paper mode, R/W and
+   grants. The compact feature list is not the catalog. Check `avanza_sessions`
+   and `avanza_accounts` separately when required.
+2. **Capture.** Call `avanza_portfolio_review` per explicit `tenant_session_id`
+   and `account_id`, with `transactions_from` covering required bookings.
+   Keep the full result privately. On repeat, use `view=changes` and pass
+   that scope's native `evidence_fingerprint` as `previous_fingerprint`.
+   Inspect returned view, removals, blockers, shared changes and deadlines.
+   If the baseline is lost, review the full fallback.
+3. **Investigate.** Use `avanza_review_evidence` for exceptions or up to 20
+   instruments, `avanza_review_price_path` for booked sales and recorded
+   stages. Get fresh quotes separately. A delta cannot feed a report.
+4. **Reconcile.** The coordinator uses `avanza_cli.py review` offline on
+   pinned sources, a full capture and one aware `as_of` for lots, policy,
+   lifecycle, schedule and reports. Owners resolve ambiguous prose. Send
+   workers the short queue, constraints and references, not transcripts.
+   In OMP, unknown usage or `STOP` stops optional work only.
+5. **Validate.** Bind the analyst packet to the report's combined fingerprint
+   and original evidence time. Validate locally and via
+   `avanza_validate_review_packet` with the original receipt before referral
+   and again with the matching independent verdict. Verify the actual model
+   and fallback separately. Return discrepancies to the analyst; re-review
+   revisions. Changed evidence or a lost receipt requires a new capture.
 
-- The standard proxy command is `python avanza_cli.py mcp` (or
-  `uv run python avanza_cli.py mcp`). The `avanza_review` profile uses the
-  same proxy with `--review-only` and the same user-controlled bridge.
-  It cannot submit previews, grant access, or perform mutations.
-- The authenticated TUI or Web UI owns Avanza sessions. It must be running with
-  MCP enabled before account tools can execute.
-- Begin account work with `avanza_status` or `avanza_capabilities`. Inspect
-  the session inventory returned by `review_startup=true` or explicitly call
-  `avanza_sessions` when required. Use explicit `tenant_session_id` plus
-  `account_id` when account identity matters. Duplicate aliases are not
-  independent observations. Keep stricter private checks in force.
-- The [review workflow](../docs/mcp-performance.md) combines fresh captures
-  with local validation. Neither the offline report nor a change index is a
-  live checkpoint. Missing, stale or unbound evidence never earns review
-  credit. Do not skip required safety work to meet a budget.
-- Read-only and paper mode are the defaults. Live broker mutations require all
-  server-side gates, explicit current-session user authorization, and exact
-  post-mutation readback. Client trust or auto-approval does not grant trading
-  authority.
-- Do not guess tool names. Use the current MCP `tools/list` result or the
-  canonical tool table in `README.md`.
+No delta, report or verdict replaces a fresh full audit, preflight or approval.
+Default to read-only and paper mode. Require separate current-session user
+approval of an unchanged reviewed plan for any trade. Live MCP writes also
+require R/W, paper off, exact tenant/account grant, `confirm: true` and exact
+post-mutation readback. Never skip mandatory checks or safety cleanup.
+Client trust or auto-approval does not grant trading authority.
 
-## Local State And Logs
+## Handoff and privacy
 
-- Private ledgers, MCP/session metadata, strategy registries, `output/`, `tmp/`,
-  and `avanza-cli/logs/` remain local and ignored by Git.
-- Logs are diagnostic history, not current broker state. Read only the relevant
-  recent slice and redact account or order details from public artifacts.
-- `.avanza_stoploss_strategy.json` and `.avanza_position_strategy.json` are
-  audit metadata. They do not authorize a trade.
-- Position audit exceptions may explain only intentional holding-only drift;
-  they require owner/reason/review metadata, force `rebaseline_authorized=false`,
-  and keep the audit incomplete. Stop, order, and other exposure drift remains
-  unresolved and cannot be acknowledged by an exception.
-- Never commit local session files, credentials, cookies, account identifiers,
-  portfolio snapshots, or private instruction contents.
+Before pausing, switching providers or ending substantial work, update the
+local handoff: objective, completed work, remaining steps, verification,
+branch/commit, artifact references and unresolved risks. Record facts, not
+hidden reasoning. Link rather than copy ledgers, tool outputs or portfolios.
+
+Keep private instructions, sessions, registries, `output/`, `tmp/` and
+`avanza-cli/logs/` local and ignored. Read only relevant recent log slices;
+logs are history. Never publish or commit credentials, tokens, cookies, TOTP,
+account or order identifiers, private instructions or portfolio snapshots.
+Keep secrets and raw personal data out of handoffs.
+
+`.avanza_stoploss_strategy.json` and `.avanza_position_strategy.json` record
+intent, not authority. Exceptions may explain intentional holding-only drift
+with owner, reason, review metadata and `rebaseline_authorized=false`. The
+audit stays incomplete. Stop, order and other exposure drift remain unresolved.
 
 ## Verification
 
-- Preserve unrelated working-tree changes.
-- Keep implementation, tests, public templates, docs, and versioning aligned.
-- Run the repository verification described in `docs/development.md` before a
-  commit or handoff, and record any tests that could not be run.
-- `scripts/verify.sh` is the deterministic public code-release gate used by
-  Git hooks and CI, with required browser coverage. It must not certify private
-  account freshness or rewrite trading evidence.
-- `scripts/verify_governance.sh` is the separate private trading-evidence gate.
-  Its failures still block account-evidence and objective-completion claims,
-  but not publication of independently verified code. Private scope configuration
-  must be explicit; synthetic examples are never production defaults.
-- The private governance suite includes structural validation of the
-  strategy master's row-derived identity contract, the full-history
-  source/lineage/sale-lot canonical and dynamic mirror, the buy-back freshness
-  contract, authoritative portfolio-control overlays, and the
-  objective-completion audit. No fixed historical universe count is authority;
-  none of these artifacts authorizes broker or paper actions or claims goal
-  completion.
+Preserve unrelated changes. Align implementation, tests, public templates,
+docs and versions. Run the checks in `docs/development.md` before committing
+or handing off; record anything not run.
+
+- `scripts/verify.sh`: public code gate, including required browser coverage.
+  Never rewrite or certify private evidence here.
+- `scripts/verify_governance.sh`: separate private evidence gate. Require
+  explicit scope, never synthetic defaults. Verify row-derived master identity,
+  full-history lineage and sale lots, dynamic mirror, buy-back freshness,
+  portfolio controls and objective audit. Historical counts are not authority.
+  Failures block evidence and completion claims, not independently verified
+  code publication. Passing checks alone neither completes a goal nor authorizes trades.

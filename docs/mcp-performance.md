@@ -4,6 +4,168 @@ Broker/provider request cost, local reconciliation and LLM response cost are
 separate. Smaller JSON byte counts are not model-token counts or guaranteed
 billing savings.
 
+## Review improvement milestones
+
+**86.38% fewer MCP input tokens in a two-screen benchmark**: 533,746 before,
+72,705 after. This compares the original catalog and response format with
+the review profile and deterministic screening. It is not a measurement of
+total session tokens, model output or the bill.
+
+| Milestone | What changed | What still has to happen |
+|---|---|---|
+| Project routing · `8586d8d` | Removed automatic advisors and completion probes. Neon analyzes; Carbon reviews an explicit, bounded packet. | Verify the actual reviewer and any fallback. A 25-request soft budget does not count as a verdict. |
+| MCP profile · `8586d8d` | Added the read-only profile, compact JSON, scoped responses and an exception index. | Refresh the underlying sources. A smaller response does not imply a smaller broker query. |
+| Review core · `366dd18` | Combined startup and account reconciliation. Compare per-instrument fingerprints and validate exact proposal revisions. | Keep blockers visible. Missing receipts need fresh evidence; a change list is not a full audit. |
+| Evidence · `366dd18` | Check recorded price stages, bookings, mandate scope, deadlines and order lifecycle against dated sources. | Owners must resolve ambiguous mandates. The model still owns judgment, not the calculator. |
+| Reports and usage · `366dd18` | Render six private artifacts from one record; flag duplicate observations and stop optional work when usage is unknown or over budget. | Complete mandatory reviews, independent checks and readbacks even when optional work stops. |
+
+The first profile at `8586d8d` exposed **19 of 92 tools**. In the same
+revision, its serialized definitions were 16,174 bytes versus 78,536 for
+the standard catalog (**79.4% smaller**). The later review core added three
+tools to both profiles. This earlier result compares **bytes**, not tokens.
+It is not a multiplier for the end-to-end screening comparison below.
+
+### Agent context footprint
+
+The [shared entry point](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#deterministic-review-route)
+now routes agents to the relevant instructions, not the full catalog, diagram
+exports or unrelated history. The [OMP rules](../.omp/RULES.md) and role
+prompts refer to that workflow. Counting each source file once with the
+offline Gemini 4 tokenizer, compared with `366dd18`:
+
+| Instruction text | Before | After | Reduction |
+|---|---:|---:|---:|
+| Shared entry point and OMP rules | 2,843 | 2,278 | 19.87% |
+| Analyst, advisor and executor prompts | 920 | 722 | 21.52% |
+| **Five distinct files** | **3,763** | **3,000** | **20.28%** |
+
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` point to the same file. Do not
+count it three times. The role files are `.omp/agents/slow.md`, `advisor.md`
+and `avanza-executor.md`. These are source sizes, including front matter,
+not the number of times a client sends or caches them. They are **not**
+included in the MCP comparison and their percentages cannot be added to it.
+
+### What moved from prompts to Python
+
+[Open the interactive before/after comparison](diagrams/review-shift.html)
+or [view the static diagram](diagrams/review-shift.svg). Each row contains
+two comparisons. Read each from left to right: the former manual step, the
+new code, then the responsibility that remains. The dashed boxes describe
+work a reviewer no longer has to repeat, not deleted APIs.
+
+All **10 proposed tasks** have code support. This counts responsibilities,
+not time, model calls or complete automation. The original implementation
+already had scoped audits, market data, order controls and specialized
+artifact validators. The change connects these capabilities and makes
+recurring checks explicit:
+
+| Task | Earlier review work | What the code now does | What it cannot decide |
+|---|---|---|---|
+| Startup | Compare separate capability and session reads | [Project one status observation](../avanza_mcp/core/portfolio_review.py) | Which accounts the owner intended |
+| Inventory | Join audit, booking and order outputs | [Reconcile inventory and later fill allocations](../avanza_mcp/review_inventory.py) | Whether the exposure is desirable |
+| Changes | Reread every position | [Queue differences, removals and unresolved items](../avanza_mcp/review_delta.py) | Whether a changed thesis warrants action |
+| Mandates | Find applicable instructions in prose | [Resolve typed scope, conflicts and supersession](../avanza_mcp/review_policy.py) | Meaning of ambiguous instructions |
+| Price paths | Reconstruct crossings from individual bars | [Compare recorded stages with completed sessions](../avanza_mcp/review_path.py) | Which threshold to choose |
+| Schedule | Compare deadlines across sources and time zones | [Evaluate bound windows at one instant](../avanza_mcp/review_policy.py) | What happened between observations |
+| Lifecycle | Reconstruct state from scattered events | [Order supplied events and check cumulative fills](../avanza_mcp/review_lifecycle.py) | Missing or ambiguous broker outcomes |
+| Review packet | Compare revisions and evidence manually | [Check scope, lineage, expiry and verdict binding](../avanza_mcp/review_packet.py) | Soundness of the proposal or reviewer identity |
+| Reports | Copy totals and findings between formats | [Render six files from one record](../avanza_mcp/review_io.py) | Whether governance requirements are met |
+| Usage | Investigate repeated work after the fact | [Attribute OMP counters, flag repeats and limit optional work](../avanza_mcp/review_usage.py) | Whether a mandatory check can be skipped. It cannot. |
+
+Four MCP tools expose the new review path: `avanza_review_evidence`,
+`avanza_portfolio_review`, `avanza_review_price_path` and
+`avanza_validate_review_packet`. The `review` CLI processes private inputs
+offline. Neither path replaces a financial decision, independent challenge,
+separate owner approval or broker-side verification.
+
+### Combined screening benchmark
+
+Two independent runs of a 50-instrument synthetic account represent a clean
+case and a case with holding drift, changed or missing stops, a stop error
+and a failed order. Each starts once, receives a full screen and repeats
+against the **same** state. The second case tests persistent issues, not
+new trades between screens. The figures below sum both cases.
+
+| Input counted | Original `5a940b3` | Review `366dd18` | Reduction |
+|---|---:|---:|---:|
+| Tool definitions, once per case | 37,226 | 9,196 | 75.30% |
+| Startup and first account screen | 252,998 | 59,452 | 76.50% |
+| Repeat without startup | 243,522 | 4,057 | 98.33% |
+| **Total** | **533,746** | **72,705** | **86.38%** |
+
+The clean case went from 266,081 to 35,237 tokens; the case with issues
+went from 267,665 to 37,468. The combined saving is **461,041 tokens**:
+`100 × (1 − sum(after) / sum(before))`. More first screens and fewer
+repeats will reduce this percentage.
+
+**Method.** Use the synthetic setup and drift cases from
+[`test_review_workload.py`](../tests/test_review_workload.py) and the
+serializer from each revision. Count compact `{"tools":[...]}` once for
+each case (original 91-tool catalog vs the 22-tool review subset of the
+95-tool catalog at `366dd18`), not on every model request. Count the
+newline-joined MCP `content[0].text` values using `omp toks FILE --json`,
+encoding `gemini4`. Do not count structured copies twice. Timings and
+generated IDs can change counts slightly.
+
+- Original: the fixture's eight calls on the first screen. Reuse just the
+  five account results for the same-state repeat, excluding `avanza_status`,
+  `avanza_capabilities` and `avanza_sessions`.
+- Review: profile-scoped `avanza_status` with `review_startup: true` and
+  `avanza_portfolio_review`, then a fresh `view: "changes"` using its
+  fingerprint. The clean repeat returned no books; the other retained four.
+  The initial synthetic broker reads fell from eight to five. Holdings,
+  protection quantities and classifications, campaign and audit status,
+  active stop identities and failed order/stop findings were compared.
+
+### Why the earlier screen-only result differs
+
+The original acceptance test used the **already minified** eight-call
+baseline for every screen and excluded tool definitions. Its offline token
+measurements were:
+
+| Result text only | Baseline | Full review | Repeat review |
+|---|---:|---:|---:|
+| Clean | 90,432 | 29,672 | 907 |
+| Persistent issues | 90,916 | 29,662 | 3,146 |
+
+That is **67.28%** less for fresh screens and **97.77%** less for repeats,
+or **82.52%** across those four screens (362,696 → 63,387). Fresh screening
+alone beat the 50% target. This is a different baseline, not an additional
+saving to apply to the combined result.
+
+To repeat the screen-only measurement with Bash, `uv`, OMP and `jq`,
+keep the synthetic text in a fresh temporary directory. The test checks
+coverage and relative byte sizes; the loop measures tokens.
+
+```bash
+samples="$(mktemp -d)"
+uv run --locked --extra dev --group dev python -m pytest -q -s \
+  tests/test_review_workload.py --basetemp="$samples/run"
+for file in "$samples"/run/test_screening*[0-9]/*.txt; do
+  printf '%s: ' "$file"
+  omp toks "$file" --json | jq '.encodings[] | select(.name == "gemini4") | .tokens'
+done
+```
+
+This does not recreate the old transport. The two-revision comparison above
+also needs the earlier serializer and catalog, and excludes duplicate startup
+from the original repeat.
+
+### Measuring a whole review
+
+No matched post-change trading session was available for these milestones.
+Catalog text is not necessarily the prompt a client sends. The benchmark
+excludes user prompts, other tools, instructions, prior conversation,
+analysis, independent review, output and cache effects. Neither serialized
+bytes nor a historical share of advisor spend can be added to a token ratio.
+
+For a real comparison, match the account universe, booking window, number
+of screens, exceptions, required checks and verdicts. Include the coordinator
+and all workers once per run. Use [review usage](#review-usage-and-duplicate-work)
+to compare uncached input, cache reads and writes, and output separately;
+apply the same ratio to their totals. Report estimated cost separately.
+Reject comparisons that omit required evidence, failures or safety checks.
+
 ## Deterministic review workflow
 
 This is a screening and validation path, not a way to execute a plan, bypass

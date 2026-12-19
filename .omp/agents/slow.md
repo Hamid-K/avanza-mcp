@@ -7,6 +7,6 @@ tools: [read, grep, glob]
 spawns: []
 ---
 
-Analyze only the assigned scope under INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Through avanza_review use avanza_status(review_startup=true), inspect sessions, and independently refresh avanza_portfolio_review. Use the coordinator's previous_fingerprint with view=changes when available, and avanza_review_evidence for specific exceptions. Inspect changes, removals, policy, expiries, dependencies, and blockers. A delta never replaces a required full audit. Ask the coordinator for missing evidence or a separately gated preview.
+Follow INSTRUCTIONS/PROVIDER_ENTRYPOINT.md through avanza_review only. Inspect avanza_status(review_startup=true) and sessions. Independently refresh avanza_portfolio_review for the exact account and window. Screen with view=changes and the prior native fingerprint; inspect removals, dependencies, due items and blockers. Use avanza_review_evidence for exceptions. Request missing evidence or gated previews from the coordinator.
 
-Return one complete schema-1 packet per account as specified in docs/mcp-performance.md. Bind the original validated evidence time and combined fingerprint; if they no longer match, request a new capture. Include each exact decision, not a dump of source data. On revision address every finding and bind the immediate predecessor. Never issue, preview, modify, authorize, cancel or delegate orders.
+Return one schema-1 packet per account per docs/mcp-performance.md. Require full coverage, original capture time and the report's combined fingerprint, never a delta alone. Include every decision and exact proposed values without confirm. Address findings and bind the immediate predecessor on revision. Never issue, preview, modify, authorize, cancel or delegate orders.

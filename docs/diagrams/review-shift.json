@@ -1,0 +1,1059 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Avanza review · 10 tasks before and after",
+    "locale": "en",
+    "feedback_links": false,
+    "quality_profile": "showcase",
+    "output": ".archify/workflow-review-shift-20261219-003806/review-shift.html",
+    "repository": {
+      "url": "https://github.com/Hamid-K/avanza-mcp.git",
+      "revision": "366dd188ca6b5a16ff7215e104d6158bd1cd043d",
+      "link_mode": "local-only",
+      "base_revision": "5a940b3ba133ef17fe872139a504d7a1081691fa"
+    },
+    "legend": {
+      "mode": "auto",
+      "entries": {
+        "external": {
+          "label": "Earlier manual work"
+        },
+        "backend": {
+          "label": "Python"
+        },
+        "security": {
+          "label": "Judgment or control"
+        }
+      }
+    },
+    "views": [
+      {
+        "id": "area1",
+        "label": "Capture",
+        "focus": [
+          "old-startup",
+          "code-startup",
+          "keep-startup",
+          "old-inventory",
+          "code-inventory",
+          "keep-inventory"
+        ],
+        "note": "Previously distinct calls still exist. The new path reduces eight initial calls to two, retaining source checks."
+      },
+      {
+        "id": "area2",
+        "label": "Changes and rules",
+        "focus": [
+          "old-delta",
+          "code-delta",
+          "keep-delta",
+          "old-mandate",
+          "code-mandate",
+          "keep-mandate"
+        ],
+        "note": "Exact scope and dependencies reduce repeat work, without treating unchanged records as authority."
+      },
+      {
+        "id": "area3",
+        "label": "Prices and time",
+        "focus": [
+          "old-price",
+          "code-price",
+          "keep-price",
+          "old-schedule",
+          "code-schedule",
+          "keep-schedule"
+        ],
+        "note": "Existing stages and deadlines are checked, not chosen. Missing observations stay missing."
+      },
+      {
+        "id": "area4",
+        "label": "Events and decisions",
+        "focus": [
+          "old-events",
+          "code-events",
+          "keep-events",
+          "old-packet",
+          "code-packet",
+          "keep-packet"
+        ],
+        "note": "Submitted evidence can be validated. Judgment, identity, permission and native readback remain separate."
+      },
+      {
+        "id": "area5",
+        "label": "Outputs and cost",
+        "focus": [
+          "old-reports",
+          "code-reports",
+          "keep-reports",
+          "old-budget",
+          "code-budget",
+          "keep-budget"
+        ],
+        "note": "A generated report is not an approval. Usage limits never cancel safety checks."
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "observe",
+      "label": "Startup and inventory · 8 MCP calls to 2 on the first screen"
+    },
+    {
+      "id": "focus",
+      "label": "Change detection and mandates · 5 calls to 1 on repeat · 86.38% fewer MCP tokens across both synthetic cycles"
+    },
+    {
+      "id": "compute",
+      "label": "Evaluate market history and deadlines"
+    },
+    {
+      "id": "prove",
+      "label": "Check events and challenge the proposal"
+    },
+    {
+      "id": "publish",
+      "label": "Reports and budgets · required checks continue when optional work stops"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "old-startup",
+      "lane": "observe",
+      "col": 0,
+      "type": "external",
+      "label": "Repeat discovery",
+      "sublabel": "Separate calls",
+      "explanation": "The original contract asked the worker to inspect runtime health, capabilities and sessions. Status and capabilities already called the same implementation. The benchmark includes both to reproduce the earlier call pattern; they never counted as independent checks.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 78,
+          "end_line": 91
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1603,
+          "end_line": 1610
+        },
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 14,
+          "end_line": 26
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-startup",
+      "lane": "observe",
+      "col": 1,
+      "type": "backend",
+      "label": "One startup",
+      "sublabel": "Mode, grants, scopes",
+      "explanation": "review_startup=true projects the session inventory and actual bridge flags in one observation. The review allowlist is separate: workers discover 22 of 95 tools rather than the old 91-tool default. More restrictive private instructions still apply.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 28,
+          "end_line": 51
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1672,
+          "end_line": 1678
+        },
+        {
+          "path": "avanza_mcp/mcp/server.py",
+          "line": 28,
+          "end_line": 45
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-startup",
+      "lane": "observe",
+      "col": 2,
+      "type": "security",
+      "label": "Verify scope",
+      "sublabel": "No inferred account",
+      "explanation": "The coordinator must inspect the real bridge, select only authorized accounts and identify an exact tenant/account pair. A catalog, saved profile or selected account cannot prove currency or permission.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 103,
+          "end_line": 125
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 15
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-inventory",
+      "lane": "observe",
+      "col": 3,
+      "type": "external",
+      "label": "Join results",
+      "sublabel": "8 source reads",
+      "explanation": "Existing code already audited holdings, stops and regular orders. Workers still combined separate status, account, booking, position, order and stop results. Those eight MCP calls made eight synthetic source reads, not eight distinct types of evidence.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1298,
+          "end_line": 1326
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2335,
+          "end_line": 2349
+        },
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 46,
+          "end_line": 57
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-inventory",
+      "lane": "observe",
+      "col": 4,
+      "type": "backend",
+      "label": "One inventory",
+      "sublabel": "2 calls · 5 reads",
+      "explanation": "The status call plus avanza_portfolio_review refresh overview, trades, positions, stops and orders. Python checks current inventory against pinned history and unique allocations. The fixture compares identities, protection and failed rows, not just output length.",
+      "sources": [
+        {
+          "path": "tests/test_review_workload.py",
+          "line": 21,
+          "end_line": 65
+        },
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 137,
+          "end_line": 165
+        },
+        {
+          "path": "avanza_mcp/review_inventory.py",
+          "line": 84,
+          "end_line": 138
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-inventory",
+      "lane": "observe",
+      "col": 5,
+      "type": "security",
+      "label": "Judge exposure",
+      "sublabel": "Target and intent",
+      "explanation": "The analyst assesses economic exposure and risk against the approved target. A reconciled booking is not a good investment by definition. A conditional order does not restore sold shares.",
+      "sources": [
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 42,
+          "end_line": 58
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 3,
+          "end_line": 5
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-delta",
+      "lane": "focus",
+      "col": 0,
+      "type": "external",
+      "label": "Rescan all rows",
+      "sublabel": "Manual comparison",
+      "explanation": "Compact or instrument-filtered audits already existed. Monitoring instructions asked for only material changes while still requiring fresh facts. Choosing which rows changed across captures was additional work.",
+      "sources": [
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 20,
+          "end_line": 53
+        },
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 21,
+          "end_line": 28
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-delta",
+      "lane": "focus",
+      "col": 1,
+      "type": "backend",
+      "label": "Delta queue",
+      "sublabel": "5 calls become 1",
+      "explanation": "A repeat can send view=changes and a prior fingerprint. Recheck all sources, keep removals and changed common constraints, and return due or blocked items even when unchanged. The two fixtures return zero and four rows. The comparison excludes startup on repeat.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_delta.py",
+          "line": 47,
+          "end_line": 79
+        },
+        {
+          "path": "avanza_mcp/review_delta.py",
+          "line": 84,
+          "end_line": 109
+        },
+        {
+          "path": "tests/test_review_workload.py",
+          "line": 64,
+          "end_line": 78
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-delta",
+      "lane": "focus",
+      "col": 2,
+      "type": "security",
+      "label": "Reopen gaps",
+      "sublabel": "Full audit if due",
+      "explanation": "The coordinator follows flagged dependencies and removes no mandatory checks. An evicted comparison returns full data; a valid empty delta still cannot certify a checkpoint.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 108,
+          "end_line": 122
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 15
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-mandate",
+      "lane": "focus",
+      "col": 3,
+      "type": "external",
+      "label": "Re-read all prose",
+      "sublabel": "Find active rules",
+      "explanation": "Prior instructions directed agents to historical Markdown, standing rules and account-specific ledgers. Existing governance scripts checked selected records, not the meaning of arbitrary owner prose.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 29,
+          "end_line": 52
+        },
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 13,
+          "end_line": 16
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 3,
+          "end_line": 14
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-mandate",
+      "lane": "focus",
+      "col": 4,
+      "type": "backend",
+      "label": "Mandate index",
+      "sublabel": "Scope + supersession",
+      "explanation": "review_policy indexes global, account and instrument obligations. It examines effective time, expiry, lineage, missing source bindings and conflicts. The report verifies pinned hashes; a cycle is not resolved by accepting the latest line.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_policy.py",
+          "line": 195,
+          "end_line": 225
+        },
+        {
+          "path": "avanza_mcp/review_policy.py",
+          "line": 259,
+          "end_line": 301
+        },
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 80,
+          "end_line": 96
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-mandate",
+      "lane": "focus",
+      "col": 5,
+      "type": "security",
+      "label": "Owner resolves",
+      "sublabel": "Ambiguous intent",
+      "explanation": "The owner must verify the mapping from free text to typed rules. Missing policy is not permission. Neither a hash nor an LLM can silently choose between conflicting instructions.",
+      "sources": [
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 80,
+          "end_line": 96
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 3,
+          "end_line": 14
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-price",
+      "lane": "compute",
+      "col": 0,
+      "type": "external",
+      "label": "Scan bars by eye",
+      "sublabel": "Rebuild sale path",
+      "explanation": "Bar retrieval and specialized buy-back artifact checks already existed. A reviewer still had to connect a particular posted sale with the chart, recorded stages and evidence of later fills.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1804,
+          "end_line": 1812
+        },
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 77,
+          "end_line": 90
+        },
+        {
+          "path": "scripts/verify_governance.sh",
+          "line": 30,
+          "end_line": 38
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-price",
+      "lane": "compute",
+      "col": 1,
+      "type": "backend",
+      "label": "Price paths",
+      "sublabel": "Crossing + rebound",
+      "explanation": "avanza_review_price_path checks completed sessions, sale-relative lows, recorded levels and later rebounds. Unverified currency, adjustment, chronology or missing bars block a conclusion. The current US daily calendar covers 2026. A review alarm is not a proposed order.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 85,
+          "end_line": 134
+        },
+        {
+          "path": "avanza_mcp/review_path.py",
+          "line": 269,
+          "end_line": 327
+        },
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 34,
+          "end_line": 44
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-price",
+      "lane": "compute",
+      "col": 2,
+      "type": "security",
+      "label": "Interpret risk",
+      "sublabel": "No level invented",
+      "explanation": "The analyst decides what a crossing means and whether the thesis still holds. Models may not claim an intraday ordering from daily data; the engine does not pick order terms.",
+      "sources": [
+        {
+          "path": ".omp/RULES.md",
+          "line": 3,
+          "end_line": 9
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 16,
+          "end_line": 39
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-schedule",
+      "lane": "compute",
+      "col": 3,
+      "type": "external",
+      "label": "Compare clocks",
+      "sublabel": "Check due windows",
+      "explanation": "A scheduler ledger and coverage validators already existed. Workers were instructed to check elapsed deadlines and actual coverage; a due time did not itself refresh evidence.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 20,
+          "end_line": 25
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 222,
+          "end_line": 233
+        },
+        {
+          "path": "scripts/verify_governance.sh",
+          "line": 30,
+          "end_line": 43
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-schedule",
+      "lane": "compute",
+      "col": 4,
+      "type": "backend",
+      "label": "One review clock",
+      "sublabel": "Due, late, expired",
+      "explanation": "One timezone-aware as_of drives typed windows, expiry and unresolved rows. Missing bindings and past deadlines remain visible. This evaluator does not schedule background jobs, renew evidence or monitor continuously.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_policy.py",
+          "line": 171,
+          "end_line": 194
+        },
+        {
+          "path": "avanza_mcp/review_policy.py",
+          "line": 259,
+          "end_line": 301
+        },
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 94,
+          "end_line": 103
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-schedule",
+      "lane": "compute",
+      "col": 5,
+      "type": "security",
+      "label": "Verify events",
+      "sublabel": "Refresh when due",
+      "explanation": "The operator supplies the current ledgers and actual observations. Workers still verify material events and missed windows. A report cannot certify unseen time between invocations.",
+      "sources": [
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 222,
+          "end_line": 254
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 54,
+          "end_line": 76
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-events",
+      "lane": "prove",
+      "col": 0,
+      "type": "external",
+      "label": "Rebuild state",
+      "sublabel": "Match fills by hand",
+      "explanation": "Orders, history and post-fill controls were already available. Prompt instructions distinguished a submission, acceptance, partial fill, cancellation and rejection, including failures without a broker ID.",
+      "sources": [
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 234,
+          "end_line": 247
+        },
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 20,
+          "end_line": 25
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 3086,
+          "end_line": 3114
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-events",
+      "lane": "prove",
+      "col": 1,
+      "type": "backend",
+      "label": "Replay events",
+      "sublabel": "Preserve partials",
+      "explanation": "The lifecycle reducer orders supplied events, checks intent identities, quantities and legal transitions, and preserves partial fills. Conflicting histories, unknown outcomes and missing readbacks produce explicit issues. It does not collect every event automatically.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_lifecycle.py",
+          "line": 45,
+          "end_line": 109
+        },
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 123,
+          "end_line": 141
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-events",
+      "lane": "prove",
+      "col": 2,
+      "type": "security",
+      "label": "Read back",
+      "sublabel": "Halt on uncertainty",
+      "explanation": "Native broker state remains authoritative. Never assume that acceptance equals a fill, or that a missing failure row means success. Stop the sequence on an ambiguous or partial result.",
+      "sources": [
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 12,
+          "end_line": 16
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 234,
+          "end_line": 247
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-packet",
+      "lane": "prove",
+      "col": 3,
+      "type": "external",
+      "label": "Compare versions",
+      "sublabel": "Check the proposal",
+      "explanation": "Reviewers had instructions and separate tool checks. A prose handoff still left them to establish that they were reading the same proposal, values, evidence and decision scope.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 54,
+          "end_line": 65
+        },
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 41,
+          "end_line": 45
+        },
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 158,
+          "end_line": 175
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-packet",
+      "lane": "prove",
+      "col": 4,
+      "type": "backend",
+      "label": "Packet validator",
+      "sublabel": "Receipt + revision",
+      "explanation": "Check exact decisions, predecessor, evidence time and fingerprint. avanza_validate_review_packet rechecks fresh native evidence against the remembered receipt. The verdict binds the packet digest. Malformed, stale or mismatched content cannot pass.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2416,
+          "end_line": 2440
+        },
+        {
+          "path": "avanza_mcp/review_packet.py",
+          "line": 257,
+          "end_line": 295
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 15
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-packet",
+      "lane": "prove",
+      "col": 5,
+      "type": "security",
+      "label": "Independent view",
+      "sublabel": "Carbon + owner",
+      "explanation": "Neon still decides. Carbon independently challenges each complete revision; report the actual model and fallback. Verify the reviewer outside the packet. Only the user may separately authorize an unchanged plan.",
+      "sources": [
+        {
+          "path": ".omp/RULES.md",
+          "line": 3,
+          "end_line": 17
+        },
+        {
+          "path": ".omp/agents/advisor.md",
+          "line": 10,
+          "end_line": 12
+        },
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 10,
+          "end_line": 14
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-reports",
+      "lane": "publish",
+      "col": 0,
+      "type": "external",
+      "label": "Assemble tables",
+      "sublabel": "Copy review totals",
+      "explanation": "Specialized report and validation scripts predate these changes. Preparing a coherent operator summary and connecting account, schedule and coverage information still required joining their results.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 162,
+          "end_line": 175
+        },
+        {
+          "path": "INSTRUCTIONS/AUTOMATION_HOURLY_MONITORING.template.md",
+          "line": 69,
+          "end_line": 71
+        },
+        {
+          "path": "scripts/verify_governance.sh",
+          "line": 30,
+          "end_line": 48
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-reports",
+      "lane": "publish",
+      "col": 1,
+      "type": "backend",
+      "label": "Render once",
+      "sublabel": "6 files · 1 digest",
+      "explanation": "The offline review command emits review.json, review.md, operator.json, coverage.json, scheduler.json and governance.json from one scoped record. Reports are private and do not overwrite prior output. A blocked review can render successfully.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_io.py",
+          "line": 124,
+          "end_line": 165
+        },
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 187,
+          "end_line": 204
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-reports",
+      "lane": "publish",
+      "col": 2,
+      "type": "security",
+      "label": "Explain findings",
+      "sublabel": "Separate clearance",
+      "explanation": "The analyst supplies rationale and open questions. The owner checks evidence and separate governance requirements. Creating six files cannot certify current broker coverage or an objective.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 142,
+          "end_line": 161
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 42,
+          "end_line": 58
+        }
+      ],
+      "change": "unchanged"
+    },
+    {
+      "id": "old-budget",
+      "lane": "publish",
+      "col": 3,
+      "type": "external",
+      "label": "Count by hand",
+      "sublabel": "Find repeated work",
+      "explanation": "Operational logs provided diagnostics, not a standardized review-level usage budget. A manual investigation had to distinguish optional repetition from independent refresh and mandatory readback. Historical spend is not a token measurement.",
+      "sources": [
+        {
+          "path": "docs/operations.md",
+          "line": 1105,
+          "end_line": 1115
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 54,
+          "end_line": 66
+        }
+      ],
+      "change": "removed"
+    },
+    {
+      "id": "code-budget",
+      "lane": "publish",
+      "col": 4,
+      "type": "backend",
+      "label": "Usage counters",
+      "sublabel": "Warn or stop extras",
+      "explanation": "Read an explicit OMP session and time interval, attribute counters, flag repeated scoped observations and check optional-work budgets. Unknown, stale or unpriced usage halts optional work. Project routing disables passive advisor and completion probes; those are configuration changes, not additional code coverage.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_usage.py",
+          "line": 34,
+          "end_line": 61
+        },
+        {
+          "path": "avanza_mcp/review_usage.py",
+          "line": 217,
+          "end_line": 256
+        },
+        {
+          "path": ".omp/config.yml",
+          "line": 46,
+          "end_line": 61
+        }
+      ],
+      "change": "added"
+    },
+    {
+      "id": "keep-budget",
+      "lane": "publish",
+      "col": 5,
+      "type": "security",
+      "label": "Keep safeguards",
+      "sublabel": "No skipped checks",
+      "explanation": "A budget cannot waive independent review, required native checks, safety cleanup or post-action readback. Use equivalent real review cycles for a whole-session comparison.",
+      "sources": [
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 17
+        },
+        {
+          "path": ".omp/agents/advisor.md",
+          "line": 10,
+          "end_line": 12
+        }
+      ],
+      "change": "unchanged"
+    }
+  ],
+  "edges": [
+    {
+      "id": "old-startup-code-startup",
+      "from": "old-startup",
+      "to": "code-startup",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-startup-keep-startup",
+      "from": "code-startup",
+      "to": "keep-startup",
+      "variant": "default"
+    },
+    {
+      "id": "old-inventory-code-inventory",
+      "from": "old-inventory",
+      "to": "code-inventory",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-inventory-keep-inventory",
+      "from": "code-inventory",
+      "to": "keep-inventory",
+      "variant": "default"
+    },
+    {
+      "id": "old-delta-code-delta",
+      "from": "old-delta",
+      "to": "code-delta",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-delta-keep-delta",
+      "from": "code-delta",
+      "to": "keep-delta",
+      "variant": "default"
+    },
+    {
+      "id": "old-mandate-code-mandate",
+      "from": "old-mandate",
+      "to": "code-mandate",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-mandate-keep-mandate",
+      "from": "code-mandate",
+      "to": "keep-mandate",
+      "variant": "default"
+    },
+    {
+      "id": "old-price-code-price",
+      "from": "old-price",
+      "to": "code-price",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-price-keep-price",
+      "from": "code-price",
+      "to": "keep-price",
+      "variant": "default"
+    },
+    {
+      "id": "old-schedule-code-schedule",
+      "from": "old-schedule",
+      "to": "code-schedule",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-schedule-keep-schedule",
+      "from": "code-schedule",
+      "to": "keep-schedule",
+      "variant": "default"
+    },
+    {
+      "id": "old-events-code-events",
+      "from": "old-events",
+      "to": "code-events",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-events-keep-events",
+      "from": "code-events",
+      "to": "keep-events",
+      "variant": "default"
+    },
+    {
+      "id": "old-packet-code-packet",
+      "from": "old-packet",
+      "to": "code-packet",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-packet-keep-packet",
+      "from": "code-packet",
+      "to": "keep-packet",
+      "variant": "default"
+    },
+    {
+      "id": "old-reports-code-reports",
+      "from": "old-reports",
+      "to": "code-reports",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-reports-keep-reports",
+      "from": "code-reports",
+      "to": "keep-reports",
+      "variant": "default"
+    },
+    {
+      "id": "old-budget-code-budget",
+      "from": "old-budget",
+      "to": "code-budget",
+      "variant": "emphasis"
+    },
+    {
+      "id": "code-budget-keep-budget",
+      "from": "code-budget",
+      "to": "keep-budget",
+      "variant": "default"
+    }
+  ],
+  "phases": [
+    {
+      "id": "before0",
+      "label": "Before · prompt",
+      "fromCol": 0,
+      "toCol": 0,
+      "variant": "default"
+    },
+    {
+      "id": "after0",
+      "label": "Now · Python",
+      "fromCol": 1,
+      "toCol": 1,
+      "variant": "emphasis"
+    },
+    {
+      "id": "keep0",
+      "label": "Still required",
+      "fromCol": 2,
+      "toCol": 2,
+      "variant": "security"
+    },
+    {
+      "id": "before1",
+      "label": "Before · prompt",
+      "fromCol": 3,
+      "toCol": 3,
+      "variant": "default"
+    },
+    {
+      "id": "after1",
+      "label": "Now · Python",
+      "fromCol": 4,
+      "toCol": 4,
+      "variant": "emphasis"
+    },
+    {
+      "id": "keep1",
+      "label": "Still required",
+      "fromCol": 5,
+      "toCol": 5,
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "10 of 10 areas gained code support",
+      "items": [
+        "Each row shows two handoffs: before → Python → still required.",
+        "Removed means a manual step was superseded, not that the old API disappeared."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "86.38% fewer MCP input tokens",
+      "items": [
+        "533,746 → 72,705 across two synthetic 50-book cases.",
+        "One catalog, initial screen and repeat per case. Not whole-session billing."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Judgment stays independent",
+      "items": [
+        "Four new review tools plus the offline command support the workflow.",
+        "No automatic approval, authorization, execution or continuous monitoring."
+      ]
+    }
+  ]
+}

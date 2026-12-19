@@ -5,11 +5,11 @@ handoff is intentionally ignored by Git because it may contain private runtime
 context. Do not put credentials, tokens, cookies, TOTP values, or unnecessary
 personal/account data in it.
 
-## Session
+## Active handoff
 
 - Updated at: `YYYY-MM-DD HH:MM TZ`
-- Updated by: `Codex | Claude | Gemini | human`
-- Role: `developer | trading assistant | analysis`
+- Updated by: `OMP | Codex | Claude | Gemini | human`
+- Role: `developer | trading assistant`
 - Branch/commit: `branch @ commit`
 
 ## Objective
@@ -46,6 +46,11 @@ refresh live state before account conclusions or mutations.
 ## Artifacts And Logs
 
 - Link only the files or compact log ranges needed to continue.
+- For a review, reference the private full capture, report and packet
+  revision, actual reviewer/fallback, unresolved blockers and next check.
+  Do not paste payloads or treat a receipt, verdict or prior approval as
+  current. Follow the [review route](PROVIDER_ENTRYPOINT.md#deterministic-review-route)
+  from a fresh status and scoped read.
 
 ## Decisions, Risks, And Blockers
 

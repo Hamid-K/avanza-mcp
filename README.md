@@ -1,828 +1,406 @@
-
 # Avanza-MCP
 
+Monitor an Avanza portfolio, reconcile orders and stop-losses, and review changes from a **local web app, terminal UI, CLI or MCP client**. The authenticated UI owns the Avanza sessions. Agents can inspect the same accounts through a local proxy without receiving your login credentials.
+
+[Quick start](#quick-start) · [Workflow map](#how-a-review-works) · [Connect an agent](#mcp-server-registration--run) · [Example prompts](#example-prompts) · [95 MCP tools](#available-mcp-tools) · [Safety](#safety) · [Development](#development)
+
 > [!WARNING]
-> This is an experimental project. Use it at your own risk.
->
-> Always start in **read-only** mode and **paper trading** mode first. Do not enable live write/trading until you have validated behavior end-to-end in paper mode.
->
-> Notes below explain what paper trading mode is for and how to use it safely.
+> Experimental software using an unofficial API. Start with **paper mode on** and **MCP writes off**. The standard MCP profile can still change local paper state. For analysis without even order previews, use `--review-only`. A confirmed direct CLI order goes to Avanza, not the UI's paper ledger.
 
-Single-script CLI + Textual TUI for Avanza portfolio monitoring, regular buy/sell orders, stop-loss management, MCP integration, and paper trading.
+## Quick start
 
-Provider-neutral agent context starts at `INSTRUCTIONS/PROVIDER_ENTRYPOINT.md`.
-The root `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` files are symbolic links to
-that single source, so Codex, Claude Code, and Gemini CLI receive the same
-repository rules. Cross-client work is handed off through the ignored local
-`INSTRUCTIONS/SESSION_HANDOFF.md`; see [LLM Client Interoperability](docs/clients.md).
-
-Trading-assistant context lives in:
-
-- `INSTRUCTIONS/INSTRUCTIONS.md`: standing operating rules and safety constraints.
-- `INSTRUCTIONS/MEMORY.md`: timestamped lessons, mistakes, strategy updates, and checklist changes. This is historical context, not live portfolio state.
-- `INSTRUCTIONS/WARMUP.md`: prompt for starting a fresh Codex trading session with the right context.
-- [Strategy Governance](docs/strategy-governance.md): adopted agent-review
-  policy for economic exposure, campaign floors, recovery and lifecycle checks,
-  with an explicit backlog of controls not yet implemented in software.
-
-The local `GOAL-PROMPT.md` and `INSTRUCTIONS/WARMUP.md` are identical,
-copy/paste-ready prompts. They contain private account scope and must not be
-published or committed. Updating these prompts does not update an already-set
-Codex goal, enable trading, or implement the documented machine-control backlog.
-
-The `INSTRUCTIONS/` folder is kept visible in git, but its private contents are ignored and should remain local-only.
-
-For trading analysis, always refresh live Avanza MCP data. Do not treat markdown memory as current holdings, orders, prices, account IDs, or stop-loss IDs.
-
-Credentials are prompted at runtime:
-
-- username: visible prompt, unless passed with `--username`
-- password: masked
-- current TOTP code: masked
-
-Alternatively, pass `--onepassword-item ITEM` and optional `--onepassword-vault VAULT` to read the Avanza username, password, and current TOTP code through the 1Password CLI (`op`). The TUI has a matching `Login with 1Password` path. The tool does not store these secrets; `op` will ask you to authorize access through the local 1Password app.
-
-The current TOTP code is passed to `avanza-api` as `totpToken`, which is the field name expected by the installed library version.
-
-**TUI Demo:**
-
-<img width="2935" height="1507" alt="TUI" src="https://github.com/user-attachments/assets/c905313c-d719-4c42-b546-78d116cfda2d" />
-
-
-
-## Quick Start
+From the repository root, use Python 3.11+ and [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```bash
-# 1. Install uv (once), then dependencies
-curl -LsSf https://astral.sh/uv/install.sh | sh
-uv sync
-
-# 2a. Run the terminal UI ...
-uv run python avanza_cli.py tui
-
-# 2b. ... or the browser UI (pair once with the terminal token, then
-#     remember this browser and sign in to saved Avanza profiles)
+uv sync --locked
+uv run python avanza_cli.py --version
 uv run python avanza_cli.py web
-
-# 2c. ... or scriptable console commands
-uv run python avanza_cli.py accounts
-uv run python avanza_cli.py portfolio summary
 ```
 
-Log in with your Avanza username, password, and current TOTP code (or via
-the 1Password CLI). **Paper trading mode is on by default** — order and
-stop-loss tickets go to a local paper ledger until you explicitly switch to
-live mode. The TUI and Web UI are mutually exclusive: run one at a time.
+1. Open the local page at `127.0.0.1:8787` if it did not open automatically. Pair the browser with the token printed in the terminal. Keep it private.
+2. Sign in to Avanza using the runtime prompts or 1Password. Browser pairing and broker login are separate.
+3. Check the selected login and account. Start by comparing the holdings and open orders with Avanza. Keep **Paper** on. No agent or model subscription is required for the UI.
 
-To expose the MCP tools to an agent: log in (TUI or Web), enable the MCP
-toggle, then register `python avanza_cli.py mcp` in your MCP client — see
-"MCP Server Registration & Run" below.
+Prefer another interface? Run **one UI at a time** per checkout. Direct account commands sign in separately; the offline report command never signs in.
 
-## Setup
+| Goal | Command | What it uses |
+|---|---|---|
+| Terminal workspace | `uv run python avanza_cli.py tui` | Interactive session, paper trading, optional MCP |
+| Browser without auto-open | `uv run python avanza_cli.py web --port 9000 --no-browser` | Loopback web app on another port |
+| One-off holdings summary | `uv run python avanza_cli.py portfolio summary` | Direct Avanza read |
+| Connect a read-only reviewer | `uv run python avanza_cli.py mcp --review-only` | Stdio, launched by the client against the running UI |
+| Inspect the offline report options | `uv run python avanza_cli.py review --help` | Local evidence, no broker session |
 
-```bash
-uv sync --dev
-chmod +x scripts/verify.sh .githooks/pre-commit .githooks/pre-push
-git config core.hooksPath .githooks
+## How a review works
+
+**Follow the green path from the request to the evidence.** The analyst proposes a plan, an independent reviewer challenges it, and the owner decides whether to authorize anything. A read-only review ends with a report.
+
+[![Avanza workflow from user prompt through role selection, MCP profiles, fresh evidence, independent review, separate owner approval and exact readback](docs/diagrams/avanza.svg)](docs/diagrams/avanza.html)
+
+[Interactive operating map](docs/diagrams/avanza.html) · [Full-size SVG](docs/diagrams/avanza.svg) · [Editable Archify source](docs/diagrams/avanza.json)
+
+Open the HTML locally in a browser. On GitHub, download the file first. Select a step and choose **Explain** for example prompts, rules, source locations and exact tool names by access profile. The map covers all 95 tools; the 22 review tools are a subset, not an additional server login.
+
+### What moved from prompts to Python
+
+The original system already audited positions and stops. Reviewers still had to join several outputs, identify changes, compare revisions and assemble reports. Python now supports **10 recurring review tasks**. The model still interprets risk and proposes decisions. The owner resolves unclear instructions and controls authorization.
+
+| Synthetic workload | Earlier workflow | Review workflow |
+|---|---:|---:|
+| MCP calls for startup and the first screen | 8 | 2 |
+| Source reads on the first screen | 8 | 5 |
+| MCP calls for a repeat without startup | 5 | 1 |
+| Combined MCP input tokens, both cases | 533,746 | 72,705 |
+
+**86.38% fewer MCP input tokens** across two synthetic 50-instrument cases, each with one catalog, a first screen and a repeat. One case was clean; the other retained four instruments requiring attention. This is not a measured reduction in whole-session tokens or billing.
+
+[Before/after diagram](docs/diagrams/review-shift.html) · [Milestones, method and limitations](docs/mcp-performance.md#review-improvement-milestones) · [Editable source](docs/diagrams/review-shift.json)
+
+<details>
+<summary>Compare all ten tasks: earlier manual work → Python check → remaining judgment</summary>
+
+![Five paired rows comparing startup and inventory, changes and mandates, price paths and schedules, execution state and packet review, reports and usage budgets](docs/diagrams/review-shift.svg)
+
+The dashed boxes mark manual steps the workflow replaces, not removed APIs or optional safety checks. [Open the image at full size](docs/diagrams/review-shift.svg).
+
+</details>
+
+## MCP server registration & run
+
+1. Start **Web or TUI**, log in and enable **MCP**. Keep the UI running. Check that R/W is off and paper mode is on.
+2. Register the local stdio proxy. [OMP](docs/clients.md#omp) already defines both profiles in [`.omp/mcp.json`](.omp/mcp.json). For [Codex](docs/clients.md#codex), [Claude Code](docs/clients.md#claude-code) or [Gemini CLI](docs/clients.md#gemini-cli), use the client-specific instructions and substitute the absolute checkout path:
+
+   ```bash
+   uv run --project /ABSOLUTE/PATH/TO/avanza-mcp \
+     python /ABSOLUTE/PATH/TO/avanza-mcp/avanza_cli.py mcp --review-only
+   ```
+
+3. Reload the client. Check `tools/list`, then call `avanza_status` with `{"review_startup":true}`. Inspect the sessions, active account, grants, mode, `mcp_contract_revision` and `review_version`. The compact status lists review features, **not** the full tool catalog. `avanza_capabilities` observes the same state.
+4. Verify the intended login and account. Call `avanza_sessions` and `avanza_accounts` when required. Use explicit `tenant_session_id` **and** `account_id` on scoped requests. Never guess from UI selection or reuse identifiers from another login. Paper `session_id` groups ledger activity; it is not the tenant ID.
+
+The proxy forwards calls to the UI's token-protected localhost bridge. It cannot authenticate to Avanza on its own. Remote-only HTTP clients cannot register this stdio command directly. A newly installed proxy does not upgrade a running UI: if `review_version: 1` or a required capability is missing, ask the operator to reload the UI and recheck the actual state. Do not bypass MCP.
+
+| Profile | Who uses it | Boundary |
+|---|---|---|
+| `avanza_review` · `mcp --review-only` | Analyst and independent advisor | 22 allowlisted reads. Rejects previews, writes, grants, account switching and credential management before forwarding. |
+| `avanza_cli` · `mcp` | Standard client; separately authorized execution worker | All 95 tools. Availability is not permission. Live calls still need every [safety check](#safety). |
+
+<details>
+<summary>First read: example MCP tool names and arguments</summary>
+
+These are tool calls, not shell commands. Start with discovery and use only a verified scope. The identifiers and booking date below are synthetic.
+
+```json
+{
+  "name": "avanza_status",
+  "arguments": {"review_startup": true}
+}
 ```
 
-If `uv` is not installed yet, install it first:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+```json
+{
+  "name": "avanza_portfolio_review",
+  "arguments": {
+    "tenant_session_id": "demo-tenant",
+    "account_id": "demo-account",
+    "transactions_from": "2026-03-05",
+    "view": "full"
+  }
+}
 ```
 
-Command examples below can be run either inside an activated environment or by prefixing with `uv run`.
-For example: `uv run python avanza_cli.py tui`.
+Check `sources`, `book_count`, `returned_count`, `blockers` and per-instrument findings. A missing booking window, unknown identity or incomplete response blocks an all-clear. Keep the receipt and full result private.
 
-Run the public code-release gate:
+</details>
 
-```bash
-uv run --extra dev scripts/verify.sh
-```
+### Example prompts
 
-This gate requires deterministic tests and browser coverage without reading or
-regenerating private trading records. Git hooks and CI use the same code gate.
-Account freshness and objective-completion claims require the separate private
-gate, with explicit local account configuration:
+**Developer session** — the default role, with no trading authority:
 
-```bash
-uv run --extra dev scripts/verify_governance.sh
-```
+> Explain how repeat reviews handle expired evidence. Cite the implementation and tests. Do not edit files or access accounts.
 
-See [Private Governance Verification](docs/development.md#private-governance-verification)
-for configuration and scope. The public example is synthetic, not a production
-fallback. Private audit failures remain trading-evidence blockers; code
-publication does not grant trade authority or renew stale evidence.
+**Read-only trading session** — only with the required private context installed:
 
-The private gate validates the review artifacts. The instrument strategy master derives its current instrument
-and exact account-position counts from row identities, binds them with SHA-256
-identity digests, and requires matching objective, factor, and portfolio-control
-scope. No historical instrument or position count is completion authority.
-Buy-back governance has two separate evidence
-layers: the archived daily ledger remains a fixed historical snapshot, while
-the latest dated live-coverage artifact is rebuilt from the current dynamic
-universe and has no fixed candidate count. The live validator derives account,
-one-share, low-exposure, full-exit, state, and percentage-coverage totals from
-its rows and rejects copied percentage vectors across different instruments.
-It also checks
-the authoritative factor, pending-order, capital-displacement, and
-risk-governance overlays and ensures the objective-completion audit remains
-explicitly open while live and forward evidence are missing. It also checks
-the 12-measure forward KPI coverage audit and refuses to infer current returns,
-benchmark results, drawdown, participation, or lifecycle outcomes from stale
-or mixed-session snapshots. Generated portfolio artifacts are analysis
-context, not broker instructions. Every
-strategy-master account row also carries exact tenant/account/orderbook scope.
-The clean-sheet, factor, pending-order, displacement, risk, and live
-reconciliation overlays are checked for the same scope and authority flags.
-They also carry explicit `STAMPED_ANALYSIS_SNAPSHOT` freshness metadata and
-cannot claim current live state or authorize action without a new exact scoped
-refresh.
-Every current buy-back row carries an explicit protection classification,
-coverage state, low-exposure decision, and exact next gate. Unsupported stages
-remain `PERCENTAGE_NOT_SET`; an ordinary broker BUY row is not promoted into a
-ladder. The fixed historical ledger still carries explicit promotion and
-rejection/hold evidence and is never presented as current coverage.
-Transaction history is audited independently: historical summary coverage,
-manual sold slices, raw-source availability, and same-day BUY attribution are
-kept separate, with missing recent/raw evidence failing closed.
-The latest ignored `PORTFOLIO_FULL_HISTORY_CANONICAL_*` and
-`PORTFOLIO_FULL_DYNAMIC_GOVERNANCE_MIRROR_*` artifacts additionally preserve
-every current source identity, effective lineage, immutable sale lot, recovery
-allocation, terminal closure, and official-close reachability row. Their
-validator checks current raw-boundary parity and rejects omissions, duplicate
-or mutated transaction identities, over-allocation, mixed attributed/unattributed
-sources, stale terminal decisions, and rebounds that conceal an unserved
-crossing. These files are audit evidence only and never authorize an order.
-The scheduler ledger is separately checked for its declared review queue,
-non-terminal check windows, and explicit active/archive gaps.
-Catalyst coverage separately prevents estimated dates or stale scanner labels
-from being treated as verified issuer publication.
+> Act as my trading assistant for this session. Review only the account scope I supplied privately. Verify the login, safety flags and booking window. Report changed holdings, failed orders, protection gaps, stale evidence and the next check. Do not authorize, preview, place or change orders, including paper orders.
+
+**Repeat review** — after a full capture:
+
+> Refresh the same scope using the previous fingerprint. Show changes, removals and unresolved items, including shared cash or deadline changes. If the prior evidence is unavailable, obtain a full capture. Return a report only.
+
+The [provider entry point](INSTRUCTIONS/PROVIDER_ENTRYPOINT.md) is shared by `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`. The active handoff and private rulebook, mandates, memory, tracker, priority plan and scheduler are local. Missing private files block the relevant work; [templates](INSTRUCTIONS/WARMUP.template.md) are examples, not current instructions or account state. Never paste passwords, TOTP codes, cookies or access tokens into a prompt.
+
+### From capture to verdict
+
+1. **Capture.** Ask `avanza_portfolio_review` for the exact tenant, account and `transactions_from` date covering all required bookings. It refreshes buying power, bookings, positions, stops and orders. Reads are sequential, not atomic. Keep the original full response privately.
+2. **Screen.** For another pass, send `view: "changes"` and the previous `evidence_fingerprint` as `previous_fingerprint`. Fresh reads still occur. Missing indexes return full data. Inspect removed instruments, shared constraints and blockers. Use `avanza_review_evidence` for focused exceptions and `avanza_review_price_path` for previously recorded stages, not invented thresholds.
+3. **Reconcile.** The offline command joins a full capture with dated policy, bookings, lifecycle events and source references. A delta alone cannot produce a complete report. A successfully rendered report may still say `BLOCKED`.
+4. **Review.** The analyst returns one versioned packet per account. Validate it locally and with `avanza_validate_review_packet` before referral and again with the matching verdict. Changed terms go back to the analyst for a new revision and independent review. A digest does not prove reviewer identity.
+5. **Stop or hand back.** Report missing evidence, the reviewed proposal or a no-action decision. No verdict grants trading authority. Full-account governance checks, execution preflight and post-action readback remain separate.
+
+[Review inputs and complete examples](docs/mcp-performance.md#deterministic-review-workflow) · [Packet and verdict fields](docs/mcp-performance.md#versioned-analyst-packet-and-verdict) · [Strategy governance](docs/strategy-governance.md)
+
+### Project roles and cost limits
+
+| Project role | Configured model | Responsibility |
+|---|---|---|
+| Coordinator | Neon medium | Scope and route work. Relay facts and reviewed plans without changing terms. |
+| `slow` | Neon high | Make financial judgments and calculate all proposed parameters. Never execute. |
+| `advisor` | Carbon high | Independently refresh evidence and check every value. Return `APPROVE`, `REVISE` or `BLOCKED`. |
+| `avanza-executor` | Hydrogen low | Act only on a separately approved, unchanged plan. Stop on discrepancies and verify each result. |
+| Developer | Astra 6.3 | Only this model may edit code, tests, configuration, docs or prompts, with current-thread approval for that change. |
+
+These are [project settings](.omp/config.yml), not global defaults. Verify the actual model and report any reviewer fallback. Automatic advisors and progress probes are off; `/advisor off` does not disable explicit independent review. The advisor's 25-request soft budget is not approval by timeout. Missing or stale usage data stops **optional** work only. See [project rules](.omp/RULES.md) and [usage accounting](docs/mcp-performance.md#review-usage-and-duplicate-work).
 
 ## Commands
 
-Console commands print human-readable Rich tables and summaries, not raw API payloads.
-
-Show running app version:
+Run from the checkout. The direct console prints human-readable summaries and prompts for login when needed. `--onepassword-item ITEM` and optional `--onepassword-vault VAULT` use the local `op` CLI on supported commands.
 
 ```bash
-python avanza_cli.py --version
+uv run python avanza_cli.py accounts
+uv run python avanza_cli.py portfolio positions
+uv run python avanza_cli.py search-stock "VOLV B"
+uv run python avanza_cli.py transactions list --all --max-elements 5000
+uv run python avanza_cli.py orders list
+uv run python avanza_cli.py stoploss list
 ```
 
-Launch the browser trading console (see the Web UI section):
+To inspect a ticket without submitting it, start with `uv run python avanza_cli.py orders set --help` or `uv run python avanza_cli.py stoploss set --help`. **Direct CLI `--confirm` can submit a real change**. See [regular orders](docs/operations.md#regular-orders), [stop-loss previews](docs/operations.md#stop-loss) and [transaction filters](docs/operations.md#transactions-history).
+
+### Offline reports
+
+With a [private input manifest](docs/mcp-performance.md#offline-report-and-evidence) prepared under `output/`:
 
 ```bash
-python avanza_cli.py web
+uv run python avanza_cli.py review --input output/run.json
+uv run python avanza_cli.py review --input output/run.json --output-dir output/run-review
 ```
 
-Show account overview:
+The first command prints an operator summary. The second requires a **new** directory and writes `review.json`, `review.md`, `coverage.json`, `scheduler.json`, `governance.json` and `operator.json` with a common digest. Supply `--stats-db` only with a matching `usage` request. The command does not log in, trade, publish evidence or update standing instructions.
 
-```bash
-python avanza_cli.py accounts
-```
+### Textual TUI
 
-Show portfolio summary:
+Run `uv run python avanza_cli.py tui`. **Login extra account** adds a tenant; confirm the selected account before using a ticket. **Review Only** validates a request without creating an order. The holdings and order panes refresh periodically; a delayed quote is not proof of tradability. **Reload TUI** restarts the process. Set `AVANZA_UPDATE_CHECK_ENABLED=0` to disable the release check.
 
-```bash
-python avanza_cli.py portfolio summary
-```
+<details>
+<summary>Terminal workspace screenshot</summary>
 
-Show detailed portfolio positions:
+![Terminal workspace with portfolio, orders and stop-loss tickets](https://github.com/user-attachments/assets/c905313c-d719-4c42-b546-78d116cfda2d)
 
-```bash
-python avanza_cli.py portfolio positions
-```
+</details>
 
-Show transaction history (executed orders by default):
+### Web UI
 
-```bash
-python avanza_cli.py transactions list
-```
+The [web console](docs/web.md) includes portfolio and performance views, tickets, a paper workspace, research candidates and the MCP activity log. **Remember this browser** restores local web access for up to 30 days, not broker credentials or live authorization. Use **Forget Browser** to revoke remembered access. [Pairing and security](docs/web.md#security-model) · [Account controls](docs/web.md#account-scoped-mcp-live-authorization)
 
-Pull broader history:
+### Asset preview
 
-```bash
-python avanza_cli.py transactions list --all --max-elements 5000
-```
-
-Search for a stock/order book:
-
-```bash
-python avanza_cli.py search-stock "VOLV B"
-```
-
-List active stop-loss orders:
-
-```bash
-python avanza_cli.py stoploss list
-```
-
-Dry-run a trailing/gliding sell stop-loss:
-
-```bash
-python avanza_cli.py stoploss set \
-  --account-id ACCOUNT_ID \
-  --order-book-id ORDER_BOOK_ID \
-  --trigger-type follow-upwards \
-  --trigger-value 5 \
-  --trigger-value-type % \
-  --order-type sell \
-  --order-price 1 \
-  --order-price-type % \
-  --volume 10
-```
-
-Place the order for real by adding `--confirm` after reviewing the dry-run output.
-If `--valid-until` is omitted, `avanza_cli` automatically uses the longest currently allowed date (today + 90 days).
-If `--order-valid-days` is omitted, `avanza_cli` uses the current Avanza-safe default (`1`).
-Dry-run/preview now shows both trigger validity and derived triggered-order expiry (`if triggered today`).
-For live non-SEK/foreign instruments, `order_valid_days > 1` is blocked to prevent Avanza `Ogiltigt giltighetsdatum` trigger failures.
-
-Delete a stop-loss order dry-run:
-
-```bash
-python avanza_cli.py stoploss delete \
-  --account-id ACCOUNT_ID \
-  --stop-loss-id STOP_LOSS_ID
-```
-
-Delete for real by adding `--confirm`.
-
-List open regular orders:
-
-```bash
-python avanza_cli.py orders list
-```
-
-Dry-run a regular buy/sell order:
-
-```bash
-python avanza_cli.py orders set \
-  --account-id ACCOUNT_ID \
-  --order-book-id ORDER_BOOK_ID \
-  --order-type buy \
-  --price 100 \
-  --valid-until 2026-05-28 \
-  --volume 10 \
-  --condition normal
-```
-
-Delete an order dry-run:
-
-```bash
-python avanza_cli.py orders delete \
-  --account-id ACCOUNT_ID \
-  --order-id ORDER_ID
-```
-
-## Textual TUI
-
-Run the terminal UI from the same script:
-
-```bash
-python avanza_cli.py tui
-```
-
-The TUI masks password and TOTP inputs, clears those fields after a successful login, and hides the login screen. You can also enter a 1Password item name/ID and optional vault, then use `Login with 1Password` to let the local `op` CLI fetch username, password, and TOTP after your 1Password approval. Use `Review Only` first to validate and log an order request without creating a paper or live order.
-
-Use the `Reload TUI` top-button to hard-restart `python avanza_cli.py tui` with the same arguments and load latest code changes without manually quitting/relaunching.
-The bottom status bar includes an automatic GitHub update checker indicator; when a newer release exists, it flashes a warning status.
-Controls: `AVANZA_UPDATE_CHECK_ENABLED=0` disables checks, `AVANZA_GITHUB_REPO=owner/repo` overrides source.
-
-After login, the largest account by total value is selected by default. The top panel groups account metrics into colored cards, keeps action buttons together, and shows a live clock plus a weekday OMXS open/close countdown. The P/L metric cycles through `1D P/L`, `1W P/L`, `1M P/L`, `1Y P/L`, `Since Start P/L`, and `Total P/L`, with SEK and % values colored separately. The main table shows the selected account's stocks with day movement, profit state, a distinct header row, and a real-time quote indicator: green dot for real-time, yellow dot for delayed or unresolved status. The order ticket searches as you type by stock name, ticker, or ISIN, so it supports opening new positions as well as trading current holdings. The lower table shows stop-losses and open orders for the selected account, with trigger and price values labeled as `SEK` or `%`; its cancel column opens a guarded cancellation ticket. Buy/sell side cells are color-coded green/red. Click any table column header to sort by that column; click the same header again to reverse the order. Drag the horizontal divider between tables, the vertical divider beside Active Trades, or the left edge of the order/stop-loss ticket to resize panes. Position and order state refreshes live every 5 seconds.
-
-Multi-session mode: use **Login extra account** to add more authenticated Avanza sessions without leaving TUI. The session selector lets you switch tenant context quickly; account drop-down and all tables follow the selected session. Background refresh keeps inactive tenant/account snapshots warm without visibly switching the active TUI context.
-
-## Web UI
-
-Run the browser-based trading console from the same script:
-
-```bash
-python avanza_cli.py web            # 127.0.0.1:8787, opens the browser
-python avanza_cli.py web --port 9000 --no-browser
-```
-
-The Web UI has feature parity with the TUI — portfolio with live 5-second
-updates, order and stop-loss tickets (dry-run → review → typed `PLACE`),
-guarded cancellations, multi-tenant session switching with re-auth, MCP
-bridge management (bridge/R-W/live-authorization controls, token and proxy
-command, streaming tool log), a dedicated Paper trading workspace,
-TradingView lists, source-ranked research candidates, performance charting,
-orders/transactions history, and a full-page configured stop-loss view
-beside the compact dashboard stop-loss pane.
-When using 1Password CLI login, the Web UI can remember browser-local
-profiles containing only the 1Password item name, optional vault, and display
-label, so future primary or extra-session logins can pull credentials from
-1Password without retyping the item name. `All Saved` is the default saved
-profile choice: one click signs in each saved profile sequentially and reports
-individual successes or failures. Individual profile login and single-session
-re-authentication remain available; adding profiles does not switch an already
-selected account.
-The dashboard keeps view and trade actions in a second top-toolbar row;
-Activity and MCP Live logs sit below the Performance and Asset preview charts,
-have a bounded, resizable height, and scroll independently. Charts have visible
-resize controls and a maximize/restore view. Layout sizes are remembered locally.
-It binds `127.0.0.1` only. Pair a new browser with the startup access token;
-`Remember this browser` keeps web access for 30 days across server restarts
-without another terminal-token prompt. `Forget Browser` revokes that trust.
-Only token hashes are persisted in ignored owner-only local storage; Avanza
-credentials and live trading authorization are not restored by browser trust.
-Web access also retains cookie sessions, CSRF headers, and a strict CSP with
-SRI-pinned CDN assets and limited external embedding. See `docs/web.md` for the full security model,
-endpoint table, and smoke checklist.
-
-The Web UI and the TUI are mutually exclusive: one at a time per checkout
-(enforced via `.avanza_ui.lock`). Both manage the same MCP bridge contract,
-so `python avanza_cli.py mcp` works identically against either.
-
-### Asset Preview
-
-`Asset preview` is a read-only view of the selected instrument: native Avanza
-OHLC prices, available date markers, an event timeline, and optional
-TradingView embedding. The TradingView symbol and full-chart links open the
-corresponding pages when an exchange-qualified symbol is available. A
-TradingView-only symbol can use the embedded view without a verified Avanza
-mapping; the preview does not guess an order book from a matching ticker.
-
-The local chart uses Avanza prices, while the optional widget uses
-TradingView's own provider data. Public event dates are best effort and retain
-their confirmed or estimated status. Future events stay on a separate timeline,
-not invented future price bars. Empty or partial coverage does not prove that
-an instrument has no events. Optional private markers require explicit valid
-account/tenant scope and show exact-account executed BUY/SELL and posted
-dividend-payment dates, plus available absolute stop levels. Percent-only
-trailing triggers are not converted into invented absolute prices.
-
-Price change is neither account P&L nor dividend-inclusive total return. The
-preview and `avanza_instrument_chart_bundle` do not place, edit, or cancel
-live or paper orders. See [Asset preview and chart bundles](docs/operations.md#asset-preview-and-chart-bundles)
-for inputs, coverage, and scope rules.
-
-Paid TradingView plans do not change widget data entitlements, and widgets
-do not inherit private custom Pine indicators or saved personal layouts.
-Use the full-chart link for the separate TradingView site experience. See
-TradingView's [data FAQ](https://www.tradingview.com/widget-docs/faq/data/)
-and [widget FAQ](https://www.tradingview.com/widget-docs/faq/general/).
-
-## MCP Server Registration & Run
-
-This project exposes MCP through `python avanza_cli.py mcp` (stdio transport).
-
-`python avanza_cli.py mcp --review-only` exposes a smaller, read-only catalog
-on the same UI-owned bridge. The project [OMP setup](docs/clients.md#omp)
-uses this profile for analysis and independent review. It rejects even
-dry-run mutation tools. See [compact review evidence](docs/mcp-performance.md#review-evidence)
-for fresh scoped reads without full ledger payloads.
-
-For a private report from saved evidence, run `uv run python avanza_cli.py review --help`.
-The [deterministic workflow](docs/mcp-performance.md#deterministic-review-workflow)
-requires explicit scopes and source times and has no trading or publication path.
-
-### 1) Start and authenticate the TUI
-
-```bash
-python avanza_cli.py tui
-```
-
-Log in, then enable the `MCP` tick box in the TUI. This starts the localhost bridge and writes `.avanza_mcp_session.json`.
-By default, the MCP bridge token is saved to macOS Keychain (`security` CLI) and only metadata is written to the dotfile; if keychain is unavailable, it falls back to file storage. Override with `AVANZA_MCP_SESSION_BACKEND=keychain|file|auto` (default `auto`).
-
-### 2) Register the MCP server in your client
-
-Codex, Claude Code, and Gemini CLI all support the same local stdio proxy. The
-recommended absolute-path command is:
-
-```bash
-uv run --project /ABSOLUTE/PATH/TO/avanza-mcp \
-  python /ABSOLUTE/PATH/TO/avanza-mcp/avanza_cli.py mcp
-```
-
-Registration commands and the provider-neutral handoff workflow are documented
-in [LLM Client Interoperability](docs/clients.md).
-
-### 3) Run from your MCP client
-
-After registration, start or reload the selected MCP client. It will launch the
-same proxy regardless of provider:
-
-```bash
-python avanza_cli.py mcp
-```
-
-The MCP proxy forwards tool calls to the authenticated TUI or Web UI through
-the localhost bridge. MCP starts read-only. Live mutations require MCP `R/W`,
-paper mode off, an explicit grant for the request's exact
-`(tenant_session_id, account_id)` pair, and `confirm: true` on every mutating
-call. Monetary stop-losses also require broker-derived, verified instrument
-currency; market/country inference alone cannot authorize a live submission.
-MCP activity is shown in the UI's MCP log.
-
-Live authorization is account-scoped, not a session-wide permission. Enabling
-or disabling the selected account changes only that account's grant. The Web
-UI can also enable all currently authenticated logged-in accounts across all
-loaded sessions, or revoke all grants; disabling `R/W` revokes all grants too.
-The controls show friendly account names, enabled/total account counts, and a
-mixed state when only some accounts are enabled. Web enable requires explicit
-acknowledgement, uses no popup, and turns paper mode off atomically only after
-successful authorization. The MCP authorize tool does not turn paper mode off.
-These controls gate MCP calls, not manual UI orders: live manual placement
-still requires typed `PLACE`.
-
-Grants are in-memory and never inherited by future/new accounts or sessions.
-Re-authentication or expiry clears the affected session's account grants;
-restart starts blocked. Switching UI selection neither moves a grant nor
-authorizes a different request target. Read back the exact account's
-authorization before any live call.
-
-For multi-session setups:
-- use `avanza_sessions` to inspect loaded tenant sessions,
-- use `avanza_select_session` to switch active context,
-- account/session-context `avanza_*` tools accept optional `tenant_session_id` for explicit tenant routing.
-- or pass `account_id` and the bridge auto-scopes when exactly one session owns that account; duplicate account IDs across sessions require explicit `tenant_session_id`.
-- paper-ledger tools use `session_id` for paper ledger grouping; use `tenant_session_id` when explicit tenant routing is required.
-
-### Available MCP Tools
-
-| Tool | Purpose |
-|---|---|
-| `avanza_status` | Show UI-managed MCP bridge status, selected account, account-scoped live grants/counts, and current safety mode. |
-| `avanza_capabilities` | Return consolidated MCP safety/capability status for automation loops (paper/live guards, exact account context and grants, and tool availability). |
-| `avanza_live_session_authorize` | Grant live MCP permission for one tenant/account pair; `account_id` defaults to the selected account. Requires R/W and `acknowledge: true`; live mutations still require paper mode off and `confirm: true`. |
-| `avanza_live_session_revoke` | Revoke only one tenant/account pair's live MCP grant; `account_id` defaults to the selected account. Other account grants remain unchanged; use the Web revoke-all control or R/W off for global revocation. |
-| `avanza_accounts` | List Avanza accounts currently visible to the authenticated TUI session. |
-| `avanza_sessions` | List loaded authenticated Avanza tenant sessions in the running TUI. |
-| `avanza_select_session` | Switch active MCP/TUI tenant session context. |
-| `avanza_select_account` | Safely switch MCP or TUI selected account context. |
-| `avanza_courtage_class_get` | Read the logged-in account holder's current courtage class and available choices for an explicit account. |
-| `avanza_courtage_class_set` | Preview or explicitly confirm an account-holder-wide courtage-class change, with post-change readback. |
-| `avanza_venue_state` | Read-only, exact-account U.S. instrument/side venue review. Fetches allowlisted official 2026 calendar, exact Nasdaq/other-listed directory identity and Nasdaq initiated-today halt RSS diagnostics. RSS no-match cannot exclude a multi-day halt. Broker account/side proof and complete active-halt proof remain independent; missing evidence keeps `ready_for_regular_order=false`. |
-| `avanza_account_performance` | Read Avanza account performance/development for the selected or supplied account_id over a chosen period. |
-| `avanza_instrument_chart` | Read authenticated daily or intraday Avanza OHLC history for one order book; read-only analysis input. |
-| `avanza_instrument_chart_bundle` | Read-only asset-preview bundle: native Avanza OHLC, available dated events, coverage/warnings, TradingView symbol/chart URLs, and opt-in exact-account execution/dividend markers and absolute stop levels. |
-| `avanza_account_cost_attribution` | Replay cash-flow-adjusted account return with posted commission and modeled FX removed; read-only and fail-closed on truncated history. |
-| `avanza_frozen_holdings_attribution` | Reconstruct a frozen starting-holdings path from authenticated daily prices and account history; read-only and fail-closed on missing identity, prices, cash events, or truncated history. |
-| `tv_scrape_symbol_analytics` | Fetch TradingView symbol analytics and technical recommendation barometers from public scanner data. |
-| `tv_scrape_symbol_full` | Fetch rich TradingView symbol payload (scanner analytics + technical labels + symbol profile metadata) in LLM-friendly JSON. |
-| `tv_auth_session_start` | Open TradingView login page in browser and show session setup instructions for authenticated MCP usage. |
-| `tv_auth_session_set` | Persist TradingView session cookie for authenticated tv_auth_* MCP tools. |
-| `tv_auth_session_login_auto` | Open instrumented browser, let user log in normally, and automatically capture/save TradingView session cookies. |
-| `tv_auth_session_status` | Show saved TradingView authenticated session status used by tv_auth_* tools. |
-| `tv_auth_session_clear` | Delete saved TradingView authenticated session cookie. |
-| `tv_auth_symbol_analytics` | Fetch TradingView symbol analytics in authenticated mode (inherits account entitlements from supplied TradingView cookie/session). |
-| `tv_auth_symbol_full` | Fetch rich TradingView symbol payload in authenticated mode (scanner analytics + technical labels + profile metadata + entitlement context). |
-| `tv_preopen_symbol_snapshot` | Return a compact TradingView pre-open/extended-hours snapshot for one symbol. |
-| `tv_preopen_batch_snapshot` | Return TradingView pre-open snapshots for a symbol list with per-symbol error isolation. |
-| `tv_scrape_heatmap` | Fetch TradingView market heatmap rows with exchange, OTC, liquidity, market-cap, price, and sort filters. |
-| `avanza_tv_preopen_portfolio_bundle` | Read-only bundle that merges Avanza portfolio state with TradingView context; exact SELL targets are optional and never inferred from full holdings. |
-| `tv_auth_watchlist` | Best-effort TradingView watchlist monitor in authenticated mode (cookie/session required for private list context). |
-| `tv_auth_custom_lists` | Load authenticated TradingView custom tracking lists and rows from your TradingView profile session. |
-| `zacks_scrape_symbol` | Fetch Zacks rank via quote-feed and scrape symbol/report pages for Earnings ESP plus visible analysis text (best effort; HTML may be blocked). |
-| `fmp_analyst_recommendations` | Fetch analyst recommendation history for a symbol from Financial Modeling Prep (requires FMP API key). |
-| `polygon_analyst_insights` | Fetch analyst insights/ratings for a symbol from Polygon Benzinga feed (requires Polygon API key). |
-| `sec_filings_recent` | Fetch recent SEC EDGAR filings by ticker or CIK (official SEC data). |
-| `fred_series` | Fetch FRED macro observations (requires a free FRED API key via FRED_API_KEY or api_key input). |
-| `data_source_status` | Return current health, freshness, and safety flags for Avanza, TradingView, Zacks, FMP, Polygon, SEC, and FRED source integrations. |
-| `signal_context_bundle` | Build a compact cross-source signal bundle (TradingView technicals + SEC filings + optional Zacks/FMP/Polygon + optional FRED macro). |
-| `avanza_portfolio` | List portfolio positions, optionally filtered by one instrument and compact mode. |
-| `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
-| `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
-| `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
-| `avanza_portfolio_review` | One fresh account inventory with booking window, source times, blockers and optional per-book changes. |
-| `avanza_review_price_path` | Check an exact booked sale against recorded stages on completed daily bars. Unproven service or coverage remains blocked. |
-| `avanza_validate_review_packet` | Recheck native evidence and validate the analyst packet and any supplied verdict. No order action or reviewer authentication. |
-| `avanza_review_evidence` | Refresh one tenant/account for an exception index, or up to 20 instruments for compact exposure and protection details. Fingerprints never replace a fresh read or full audit. |
-| `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans; optional `orderbook_id(s)` and `compact` reduce unrelated/repeated data. Fresh by default; explicit cached monitoring and instrument-only results never certify whole-account governance. |
-| `avanza_position_strategy_register_batch` | Preview or register reviewed plans against exact live exposure. For a frozen campaign, verify order changes or BUY-only fills without resetting sale limits; a new campaign SELL requires an explicit verified `campaign_transition`. Private metadata only. |
-| `avanza_position_strategy_reconcile_pending` | Reconcile native fills and current SELL stops. Record a shortfall as `REPAIR_REQUIRED`, or record calibrated protection when verified stops exactly cover an existing pending target remaining after sales and any ordered rebuys. |
-| `avanza_position_strategy_complete_pending` | Review a later stop-only repair: unchanged executions and original stops, plus the named additional active SELL stops, must match the pending target and retained core exactly. Metadata only. |
-| `avanza_position_strategy_reconcile_campaign` | Replay a frozen campaign from its baseline and record exact new executions and current BUY/SELL stops under `REPAIR_REQUIRED`. Registry only; no replenishment of sale allowance or protection certification. |
-| `avanza_position_strategy_retire` | Preview or archive one closed position’s private plan after exact final SELL, zero holding and order readback. Requires the preview fingerprint for confirmation. No orders, trade authority, or account-wide pruning. |
-| `avanza_position_campaign_baseline_register` | Initialize immutable sale limits on a reviewed position. Use fresh holdings for a new campaign, or supply `pending_review_fingerprint` to recover the pre-sale holding and charge verified sales since that decision. Preview before confirming; no orders or trade authority. |
-| `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
-| `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
-| `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
-| `avanza_transactions` | List executed orders/history with optional account/date/type/instrument filters; `include_raw` opt-in preserves the unnormalized broker payload for read-only evidence. |
-| `avanza_live_snapshot` | Select `sections` for monitoring. Instrument filters also scope quotes and paper records. |
-| `avanza_position` | Read one account position by orderbook ID. |
-| `avanza_instrument_stoplosses` | Read stop-loss rows for one instrument/account. |
-| `avanza_instrument_open_orders` | Read open/pending regular orders for one instrument/account. |
-| `avanza_instrument_transactions` | Read transactions for one instrument/account. |
-| `avanza_instrument_state` | Read one instrument's quote, position, stops, orders, transactions, and mechanical full-holding diagnostic. |
-| `avanza_protection_gaps` | Audit exact strategy SELL targets, failed SELL stops, and overcoverage without inferring a full-core exit. |
-| `avanza_sold_today_buyback_state` | Summarize same-day sold instruments using fail-closed recovery attribution; same-day BUY fills offset sales, while pre-existing/generic BUY stops and unattributed regular BUY orders remain conditional exposure rather than assumed repair. |
-| `avanza_recovery_reachability` | Audit every active BUY row for practical fixed-price distance, secondary/deep residuals, reversal-trigger width, and recovery coverage, while separately reconciling explicit named, locked, secondary, or dormant position-plan semantics; raw issues remain visible and thresholds are never placement advice. |
-| `avanza_recent_fills_needing_protection` | Review recent BUY fills; report a SELL gap only against an explicit percentage or exact strategy target. |
-| `avanza_verify_no_raw_failed_orders` | Compact post-mutation check for failed/rejected open orders. |
-| `avanza_verify_protection` | Verify exact strategy SELL targets; default mode checks failed SELL rows and overcoverage only. |
-| `avanza_realtime_quotes` | Fetch real-time quote snapshot for selected account holdings (best with a 5s polling loop). |
-| `avanza_orderbook_quotes` | Fetch arbitrary quote snapshots for supplied orderbook IDs (supports 5s polling loops for 20-50 symbols). |
-| `avanza_market_movers` | Fetch Avanza market movers (gainers/losers) with optional country/market/turnover filters. |
-| `avanza_index_constituents` | Fetch index constituents (default OMXS30) with optional quote/spread enrichment for building a liquid scalp universe. |
-| `avanza_fee_estimate` | Estimate courtage/FX costs and break-even move, with explicit `exact=false`, modeled basis/provenance, and optional `require_exact=true` fail-closed behavior while no broker tariff preview is available. |
-| `avanza_search_stock` | Search Avanza stock/order book data by name, ticker, or ISIN. |
-| `avanza_paper_stoploss_set` | Create a local paper stop-loss order. |
-| `avanza_paper_orders` | List local paper-trading orders and events for the selected account, or a supplied account_id. |
-| `avanza_paper_positions` | List paper positions for a selected account/session, with optional active-only filter. |
-| `avanza_paper_trades` | List completed paper trades (entry+exit ledger rows) for account/session. |
-| `avanza_paper_session_summary` | Return P/L summary for a paper trading session/account. |
-| `avanza_paper_order_set` | Create a local paper buy/sell order. |
-| `avanza_paper_order_exit` | Close an open paper position by position_id or orderbook_id and create a completed paper trade entry. |
-| `avanza_paper_risk_state` | Evaluate paper-session guardrails before allowing a new trade entry. |
-| `avanza_scalp_watchlist_set` | Store/update a named scalp watchlist (orderbook IDs + optional labels) in local paper session state. |
-| `avanza_scalp_watchlist_get` | Load a named scalp watchlist and optionally include current quotes for all members. |
-| `avanza_paper_cancel` | Cancel a local paper order. |
-| `avanza_stoploss_set` | Dry-run or place a stop-loss order; live MCP placement requires an auditable strategy intent and reason. |
-| `avanza_stoploss_set_batch` | Place multiple stop-loss orders with per-item strategy-intent validation and final readback. |
-| `avanza_order_set` | Dry-run or place a regular buy/sell order. |
-| `avanza_order_edit` | Dry-run or update an existing open order (price/volume/valid_until). |
-| `avanza_open_order_edit` | Dry-run or update an existing open/pending regular order. |
-| `avanza_order_delete` | Dry-run or delete a regular open order. |
-| `avanza_open_order_cancel` | Dry-run or cancel an existing open/pending regular order. |
-| `avanza_stoploss_delete` | Dry-run or delete a stop-loss order; live deletion requires intent/reason matching the exact durable stop metadata. |
-| `avanza_stoploss_edit` | Dry-run or edit an existing stop-loss (delete old + place new). |
-
-Canonical naming note:
-- use `avanza_open_orders`
-- use `avanza_stoplosses`
-
-Stop-loss strategy metadata is stored locally in
-`.avanza_stoploss_strategy.json` with owner-only permissions. The registry is
-keyed by account and stop ID and fingerprints the complete broker row. Missing
-or changed broker fields produce `MISSING` or `STALE_MISMATCH`; the old intent
-is not trusted or silently transferred. This registry records why an order
-exists, but never authorizes a broker mutation.
-
-Reviewed whole-position plans are stored separately in
-`.avanza_position_strategy.json`, also with owner-only permissions. Each
-account-plus-orderbook record binds the intended thesis, horizon, priority,
-strategy gate, and reviewed aggregate holding/stop/open-order exposure to exact
-live state. A fill, holding change, stop edit, leftover order, missing plan, or
-stale plan makes `avanza_position_strategy_audit` fail closed until the change
-is reviewed. Rebaselining records a decision; it never authorizes a trade.
-
-For a focused review, add `orderbook_id` (one instrument) or `orderbook_ids`
-(1-100 IDs), plus `compact: true`. All selected holdings, active stops, open
-orders, failure findings, and strategy checks remain in scope. Unrelated plans
-are not treated as stale merely because they were filtered out. Closed plans
-remain stale when selected; unknown IDs are reported explicitly.
-
-The audit returns `audit_scope`, `requested_orderbook_ids`, per-source
-`as_of`/`age_ms`/`from_cache`, and `timings_ms`. `refresh` defaults to `true`;
-`refresh: false` permits the short monitoring cache, not a fresh governance
-checkpoint. `account_audit_complete` is unassessed (`null`) for instrument-only
-or explicit cached monitoring. A scoped pass never sets account-wide
-`governance_review_eligible`. Missing broker reads raise an error instead of
-being interpreted as zero open-order exposure. See
-[MCP Performance](docs/mcp-performance.md) for response-size and fetch guidance.
-
-Intentional holding-only drift may be documented with an `audit_exception` whose
-kind is `USER_CONTROLLED_ALLOCATION` or `POST_MANUAL_EXIT_DRIFT`, with an owner,
-reason, review point, and `allowed_mismatches: ["holding"]`. The audit must still
-remain incomplete, `rebaseline_authorized` is always false, and stop, order, or
-other exposure drift is never acknowledged by this mechanism.
-
-For an existing reviewed holding-only exception,
-`avanza_position_strategy_register_batch` may set
-`preserve_audit_exception_fingerprint: true` on that exact row to update only
-semantic plan fields. The request must still match current live state exactly;
-the stored fingerprint must differ only in `holding`; the existing exception
-must explicitly set `rebaseline_authorized: false`; and supplied exception
-metadata must be unchanged. Missing exceptions, no actual holding drift, or any
-stop/open-order mismatch are rejected atomically. This remains a private
-registry write and never mutates or authorizes Avanza.
-
-Every reviewed row also requires one exact `protection_classification`:
-`CALIBRATED_STOP_PROFIT_LADDER`, `CORE_HOLD_EXCEPTION`, `MARKER_EXCEPTION`,
-`NAMED_EXCEPTION`, `NON_STOP_ELIGIBLE`, or `REPAIR_REQUIRED`, plus an
-instrument-specific `protection_reason`. The registry validates the class
-against current SELL exposure and live holding size. Missing or contradictory
-metadata is rejected; `REPAIR_REQUIRED` is durable but blocks governance
-completion. A valid acknowledged holding-only exception can therefore remain
-strictly fingerprint-incomplete while still being governance-complete, without
-silently changing its stored fingerprint.
-
-Use `avanza_position_strategy_register_batch` with the exact tenant, account
-and reviewed live state when campaign exposure changes. If only orders or
-stops changed, native history must show no executions and the holding must
-be unchanged. If only BUYs filled, their total must explain the entire
-holding increase. Neither refresh changes the campaign baseline, frozen core
-floor, cumulative sale allowance or amount already consumed. Active and open
-SELLs must still fit the remaining allowance.
-
-For a stale frozen campaign with mixed fills or changed BUY stops, use
-`avanza_position_strategy_reconcile_campaign`. Supply the exact new execution
-IDs (`[]` for exposure-only drift), reason and next gate. The bridge verifies
-the whole campaign chronology, charges gross sales once, and records the
-unresolved position. See [Frozen campaign reconciliation](docs/operations.md#frozen-campaign-reconciliation).
-
-To charge a new campaign sale, supply `campaign_transition` with the durable
-SELL ID, date, Antal and reviewed pre/post fingerprints. This path requires
-one independently verified SELL, not a net change hiding other fills.
-For a pending plan without a campaign, use `reconcile_pending` instead:
-subtract **gross sales** from the old target and add any verified later
-rebuys to retained core. A shortfall remains pending; exact active SELL
-coverage of the positive residual target can be recorded as calibrated.
-An ambiguous same-day SELL/BUY sequence cannot be used for this repair.
-Provisional intraday IDs, rejected/cancelled rows, duplicate sale sources,
-changed baselines, or missing source parity fail closed. Do not initialize a
-partially sold campaign from its smaller current holding. Use the
-[anchored baseline procedure](docs/operations.md#registering-a-position-campaign-baseline)
-to preserve the original floor and charge sales already made. A registry
-review neither places an order nor grants trading authority. See
-[Post-fill campaign transitions](docs/operations.md#post-fill-campaign-transitions).
-
-Contract revision `2026-09-12.position-protection-v2` adds three fail-closed
-position-protection controls while retaining private registry version `1` for
-additive legacy readability:
-
-- A material zero-SELL `CORE_HOLD_EXCEPTION` or `NAMED_EXCEPTION` requires a
-  closed `no_stop_exception_evidence` object with timezone-aware
-  `decision_at`, `evidence_as_of`, `next_review_at`, and `valid_until`, a
-  nonblank gap-risk statement, unique source IDs, and exactly one of
-  `TACTICAL_PROFIT_SLICE`, `WIDER_CALIBRATED_CORE_ROW`, or
-  `DELIBERATELY_UNPROTECTED_CORE`. Missing, malformed, future-dated, elapsed,
-  or unknown evidence fails closed; legacy prose is never promoted.
-- An active SELL position plan must be `CALIBRATED_STOP_PROFIT_LADDER` with
-  exact positive `protection_target_antal` and non-negative
-  `retained_core_antal`. Their sum must equal the exact live holding and the
-  active SELL Antal must equal the target; undercoverage and overcoverage both
-  require review. Strategy-target coverage remains distinct from full-holding
-  coverage.
-- `NON_STOP_ELIGIBLE` excludes a row only while a closed, dated, sourced broker
-  capability-evidence object is current.
-
-These fields are visible in dry-run, persisted local-registry readback, audit
-output, and capability discovery. They never create a broker SELL row, protected
-Antal, live authorization, or a trade. A current decision to remain unprotected
-therefore remains actual broker coverage `0` and blocks a protected/complete
-claim.
-
-The private `output/PORTFOLIO_GOVERNANCE_REVIEW_STREAK.json` ledger records
-each scheduled twice-daily review. Validate it with:
-
-```bash
-python3 scripts/verify_governance_review_streak.py
-```
-
-The verifier rejects duplicate windows, missing account or gate evidence,
-late backfills, false eligibility flags, premature completion claims, and any
-review whose exact-account authorization state is not explicitly off. An
-existing malformed historical attempt may be preserved only by appending a
-current annotation bound to its immutable review ID, index, and canonical
-SHA-256 hash; annotations cannot change an attempt to eligible or rewrite the
-review. Goal
-completion additionally requires ten eligible morning/evening reviews across
-five regular market sessions; use `--require-complete` only when asserting that
-terminal condition.
-
-Mechanical registry equality does not prove that analysis sources carry the
-same meaning. Use `avanza-strategy-audit` to compare every account-position
-semantic field and live fingerprint across an instrument master, clean sheet,
-and private registry. The command exits nonzero on missing coverage or any
-field contradiction and includes source SHA-256 hashes in its JSON result.
-
-`avanza-strategy-sync` is a separate guarded analysis-only maintenance command.
-It defaults to dry-run, requires a documented `--reason`, and refuses to
-synchronize semantics unless holdings and active BUY/SELL fingerprints already
-match. `--confirm` changes only the supplied clean sheet and master; it never
-changes Avanza or the private registry and never grants trade authority.
-
-Run `avanza_recovery_reachability` separately for each exact account after
-refreshing holdings and stops. Its default `8%` fixed-distance band is
-practical participation; `8-15%` is secondary review only, `15%+` is deep
-review, and `4%` is the maximum default reversal width. These are review
-boundaries, not entry recommendations. A deep- or secondary-only row without
-practical participation is blocked as recovery coverage. Event, thesis,
-technical, risk, factor, capacity, and full-friction gates still determine
-whether a correction is a nearer row or an explicit dormant review with no
-active BUY.
-
-The raw `complete`, `review_required`, `issue_count`, and per-instrument
-`issues` fields remain mechanical and are never suppressed. The separate
-`governance_complete` result is true only when every active BUY instrument has
-a current exact-account position plan with a matching active-BUY fingerprint
-and every raw issue is explicitly
-classified as a named exception, locked residual, secondary review, or dormant
-review. Missing or stale plans, `REPAIR_REQUIRED`, unclassifiable rows, live cleanup
-requirements, and plan-versus-distance contradictions remain unresolved and
-fail closed. An explained issue is review inventory, not practical recovery
-coverage and not order authority.
-
-```bash
-avanza-strategy-audit \
-  --master output/PORTFOLIO_INSTRUMENT_STRATEGY_MASTER_20260731.json \
-  --clean-sheet output/PORTFOLIO_CLEAN_SHEET_POST_MINI_20260731.json \
-  --registry .avanza_position_strategy.json \
-  --account-map AccountA=100001 \
-  --account-map AccountB=200002
-```
-
-### SEC EDGAR access identity
-
-`sec_filings_recent` uses a provider-specific declared identity for official
-SEC requests. It does not reuse the browser-style user agent required by
-TradingView. By default, Avanza-MCP derives the contact address from the local
-`git config user.email` value without writing that address into the repository.
-
-For a machine without Git contact configuration, set either a contact email or
-the complete SEC user agent before starting the TUI/MCP bridge:
-
-```bash
-export AVANZA_SEC_CONTACT_EMAIL="admin@example.com"
-# Or provide the complete declared identity:
-export AVANZA_SEC_HTTP_USER_AGENT="Avanza-MCP/0.2.31 Example Company admin@example.com"
-```
-
-The ticker-to-CIK index is cached for 24 hours per process and SEC requests are
-serialized below the official 10-requests-per-second ceiling. Advanced local
-overrides are `AVANZA_SEC_TICKER_INDEX_CACHE_SECONDS` and
-`AVANZA_SEC_REQUEST_MIN_INTERVAL_SECONDS`; the latter is always clamped to at
-least `0.1` seconds. Restart the bridge after changing any of these settings.
-
-### TradingView/Zacks scrape mode notes
-
-- These tools are intentionally marked experimental.
-- `tv_scrape_*` runs in free anonymous mode.
-- `tv_auth_*` supports three auth paths:
-  - explicit tool input (`cookie` or `sessionid` + `sessionid_sign`),
-  - environment variables (`TRADINGVIEW_SESSIONID`, optional `TRADINGVIEW_SESSIONID_SIGN`),
-  - saved local session via `tv_auth_session_set`.
-- Saved TradingView session storage defaults to macOS Keychain (`security` CLI) when available, with metadata in `.avanza_tradingview_session.json` (ignored by git). Fallback is file-only storage.
-- Optional override: `AVANZA_TV_SESSION_BACKEND=keychain|file|auto` (default `auto`).
-- Preferred path: `tv_auth_session_login_auto` to open an instrumented browser and capture cookies automatically after login.
-- Browser-assisted flow:
-  1. call `tv_auth_session_login_auto`,
-  2. log in normally in opened browser window,
-  3. wait for auto-capture confirmation, then run `tv_auth_session_status`,
-  4. use `tv_auth_*` tools with no repeated cookie input.
-- The TUI `TradingView Lists` tab uses the same authenticated profile and provides a dedicated custom-list monitor with list switching.
-- The Web UI `Research candidates` view uses `/api/recommendations/stocks` to assemble a bounded, read-only candidate list from TradingView movers/technicals and Zacks rank/analysis summaries. Its source controls filter the loaded table instantly without another server request and report compact per-source enrichment health. It is research input only, not an order instruction.
-- If auto mode is unavailable, fallback is `tv_auth_session_start` + manual `tv_auth_session_set`.
-- If Codex or another agent does not expose `tv_*` tools as direct native calls, keep using the registered `avanza_cli` MCP server and call the tools through the local stdio/TUI bridge. The bridge command remains `python avanza_cli.py mcp`; it forwards to the authenticated TUI localhost session.
-- Avanza U.S. extended hours, available from 2026-09-08, are three distinct Stockholm-local windows: pre-market `11:00-15:30`, regular `15:30-22:00`, and after-hours `22:00-22:30`. Verify current venue/calendar/DST state rather than treating the full interval as regular. Avanza documents lower liquidity, wider spreads, faster moves, pre-market-to-regular order rollover, `22:30` cancellation of unfilled after-hours orders, official-close portfolio valuation, and no Stop-loss or Limit-on-Close outside regular trading. The current MCP regular-order schema has no explicit extended-hours selector, so agents must not infer opt-in from `avanza_order_set` or `condition`; extended-hours mutation remains unsupported until the tool contract and readback expose it explicitly. See the [official announcement](https://investors.avanza.se/media/press/2026/avanza-lanserar-for-och-efterhandel-i-amerikanska-vardepapper/) and [order mechanics](https://blogg.avanza.se/nu-utokar-vi-handeln-i-usa-sa-nyttjar-du-de-nya-oppettiderna/).
-- Pre-open workflow:
-  1. start and authenticate the TUI, then enable MCP,
-  2. confirm `tv_auth_session_status` if authenticated TradingView data is needed,
-  3. call `tv_preopen_batch_snapshot` for watchlist/candidate symbols or `avanza_tv_preopen_portfolio_bundle` for an Avanza account review,
-  4. use `tv_scrape_heatmap` with filters such as `exchanges=["NASDAQ","NYSE","AMEX"]`, `exclude_otc=true`, `min_market_cap`, `min_price`, and `min_volume` to avoid OTC/microcap noise.
-- Performance notes: `tv_preopen_batch_snapshot` uses bounded bulk TradingView scanner chunks for normal multi-symbol reviews, preserving per-symbol error isolation for large or mixed-exchange requests; Avanza MCP read tools keep a short in-process account cache to avoid repeated full portfolio/stop/order pulls during focused workflows; `avanza_orderbook_quotes` deduplicates IDs and can skip metadata enrichment when `fields` contains only price fields.
-- TradingView extended-hours fields depend on TradingView entitlement/session and scanner availability. `premarket_close`, `postmarket_close`, `update_mode`, and quote freshness warnings are reported explicitly; missing fields are returned as `null` instead of inferred from Avanza.
-- `zacks_scrape_symbol` is best effort; it uses Zacks quote-feed data for rank when available, then attempts the quote page and free Zacks equity-report page for visible analysis text. It returns `rank_source`, `quote_feed`, `analysis_summary`, `analysis_sources`, and `blocked_sources`. Zacks HTML pages can still return bot-protection pages unless a valid browser session/cookie is provided.
-- Treat scrape output as decision support only. Keep live mutations behind Avanza read/write + explicit `confirm: true`.
-- API-key tools:
-  - `fmp_analyst_recommendations`: pass `api_key` or set `FMP_API_KEY`.
-  - `polygon_analyst_insights`: pass `api_key` or set `POLYGON_API_KEY`.
-
-### MCP Transaction History Quick Use
-
-Use `avanza_transactions` to retrieve executed order history (BUY/SELL by default).
-
-- Most recent 15 rows:
-  - `{"max_elements": 15}`
-- Include dividends and interest:
-  - `{"types": ["BUY", "SELL", "DIVIDEND", "INTEREST"], "max_elements": 200}`
-- Full export window:
-  - `{"transactions_from": "2026-01-01", "transactions_to": "2026-12-31", "executed_only": false, "max_elements": 5000}`
-
-`avanza_transactions` is read-only and works while MCP remains read-only.
-
-When preserving transaction evidence, pass `include_raw: true` and verify the
-response contains `raw_payload`. `avanza_capabilities` also reports
-`contract_features.transactions_include_raw`; a missing feature indicates that
-the loaded MCP runtime must be reloaded before raw-source evidence can be
-accepted.
-Also verify `mcp_contract_revision` after a reload; the package version alone
-is not sufficient to distinguish an older long-running bridge process.
-
-### 4) Remote-only client note
-
-ChatGPT developer mode currently expects remote MCP apps/connectors over SSE or streaming HTTP, so it cannot directly register this local stdio proxy.
-
-For auto-trading experiments, use `avanza_live_snapshot` as the polling tool. It returns a decision-ready account snapshot and is safe to call every 5 seconds. Paper trading is available in read-only MCP mode through `avanza_paper_stoploss_set`, `avanza_paper_order_set`, `avanza_paper_orders`, and `avanza_paper_cancel`; paper state is stored in `.avanza_paper_session.json` and never places an Avanza order. The TUI's `Paper` tick box is on by default; while it is on, the order and stop-loss form submit buttons create local paper orders. Turn `Paper` off only when you intend to use live Avanza placement, which still requires typing `PLACE`. Regular live buy/sell orders are also exposed through `avanza_order_set` and `avanza_order_delete`, gated by MCP R/W mode, paper mode off, authorization for the actual tenant/account target, and `confirm: true`.
-
-TUI sessions write structured JSONL logs under `avanza-cli/logs/`: a timestamped session log plus persistent `app.jsonl`, `mcp.jsonl`, and `trading.jsonl`.
+Native price bars come from Avanza. TradingView is a separate optional view. Estimated events, future dates and missing coverage remain distinct. Private trade or dividend markers require a verified instrument and exact account scope. A price chart is not account P&L or total return. See [chart bundles](docs/operations.md#asset-preview-and-chart-bundles) and [frozen-holdings attribution](docs/frozen-holdings-attribution.md).
 
 ## Safety
 
-This uses the unofficial `avanza-api` package. Start with `stoploss list` and dry-runs. Verify Avanza's live interpretation of `%` and gliding stop-loss fields with very small size before trusting it for meaningful orders.
+| Operation | Required boundary |
+|---|---|
+| Analysis | No authorization changes or orders. Use the existing UI-owned bridge. An unavailable source is not an empty portfolio. |
+| Paper | Local simulator only, with distinct paper tools. An agent still needs explicit trading-assistant assignment and approval. A paper fill is not a broker fill. |
+| Manual UI placement | Review the ticket and mode. Live placement requires typed `PLACE`; MCP grants do not govern manual tickets. |
+| Live MCP | Exact current-session user approval, unchanged independently reviewed plan, fresh preconditions, **R/W on**, **paper off**, an in-memory grant for the requested tenant/account, and **`confirm: true`**. |
+| After any action | Read back the exact account, order, fills, failures and applicable protection. Stop on a rejection, partial success or unknown outcome. Never retry a mutation blindly. Revoke and verify authorization as required. |
 
-Stop-losses are not guaranteed earnings-gap or overnight protection. A tight `Kurs 99%` can avoid a bad normal-session fill, but it can also fail, remain unfilled, or show `ERROR` if price gaps through the trigger after hours, before open, during a halt, or in a fast market. Treat `ERROR` rows as unprotected, and handle after-close/before-open catalysts with explicit sizing, trim, sell, hedge, or hold-and-accept decisions.
+- **Account grants do not follow the UI selection.** Web enable can cover all currently authenticated accounts and turns paper off on success. MCP authorization does not change paper mode. Re-authentication or expiry clears affected grants; restart or R/W off clears all. [Authorization contract](docs/operations.md#account-scoped-live-authorization)
+- **A stop is not a guaranteed fill.** Treat `ERROR` as unprotected. Gaps, halts and extended hours can defeat a trigger. Monetary stops need verified broker currency. Non-SEK live stops require triggered-order validity of at most one day. Stop editing deletes and replaces the order. [Gap risk](docs/operations.md#gap-and-catalyst-limits) · [US venue limits](docs/operations.md#avanza-us-extended-hours-boundary)
+- **Metadata is not protection.** The stop and position registries record intent and reviewed exposure, never authority. Do not silently rebaseline drift. A holding-only exception cannot explain stop or order changes. Scope, active SELL quantity, retained core and any repair shortfall must be checked separately. [Protection evidence](docs/operations.md#typed-position-protection-evidence) · [Campaign reconciliation](docs/operations.md#frozen-campaign-reconciliation) · [Post-fill rules](docs/operations.md#post-fill-campaign-transitions)
+- **Keep private data local.** Bridge and TradingView sessions prefer macOS Keychain when available and can fall back to local files. Protect `.avanza_*`, private instructions, `output/`, `tmp/` and [logs](docs/operations.md#logs). Logs, remembered profiles and prior reports are not live evidence. Never publish account identifiers or secrets.
 
-If an `ERROR` row reason contains `Ogiltigt giltighetsdatum`, the failure is usually triggered-order validity, not trigger logic or slippage. Set `order_valid_days=1` and replace the stop-loss.
+## Available MCP Tools
+
+The [standard catalog](avanza_mcp/mcp/catalog.py) has **95 tools**. The first group is also available through the [22-tool review profile](avanza_mcp/mcp/server.py). All other groups require the standard profile. Expand a group for the exact call names. Use the running client's `tools/list` for argument schemas; tool availability never overrides the controls above.
+
+<details open>
+<summary><strong>Both profiles · 22</strong> — startup, screening, evidence and checks</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_status` | Inspect runtime, sessions, grants and mode. Use `review_startup: true` for compact discovery. |
+| `avanza_capabilities` | Observe the same capability and safety state as status. |
+| `avanza_sessions` | List authenticated tenant sessions. |
+| `avanza_accounts` | List accounts for the specified login. |
+| `avanza_portfolio_review` | Refresh one account and booking window; return the full inventory or changes. |
+| `avanza_review_evidence` | Return the account exception index or fresh details for up to 20 instruments. |
+| `avanza_review_price_path` | Check recorded sale stages against verified completed daily bars. |
+| `avanza_validate_review_packet` | Recheck native evidence and validate a packet, predecessor and optional verdict. |
+| `avanza_position_strategy_audit` | Check plans against holdings, stops and orders. Cached or scoped results cannot certify an account. |
+| `avanza_stoploss_strategy_audit` | Check live stop identities against durable local intent. |
+| `avanza_live_snapshot` | Monitor selected sections of account, order, quote and paper state. |
+| `avanza_transactions` | Read scoped bookings and optional native evidence. |
+| `avanza_instrument_transactions` | Inspect one instrument's history. |
+| `avanza_instrument_stoplosses` | Read the scoped instrument's stops. |
+| `avanza_instrument_open_orders` | Read scoped open orders without the login-wide raw envelope in review mode. |
+| `avanza_instrument_chart` | Fetch native price history. Omit points when only a summary is needed. |
+| `avanza_instrument_chart_bundle` | Combine prices, events, coverage warnings and optional private markers. |
+| `avanza_orderbook_quotes` | Request quotes and selected fields for specific order books. |
+| `avanza_venue_state` | Check US calendar, listing, halt and broker evidence for an instrument and side. Unknown is not ready. |
+| `avanza_fee_estimate` | Model fees, FX and break-even cost; distinguish estimates from exact evidence. |
+| `avanza_recovery_reachability` | Separate practical BUY participation from remote or explained residuals. |
+| `avanza_verify_no_raw_failed_orders` | Check for failed or rejected regular orders. Absence alone does not prove success. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 6</strong> — session controls, grants and courtage</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_select_session` | Switch the UI's active tenant. |
+| `avanza_select_account` | Change the selected account, not its authorization. |
+| `avanza_live_session_authorize` | Grant one tenant/account pair access with acknowledgement and R/W enabled. |
+| `avanza_live_session_revoke` | Revoke just that pair, not every account. |
+| `avanza_courtage_class_get` | Read the account holder's class and eligible alternatives. |
+| `avanza_courtage_class_set` | Preview or confirm a [holder-wide class change](docs/operations.md#courtage-class) and read it back. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 14</strong> — holdings, attribution, exposure and recovery</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_portfolio` | List positions, optionally filtered or compact. |
+| `avanza_position` | Read one account position by order book. |
+| `avanza_instrument_state` | Combine quote, position, stops, orders, history and mechanical diagnostics. |
+| `avanza_stoplosses` | List stops and their local strategy metadata status. |
+| `avanza_open_orders` | List regular open and pending orders. |
+| `avanza_open_orders_raw` | Inspect normalized orders and optional raw broker data. Treat as sensitive. |
+| `avanza_ongoing_orders` | Combine pending orders and stops, optionally with paper orders. |
+| `avanza_account_performance` | Read account performance for a period. |
+| `avanza_account_cost_attribution` | Replay returns excluding posted commission and modeled FX costs. |
+| `avanza_frozen_holdings_attribution` | Reconstruct the starting portfolio path; missing price or FX evidence blocks the comparison. |
+| `avanza_protection_gaps` | Check exact SELL targets, failed stops and overcoverage. |
+| `avanza_recent_fills_needing_protection` | Compare recent BUY fills with supplied protection targets. |
+| `avanza_sold_today_buyback_state` | Distinguish same-day sales and actual repurchases from conditional exposure. |
+| `avanza_verify_protection` | Check specified SELL targets; without them, check failures and overcoverage. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 7</strong> — private strategy records, not broker orders</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_stoploss_strategy_register_batch` | Record reviewed intent for exact active stop rows. |
+| `avanza_position_strategy_register_batch` | Record reviewed plans against verified exposure. |
+| `avanza_position_campaign_baseline_register` | Anchor a campaign's original floor and sale allowance. |
+| `avanza_position_strategy_reconcile_campaign` | Replay a frozen campaign and retain unresolved repair requirements. |
+| `avanza_position_strategy_reconcile_pending` | Reconcile executions and remaining SELL protection to the pending target. |
+| `avanza_position_strategy_complete_pending` | Verify a later stop-only repair against the existing target. |
+| `avanza_position_strategy_retire` | Archive a closed plan after verified final sale and zero exposure. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 11</strong> — local paper trading and watchlists</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_paper_risk_state` | Check paper-session limits before a new entry. |
+| `avanza_paper_order_set` | Create a simulated regular order. |
+| `avanza_paper_stoploss_set` | Create a simulated stop. |
+| `avanza_paper_order_exit` | Close a paper position and record a completed trade. |
+| `avanza_paper_cancel` | Cancel a paper order. |
+| `avanza_paper_orders` | Inspect paper orders and events. |
+| `avanza_paper_positions` | List simulated positions. |
+| `avanza_paper_trades` | List completed paper trades. |
+| `avanza_paper_session_summary` | Summarize paper results by account or session. |
+| `avanza_scalp_watchlist_set` | Save a named list to local paper state. |
+| `avanza_scalp_watchlist_get` | Read a saved list with optional quotes. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 9</strong> — guarded regular orders and stop-losses</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_order_set` | Preview or place a regular order. |
+| `avanza_order_edit` | Preview or change an order's price, volume or validity. |
+| `avanza_open_order_edit` | Edit an existing open or pending order. |
+| `avanza_order_delete` | Preview or cancel a regular order. |
+| `avanza_open_order_cancel` | Cancel an open or pending regular order. |
+| `avanza_stoploss_set` | Preview or place a stop with the required strategy intent and reason. |
+| `avanza_stoploss_set_batch` | Process several stops with per-item checks and readback. |
+| `avanza_stoploss_edit` | Replace a stop by deleting it and placing a new one. |
+| `avanza_stoploss_delete` | Delete a stop only with matching durable intent and reason. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 19</strong> — instrument discovery, quotes and TradingView</summary>
+
+| Tool | Purpose |
+|---|---|
+| `avanza_search_stock` | Find order books by name, ticker or ISIN. |
+| `avanza_realtime_quotes` | Read quotes for account holdings. |
+| `avanza_market_movers` | Inspect gainers and losers with market filters. |
+| `avanza_index_constituents` | Read an index basket with optional quotes and spreads. |
+| `tv_scrape_symbol_analytics` | Read public TradingView scanner indicators. |
+| `tv_scrape_symbol_full` | Include the public instrument profile. |
+| `tv_scrape_heatmap` | Filter scanner rows by exchange, liquidity, capitalization and price. |
+| `tv_auth_session_start` | Open the TradingView sign-in flow. |
+| `tv_auth_session_login_auto` | Start browser-assisted sign-in for a local TradingView session. |
+| `tv_auth_session_status` | Check saved session status. |
+| `tv_auth_session_set` | Save local TradingView session data. Keep credentials out of prompts. |
+| `tv_auth_session_clear` | Remove the saved session. |
+| `tv_auth_symbol_analytics` | Read scanner indicators with authenticated entitlements. |
+| `tv_auth_symbol_full` | Read the authenticated profile and analytics. |
+| `tv_auth_watchlist` | Monitor a signed-in watchlist when available. |
+| `tv_auth_custom_lists` | Read private TradingView lists and entries. |
+| `tv_preopen_symbol_snapshot` | Read one pre-open or extended-hours snapshot. |
+| `tv_preopen_batch_snapshot` | Request a basket with per-symbol warnings. |
+| `avanza_tv_preopen_portfolio_bundle` | Combine account facts and TradingView context without inventing SELL targets. |
+
+</details>
+
+<details>
+<summary><strong>Standard only · 7</strong> — research and source health</summary>
+
+| Tool | Purpose |
+|---|---|
+| `data_source_status` | Inspect enabled sources, availability and freshness. |
+| `signal_context_bundle` | Request technicals, filings and selected optional sources together. |
+| `zacks_scrape_symbol` | Read best-effort rank, earnings and analysis data. |
+| `fmp_analyst_recommendations` | Read Financial Modeling Prep recommendation history. |
+| `polygon_analyst_insights` | Read Polygon/Benzinga analyst insights. |
+| `sec_filings_recent` | Read recent SEC EDGAR filings by ticker or CIK. |
+| `fred_series` | Retrieve FRED macroeconomic observations. |
+
+</details>
+
+### Research and history notes
+
+- **Transactions:** `avanza_transactions` defaults to executed orders. For native evidence, check `transactions_include_raw` under `contract_features` in the bridge status. Request `include_raw: true` and check `raw_payload`, scope and truncation. [Examples](docs/operations.md#mcp-transaction-history-examples)
+- **TradingView and Zacks:** experimental, subject to permissions and partial data. Public scanners do not prove real-time access. Use [the pre-open workflow](docs/operations.md#tradingview-pre-open-workflow) and [browser safety guidance](docs/operations.md#instrumented-browser-launch-safety). The optional `AVANZA_TV_SESSION_BACKEND` selects `auto`, `keychain` or `file`.
+- **Provider setup:** configure `FMP_API_KEY`, `POLYGON_API_KEY` and `FRED_API_KEY` privately as needed. For SEC requests, set `AVANZA_SEC_CONTACT_EMAIL` or `AVANZA_SEC_HTTP_USER_AGENT` before starting the bridge; the default contact uses local Git email. Never put real values in documentation or commits.
+
+## Development
+
+```bash
+uv sync --locked --extra dev --group dev
+uv run playwright install chromium
+git config core.hooksPath .githooks
+uv run --locked --extra dev --group dev scripts/verify.sh
+```
+
+The [public release gate](docs/development.md#mandatory-quality-gates) compiles and runs synthetic tests with required browser coverage. It does not certify any account. The separate [private governance gate](docs/development.md#private-governance-verification), `scripts/verify_governance.sh`, requires explicit local scope and current evidence. Synthetic examples never substitute.
+
+For private strategy records, `avanza-strategy-audit` compares the master, clean sheet and registry. `avanza-strategy-sync` previews corrections to the two analysis files only. It requires a reason and matching exposure; it cannot change the registry or broker. A passing structural check is not [objective completion](docs/development.md#current-objective-audit).
+
+| Reference | Use it for |
+|---|---|
+| [Architecture](docs/architecture.md) | Kernel, UI ownership, proxy, protocols and trust boundaries |
+| [Operations](docs/operations.md) | Orders, stop validity, exact grants, registries and reconciliation |
+| [Clients](docs/clients.md) | Setup, context boundaries and switching providers |
+| [Performance](docs/mcp-performance.md) | Measurements, report inputs, coverage and response controls |
+| [Development](docs/development.md) · [Changelog](CHANGELOG.md) | Testing, release policy and change history |
 
 ## Credits
 
-Creators: **Hamid Kashfi** and **Codex (OpenAI)**.
-
-This project builds on the Python `avanza-api` library by fama93:
-
-- PyPI: [avanza-api](https://pypi.org/project/avanza-api/)
-- Source: [github.com/fhqvst/avanza](https://github.com/fhqvst/avanza)
-
-The dependency is pinned to reviewed upstream commit `16b6e260` (package
-version 16.2.0), replacing the previous `>=16.1,<17` range. The pin contains
-the regular-order `/order/new` and `/order/delete` route correction used here.
-It also adds an insider-transactions API and changes the insights-report
-request from one account ID to a POST body containing account IDs, together
-with its response model. Avanza-MCP currently invokes neither collateral API.
+Created by **Hamid Kashfi** and **Codex (OpenAI)**. Built on the unofficial [avanza-api](https://pypi.org/project/avanza-api/) library by fama93. The [pinned dependency](pyproject.toml) includes the regular-order route fix; see [dependency notes](docs/operations.md#avanza-api-pin).

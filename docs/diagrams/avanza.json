@@ -1,0 +1,1214 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Avanza MCP · From user request to verified outcome",
+    "locale": "en",
+    "feedback_links": false,
+    "quality_profile": "showcase",
+    "output": ".archify/workflow-avanza-20261219-003133/avanza.html",
+    "repository": {
+      "url": "https://github.com/Hamid-K/avanza-mcp.git",
+      "revision": "366dd188ca6b5a16ff7215e104d6158bd1cd043d",
+      "link_mode": "local-only"
+    },
+    "legend": {
+      "mode": "auto",
+      "entries": {
+        "frontend": {
+          "label": "Operator"
+        },
+        "backend": {
+          "label": "Processing"
+        },
+        "security": {
+          "label": "Rule or gate"
+        },
+        "database": {
+          "label": "Local evidence"
+        },
+        "messagebus": {
+          "label": "MCP or handoff"
+        },
+        "cloud": {
+          "label": "Provider"
+        },
+        "external": {
+          "label": "Agent"
+        }
+      }
+    },
+    "views": [
+      {
+        "id": "setup",
+        "label": "Start here",
+        "focus": [
+          "request",
+          "role",
+          "dev",
+          "startup",
+          "host",
+          "direct",
+          "context",
+          "coordinator",
+          "profiles",
+          "bridge"
+        ],
+        "note": "Select a step and open Explain for prompts, exact tools, profile access and source references."
+      },
+      {
+        "id": "screen",
+        "label": "Fresh review",
+        "focus": [
+          "context",
+          "coordinator",
+          "profiles",
+          "bridge",
+          "capture",
+          "delta",
+          "historical",
+          "reconcile",
+          "report",
+          "budget"
+        ],
+        "note": "A changes response is for monitoring. Only a pinned full capture can enter the offline report."
+      },
+      {
+        "id": "catalog",
+        "label": "Tool families",
+        "focus": [
+          "profiles",
+          "bridge",
+          "capture",
+          "delta",
+          "feeds",
+          "research",
+          "markets",
+          "audits",
+          "historical",
+          "validation",
+          "grant",
+          "broker",
+          "paper",
+          "readback"
+        ],
+        "note": "95 standard tools. The 22 read-only tools are a subset, not a second connection. Open Explain for names."
+      },
+      {
+        "id": "quality",
+        "label": "Decision and challenge",
+        "focus": [
+          "report",
+          "analyst",
+          "validation",
+          "reviewer",
+          "stop",
+          "consent",
+          "answer"
+        ],
+        "note": "The analyst proposes. A validator checks evidence. Independent review can stop the plan; only the user can authorize it."
+      },
+      {
+        "id": "orders",
+        "label": "Approval and readback",
+        "focus": [
+          "reviewer",
+          "consent",
+          "answer",
+          "executor",
+          "grant",
+          "broker",
+          "paper",
+          "readback"
+        ],
+        "note": "No approval means no action. The executor checks the current state again and cannot change the approved terms."
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "start",
+      "label": "Start with a prompt or choose an interface"
+    },
+    {
+      "id": "access",
+      "label": "Account and access"
+    },
+    {
+      "id": "evidence",
+      "label": "Evidence and tools"
+    },
+    {
+      "id": "decision",
+      "label": "Independent review"
+    },
+    {
+      "id": "action",
+      "label": "Owner approval"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "request",
+      "lane": "start",
+      "col": 0,
+      "type": "frontend",
+      "label": "User request",
+      "sublabel": "Role, goal, limits",
+      "explanation": "Examples: “As developer, explain the review workflow. Do not edit files or access accounts.” Or: “Act as trading assistant for this session. Review the agreed account read-only. Report changes, protection gaps, stale evidence and the next check. No orders or grants.” Supply the intended scope privately; never put credentials, authentication codes or session tokens in a prompt.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 9,
+          "end_line": 25
+        },
+        {
+          "path": "INSTRUCTIONS/WARMUP.template.md",
+          "line": 5,
+          "end_line": 26
+        }
+      ],
+      "icon": "person"
+    },
+    {
+      "id": "role",
+      "lane": "start",
+      "col": 1,
+      "type": "security",
+      "label": "Session role",
+      "sublabel": "Default: developer",
+      "explanation": "The current thread determines the role. Developer work cannot place, edit or cancel paper or live trades. Account analysis needs an explicit trading-assistant assignment and the required private context. A standing goal, handoff, issue or earlier approval is not permission for edits or broker actions. Stop and redirect a request sent to the wrong role.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 9,
+          "end_line": 25
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 1,
+          "end_line": 7
+        }
+      ],
+      "icon": "decision"
+    },
+    {
+      "id": "dev",
+      "lane": "start",
+      "col": 2,
+      "type": "external",
+      "label": "Astra 6.3",
+      "sublabel": "Approved edits only",
+      "explanation": "Developer example: “Update the setup instructions in README.md only. Check local links and show what changed.” Only the actual Astra 6.3 developer may change code, tests, settings, documentation or prompts. No model substitution. The public verification gate compiles and runs synthetic tests with required browser coverage. The separate private governance gate checks account evidence; neither gate grants authority.",
+      "sources": [
+        {
+          "path": ".omp/RULES.md",
+          "line": 1,
+          "end_line": 5
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 142,
+          "end_line": 153
+        },
+        {
+          "path": "scripts/verify.sh",
+          "line": 1,
+          "end_line": 20
+        }
+      ]
+    },
+    {
+      "id": "host",
+      "lane": "start",
+      "col": 3,
+      "type": "frontend",
+      "label": "Web or TUI",
+      "sublabel": "Login + enable MCP",
+      "explanation": "Start one UI per checkout: uv run python avanza_cli.py web or tui. The web server binds loopback; pair locally and sign in. Browser trust is not account authorization. The UI owns authenticated Avanza sessions. Enable MCP, leave writes off and paper on. An operator must reload the running UI after a bridge upgrade. A newly installed proxy alone does not add kernel features.",
+      "sources": [
+        {
+          "path": "avanza_mcp/cli.py",
+          "line": 61,
+          "end_line": 113
+        },
+        {
+          "path": "docs/web.md",
+          "line": 14,
+          "end_line": 26
+        },
+        {
+          "path": "docs/operations.md",
+          "line": 306,
+          "end_line": 340
+        }
+      ]
+    },
+    {
+      "id": "startup",
+      "lane": "start",
+      "col": 4,
+      "type": "frontend",
+      "label": "Entry points",
+      "sublabel": "avanza_cli.py",
+      "explanation": "Use uv sync --locked in a trusted checkout. The console reads and operator UIs use the Avanza client. A provider-neutral stdio proxy relays MCP requests to an existing UI; it is not an independent login. The offline review subcommand works from local files, not a broker. OMP, Codex, Claude Code and Gemini CLI can use the local proxy.",
+      "sources": [
+        {
+          "path": "avanza_mcp/cli.py",
+          "line": 371,
+          "end_line": 460
+        },
+        {
+          "path": "docs/architecture.md",
+          "line": 5,
+          "end_line": 12
+        },
+        {
+          "path": "docs/operations.md",
+          "line": 45,
+          "end_line": 62
+        }
+      ]
+    },
+    {
+      "id": "direct",
+      "lane": "start",
+      "col": 5,
+      "type": "frontend",
+      "label": "Direct console",
+      "sublabel": "Preview by default",
+      "explanation": "For an operator, not an agent fallback. Read accounts, portfolio summary or positions, transactions list, search-stock, stoploss list and orders list. Orders set/delete and stoploss set/edit/delete are dry runs until --confirm. A confirmed direct CLI operation can reach Avanza; the UI paper toggle and MCP grants do not protect it. Manual live UI placement has its own typed PLACE confirmation.",
+      "sources": [
+        {
+          "path": "avanza_mcp/cli.py",
+          "line": 116,
+          "end_line": 159
+        },
+        {
+          "path": "avanza_mcp/cli.py",
+          "line": 287,
+          "end_line": 317
+        },
+        {
+          "path": "docs/operations.md",
+          "line": 133,
+          "end_line": 162
+        }
+      ]
+    },
+    {
+      "id": "context",
+      "lane": "access",
+      "col": 0,
+      "type": "database",
+      "label": "Private rules",
+      "sublabel": "Mandates + schedule",
+      "explanation": "Load the current handoff, operating instructions, mandates, memory, tracker, priority plan and every active schedule row; include hourly instructions when applicable. Templates cannot substitute for missing private files. Reviewers load binding rules, applicable sections and referenced sources. History never proves live facts. Keep accounting integrity, decision freshness, execution state and economic exposure distinct.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 29,
+          "end_line": 76
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 90,
+          "end_line": 101
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 42,
+          "end_line": 54
+        }
+      ]
+    },
+    {
+      "id": "coordinator",
+      "lane": "access",
+      "col": 1,
+      "type": "external",
+      "label": "Neon coordinator",
+      "sublabel": "Trading role only",
+      "explanation": "Neon medium coordinates. Scope one tenant, account and time window; include shared cash and constraints. Scout can collect facts and sonic handles mechanical work. Neither they nor the coordinator may decide trades or calculate parameters. The coordinator batches related findings and checks reviewer identity and fallback. An urgent decision stays separate. Do not duplicate ledgers or wake a worker for progress.",
+      "sources": [
+        {
+          "path": ".omp/config.yml",
+          "line": 1,
+          "end_line": 16
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 3,
+          "end_line": 13
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 78,
+          "end_line": 88
+        }
+      ]
+    },
+    {
+      "id": "profiles",
+      "lane": "access",
+      "col": 2,
+      "type": "messagebus",
+      "label": "MCP profiles",
+      "sublabel": "95 full · 22 review",
+      "explanation": "avanza_cli is the standard catalog. avanza_review uses mcp --review-only and exposes 22 of those 95 tools. The analyst and independent advisor can use only the latter. It rejects excluded calls before contacting the bridge, including previews, switching accounts, grants, paper actions and raw login-wide orders. Neither a client trust setting nor the tool list grants trading authority. All broker tools go through the same UI-owned bridge.",
+      "sources": [
+        {
+          "path": "avanza_mcp/mcp/server.py",
+          "line": 27,
+          "end_line": 83
+        },
+        {
+          "path": "avanza_mcp/mcp/proxy.py",
+          "line": 347,
+          "end_line": 362
+        },
+        {
+          "path": ".omp/config.yml",
+          "line": 46,
+          "end_line": 68
+        }
+      ]
+    },
+    {
+      "id": "bridge",
+      "lane": "access",
+      "col": 3,
+      "type": "messagebus",
+      "label": "Local bridge",
+      "sublabel": "Token + tenant scope",
+      "explanation": "Start with review_startup=true on status. Inspect the contract revision, review_version, account selection, sessions, paper mode, read/write state and live grants. The two status names observe the same state. Run extra inventory checks if required. Always pass tenant_session_id and account_id for scoped work. Missing support, ambiguous identity or an expired login blocks the review. UI selection cannot transfer a grant.\n\nBoth profiles · 4: avanza_status, avanza_capabilities, avanza_accounts, avanza_sessions.\n\nStandard only · 2: avanza_select_session, avanza_select_account.",
+      "sources": [
+        {
+          "path": "avanza_mcp/mcp/server.py",
+          "line": 150,
+          "end_line": 192
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1669,
+          "end_line": 1695
+        },
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 27,
+          "end_line": 52
+        }
+      ]
+    },
+    {
+      "id": "capture",
+      "lane": "access",
+      "col": 4,
+      "type": "backend",
+      "label": "Fresh inventory",
+      "sublabel": "5 fresh sources",
+      "explanation": "Collect buying power, bookings, positions, conditional stops and open orders once per account. Start the Stockholm booking window early enough to cover required history. Each source has its own observation time. Validate identities, failed rows and missing history. Distinguish provisional fills, commitments and active SELL protection. Preserve the full result privately, not the terminal preview. These observations are sequential, not atomic.\n\nBoth profiles · 3: avanza_portfolio_review, avanza_transactions, avanza_live_snapshot.\n\nStandard only · 5: avanza_portfolio, avanza_stoplosses, avanza_open_orders, avanza_open_orders_raw, avanza_ongoing_orders.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 137,
+          "end_line": 165
+        },
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 303,
+          "end_line": 351
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2409,
+          "end_line": 2428
+        }
+      ]
+    },
+    {
+      "id": "delta",
+      "lane": "access",
+      "col": 5,
+      "type": "backend",
+      "label": "Repeat screen",
+      "sublabel": "Changes + blockers",
+      "explanation": "Prompt: “Refresh the same scope. Show changed or removed instruments, shared constraints and due or unresolved items. Do not alter anything.” Pass the previous fingerprint and view=changes. Still refresh every source. Lost or evicted keys fall back to a full result. A focused exception read covers up to 20 books. An empty change list is not a full inventory, a report input or a checkpoint.\n\nBoth profiles · 4: avanza_review_evidence, avanza_instrument_stoplosses, avanza_instrument_open_orders, avanza_instrument_transactions.\n\nStandard only · 2: avanza_position, avanza_instrument_state.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_delta.py",
+          "line": 84,
+          "end_line": 115
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2442,
+          "end_line": 2456
+        },
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 26,
+          "end_line": 33
+        }
+      ]
+    },
+    {
+      "id": "feeds",
+      "lane": "evidence",
+      "col": 0,
+      "type": "cloud",
+      "label": "External sources",
+      "sublabel": "TV, SEC, FRED + feeds",
+      "explanation": "TradingView (TV) offers anonymous and authenticated views, pre-open snapshots and lists. Zacks, FMP and Polygon provide research; SEC supplies filings and FRED macro series. Authentication, provider entitlement and outages can leave gaps. Never treat a missing quote or estimate as a verified result. Configure provider access privately, not in a model prompt. These tools are not in the review profile.\n\nStandard only · 20: tv_scrape_symbol_analytics, tv_scrape_symbol_full, tv_auth_session_start, tv_auth_session_set, tv_auth_session_login_auto, tv_auth_session_status, tv_auth_session_clear, tv_auth_symbol_analytics, tv_auth_symbol_full, tv_preopen_symbol_snapshot, tv_preopen_batch_snapshot, tv_scrape_heatmap, avanza_tv_preopen_portfolio_bundle, tv_auth_watchlist, tv_auth_custom_lists, zacks_scrape_symbol, fmp_analyst_recommendations, polygon_analyst_insights, sec_filings_recent, fred_series.",
+      "sources": [
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 626,
+          "end_line": 956
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1965,
+          "end_line": 1995
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2118,
+          "end_line": 2165
+        }
+      ]
+    },
+    {
+      "id": "research",
+      "lane": "evidence",
+      "col": 1,
+      "type": "backend",
+      "label": "Research tools",
+      "sublabel": "Optional sources",
+      "explanation": "When additional evidence is needed, the coordinator can request only the necessary providers. Cross-source bundles offer per-symbol or batch context and switches for technicals, filings, analyst data and macro series. A profile-limited worker requests missing evidence from the coordinator. Never bypass the configured profile. Provider evidence does not establish a booking, venue permission or execution.\n\nStandard only · 2: data_source_status, signal_context_bundle.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2168,
+          "end_line": 2218
+        },
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 957,
+          "end_line": 1009
+        },
+        {
+          "path": "docs/architecture.md",
+          "line": 40,
+          "end_line": 63
+        }
+      ]
+    },
+    {
+      "id": "markets",
+      "lane": "evidence",
+      "col": 2,
+      "type": "backend",
+      "label": "Market context",
+      "sublabel": "Quotes, fees, venue",
+      "explanation": "For an exact instrument distinguish native prices from account performance. Verify identity, quote timestamps, currency, venue calendar, halt state, transaction costs and broker-side readiness independently. The 2026 calendar does not cover other years. A quote, public feed silence or estimated fee cannot prove eligibility. Extended-hours placement is unsupported. An account-holder courtage change is not a quote lookup; the standard profile handles it separately.\n\nBoth profiles · 5: avanza_instrument_chart, avanza_instrument_chart_bundle, avanza_venue_state, avanza_orderbook_quotes, avanza_fee_estimate.\n\nStandard only · 9: avanza_courtage_class_get, avanza_courtage_class_set, avanza_account_performance, avanza_account_cost_attribution, avanza_frozen_holdings_attribution, avanza_realtime_quotes, avanza_market_movers, avanza_index_constituents, avanza_search_stock.",
+      "sources": [
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 544,
+          "end_line": 625
+        },
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 1682,
+          "end_line": 1773
+        },
+        {
+          "path": "docs/operations.md",
+          "line": 981,
+          "end_line": 1002
+        }
+      ]
+    },
+    {
+      "id": "audits",
+      "lane": "evidence",
+      "col": 3,
+      "type": "database",
+      "label": "Plans and audits",
+      "sublabel": "No trade authority",
+      "explanation": "Distinguish mechanical findings from reviewed exceptions. Instrument filtering and cached reads cannot certify an account. Missing intent, unmatched stops, holding drift, excess or missing protection and unserved sale lots remain visible. Private registry writes require their own review and gates. They record intent, not orders. A BUY order is not restored inventory; an exception never creates protection or resets a frozen sale allowance.\n\nBoth profiles · 3: avanza_stoploss_strategy_audit, avanza_position_strategy_audit, avanza_recovery_reachability.\n\nStandard only · 10: avanza_stoploss_strategy_register_batch, avanza_position_strategy_register_batch, avanza_position_strategy_reconcile_pending, avanza_position_strategy_complete_pending, avanza_position_strategy_reconcile_campaign, avanza_position_campaign_baseline_register, avanza_position_strategy_retire, avanza_protection_gaps, avanza_sold_today_buyback_state, avanza_recent_fills_needing_protection.",
+      "sources": [
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 1019,
+          "end_line": 1082
+        },
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 1162,
+          "end_line": 1395
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 127,
+          "end_line": 140
+        }
+      ]
+    },
+    {
+      "id": "reconcile",
+      "lane": "evidence",
+      "col": 4,
+      "type": "backend",
+      "label": "Evidence checks",
+      "sublabel": "Lots, rules, expiry",
+      "explanation": "Use one as_of timestamp and an owner-verified manifest. Reconcile booked trades, master rows, sale lots, allocations, intent events and policy records by exact scope. Preserve closed or missing instruments with open obligations. Only uniquely allocated later posted fills can restore a lot. Conflicts, unverified hashes, missing mandates or history and due or expired checks become blockers. The clock does not schedule an automatic trade.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 60,
+          "end_line": 103
+        },
+        {
+          "path": "avanza_mcp/review_inventory.py",
+          "line": 84,
+          "end_line": 138
+        },
+        {
+          "path": "avanza_mcp/review_policy.py",
+          "line": 259,
+          "end_line": 300
+        }
+      ]
+    },
+    {
+      "id": "historical",
+      "lane": "evidence",
+      "col": 5,
+      "type": "backend",
+      "label": "Price paths",
+      "sublabel": "Booked sale + bars",
+      "explanation": "Optional native review for a dated sale. Check existing recorded stages on completed NYSE or Nasdaq daily bars. Report sale-relative drawdown, first crossing window, rebound and evidence gaps. The 8% alarm is not a proposed stage. Day bars do not give intraday ordering. Unsupported calendar years, ambiguous timestamps, currency, adjustments or missing coverage block conclusions. Never invent a threshold.\n\nBoth profiles · 1: avanza_review_price_path.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/portfolio_review.py",
+          "line": 75,
+          "end_line": 135
+        },
+        {
+          "path": "avanza_mcp/review_path.py",
+          "line": 269,
+          "end_line": 327
+        },
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 34,
+          "end_line": 44
+        }
+      ]
+    },
+    {
+      "id": "stop",
+      "lane": "decision",
+      "col": 0,
+      "type": "security",
+      "label": "Revise or stop",
+      "sublabel": "Back to analyst",
+      "explanation": "For REVISE, return specific discrepancies and changed dependencies to the original analyst. Rebuild the packet, link its predecessor and obtain a new independent verdict. BLOCKED, missing reviewer identity, an expired receipt, conflicting evidence or silence cannot count as approval. Ask for the missing evidence, not a substitute broker channel.",
+      "sources": [
+        {
+          "path": ".omp/agents/advisor.md",
+          "line": 10,
+          "end_line": 12
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 5,
+          "end_line": 13
+        },
+        {
+          "path": "avanza_mcp/review_packet.py",
+          "line": 271,
+          "end_line": 295
+        }
+      ],
+      "icon": "stop"
+    },
+    {
+      "id": "reviewer",
+      "lane": "decision",
+      "col": 1,
+      "type": "external",
+      "label": "Carbon advisor",
+      "sublabel": "Explicit review only",
+      "explanation": "Carbon high independently refreshes native facts via avanza_review and checks the full proposal, not just the diff. The coordinator verifies the actual model and discloses fallback, then rechecks the exact verdict locally and against fresh native evidence. Background advisors and completion probes are disabled. The 25-request soft budget signals wrap-up; exhaustion without a completed review is BLOCKED. No approval by silence.",
+      "sources": [
+        {
+          "path": ".omp/agents/advisor.md",
+          "line": 1,
+          "end_line": 12
+        },
+        {
+          "path": ".omp/config.yml",
+          "line": 18,
+          "end_line": 33
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 5,
+          "end_line": 15
+        }
+      ]
+    },
+    {
+      "id": "validation",
+      "lane": "decision",
+      "col": 2,
+      "type": "security",
+      "label": "Validate or stop",
+      "sublabel": "Scope, time, revision",
+      "explanation": "Before referral and again with the independent verdict: validate locally and recheck the original receipt against fresh native evidence. Require one decision per instrument, matched scope and fingerprint, current deadlines, complete action arguments and the immediately preceding digest on revisions. Send errors to the analyst; refresh missing evidence. Hashes cannot authenticate a reviewer or validate external dependencies. No packet authorizes execution.\n\nBoth profiles · 1: avanza_validate_review_packet.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_packet.py",
+          "line": 257,
+          "end_line": 295
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 2416,
+          "end_line": 2440
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 15
+        }
+      ]
+    },
+    {
+      "id": "analyst",
+      "lane": "decision",
+      "col": 3,
+      "type": "external",
+      "label": "Neon analyst",
+      "sublabel": "1 packet / account",
+      "explanation": "Only the high-effort slow analyst makes financial decisions and calculates order parameters. Independently refresh scoped evidence. Return one schema-1 packet per account, including each decision, rationale, constraints, risk, source references, preconditions, validity and exact proposed values. Do not include confirmation, preview or execute. Missing evidence is a blocker, not a reason to guess. A revision responds to every finding.",
+      "sources": [
+        {
+          "path": ".omp/agents/slow.md",
+          "line": 1,
+          "end_line": 12
+        },
+        {
+          "path": ".omp/config.yml",
+          "line": 1,
+          "end_line": 10
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 3,
+          "end_line": 15
+        }
+      ]
+    },
+    {
+      "id": "report",
+      "lane": "decision",
+      "col": 4,
+      "type": "database",
+      "label": "Private reports",
+      "sublabel": "6 files · 1 digest",
+      "explanation": "The offline review command reads approved inputs under output/. Omit the output directory for a summary. A new private directory receives review.json, review.md, coverage.json, scheduler.json, governance.json and operator.json. Route the short queue, facts and blockers to the analyst. Rebuild with the packet and verdict. It cannot open an Avanza session, update authority or publish a governance checkpoint.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_io.py",
+          "line": 124,
+          "end_line": 165
+        },
+        {
+          "path": "avanza_mcp/review_report.py",
+          "line": 147,
+          "end_line": 204
+        },
+        {
+          "path": "docs/mcp-performance.md",
+          "line": 48,
+          "end_line": 62
+        }
+      ]
+    },
+    {
+      "id": "budget",
+      "lane": "decision",
+      "col": 5,
+      "type": "database",
+      "label": "Usage budget",
+      "sublabel": "Optional work only",
+      "explanation": "Use review --usage-only with an explicit stats database, session, interval and limits. Compare cached and uncached input, output and estimated cost by model and channel. Equal scoped arguments and results can identify duplicate observations. Missing, stale, unpriced or over-budget data stops optional work, not independent review, required refreshes, readbacks or safety cleanup.",
+      "sources": [
+        {
+          "path": "avanza_mcp/review_usage.py",
+          "line": 217,
+          "end_line": 256
+        },
+        {
+          "path": "avanza_mcp/review_io.py",
+          "line": 151,
+          "end_line": 165
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 9,
+          "end_line": 11
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "lane": "action",
+      "col": 0,
+      "type": "frontend",
+      "label": "Report only",
+      "sublabel": "No order or grant",
+      "explanation": "Example: “Show the reviewed outcome, the actual reviewer and any fallback, remaining blockers, evidence times and next review. Do not trade.” A no-action conclusion, a review-only request or withheld approval ends here. Update only the authorized handoff. Do not turn analysis into a commitment or interpret a goal as a standing order.",
+      "sources": [
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 90,
+          "end_line": 123
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 11,
+          "end_line": 17
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 42,
+          "end_line": 54
+        }
+      ]
+    },
+    {
+      "id": "consent",
+      "lane": "action",
+      "col": 1,
+      "type": "security",
+      "label": "Owner decision",
+      "sublabel": "Separate approval",
+      "explanation": "Only a current trading-assistant session with explicit approval of the unchanged, independently reviewed plan can proceed. Bind the exact tenant, account, instrument, side, quantity, terms, validity and intent to this revision. A different price, new constraint or expired approval stops the action. A reviewer verdict alone is not consent.",
+      "sources": [
+        {
+          "path": ".omp/RULES.md",
+          "line": 13,
+          "end_line": 17
+        },
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 10,
+          "end_line": 14
+        },
+        {
+          "path": "INSTRUCTIONS/PROVIDER_ENTRYPOINT.md",
+          "line": 17,
+          "end_line": 25
+        }
+      ],
+      "icon": "person"
+    },
+    {
+      "id": "executor",
+      "lane": "action",
+      "col": 2,
+      "type": "external",
+      "label": "Hydrogen executor",
+      "sublabel": "Refresh or halt",
+      "explanation": "The coordinator dispatches only the approved plan through avanza_cli. The executor must match fresh holdings, stops, orders, buying power, timing, venue and all other preconditions before each action. It cannot resize, reprice, turn off paper mode or grant itself access. Missing, stale or changed evidence stops execution. Process one mutation sequence at a time.",
+      "sources": [
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 1,
+          "end_line": 16
+        },
+        {
+          "path": ".omp/config.yml",
+          "line": 56,
+          "end_line": 68
+        },
+        {
+          "path": ".omp/RULES.md",
+          "line": 15,
+          "end_line": 17
+        }
+      ]
+    },
+    {
+      "id": "grant",
+      "lane": "action",
+      "col": 3,
+      "type": "security",
+      "label": "Live gate",
+      "sublabel": "R/W + exact grant",
+      "explanation": "Operator-controlled, in-memory permission for this tenant and account. A live call also needs paper mode off and confirm=true. Enabling via Web turns paper mode off on success; the MCP authorization tool does not. Re-authentication and expiry clear affected grants. R/W off or restart clears all. The operator must verify the final authorization state. A blocked live request must never silently become a paper request.\n\nStandard only · 2: avanza_live_session_authorize, avanza_live_session_revoke.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1282,
+          "end_line": 1299
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 1695,
+          "end_line": 1717
+        },
+        {
+          "path": "docs/operations.md",
+          "line": 348,
+          "end_line": 382
+        }
+      ],
+      "tag": "Paper off + confirm",
+      "yOffset": -45
+    },
+    {
+      "id": "paper",
+      "lane": "action",
+      "col": 3,
+      "type": "database",
+      "label": "Paper ledger",
+      "sublabel": "Simulation only",
+      "explanation": "Only for separately approved simulation. Use distinct paper operations and verify local orders, events, limits and positions. Paper session_id groups the strategy ledger, not the Avanza tenant. Local orders or simulated fills never prove a broker execution. Standard MCP can change paper state with live writes off. The review-only profile cannot.\n\nStandard only · 11: avanza_paper_stoploss_set, avanza_paper_orders, avanza_paper_positions, avanza_paper_trades, avanza_paper_session_summary, avanza_paper_order_set, avanza_paper_order_exit, avanza_paper_risk_state, avanza_scalp_watchlist_set, avanza_scalp_watchlist_get, avanza_paper_cancel.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 4272,
+          "end_line": 4298
+        },
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 1774,
+          "end_line": 1968
+        },
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 10,
+          "end_line": 16
+        }
+      ],
+      "yOffset": 45
+    },
+    {
+      "id": "broker",
+      "lane": "action",
+      "col": 4,
+      "type": "cloud",
+      "label": "Avanza orders",
+      "sublabel": "Terms locked",
+      "explanation": "The authenticated kernel is the execution boundary. An unconfirmed request previews; a confirmed live request must pass all checks. A stop needs auditable intent, reason and verified monetary currency where applicable. Editing a stop deletes and replaces it; check for partial failure. An accepted request is not a fill. A stop can fail or remain unfilled across gaps and halts.\n\nStandard only · 9: avanza_stoploss_set, avanza_stoploss_set_batch, avanza_order_set, avanza_order_edit, avanza_open_order_edit, avanza_order_delete, avanza_open_order_cancel, avanza_stoploss_delete, avanza_stoploss_edit.",
+      "sources": [
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 4052,
+          "end_line": 4083
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 4226,
+          "end_line": 4270
+        },
+        {
+          "path": "avanza_mcp/mcp/catalog.py",
+          "line": 1970,
+          "end_line": 2177
+        }
+      ]
+    },
+    {
+      "id": "readback",
+      "lane": "action",
+      "col": 5,
+      "type": "security",
+      "label": "Read back",
+      "sublabel": "Verify or halt",
+      "explanation": "Read the actual account and order identity, exposure, fills, failed rows and protection after each operation. Compare intended versus remaining quantities. Preserve partial fills even if later cancelled. On rejection, ambiguity or partial success, stop: report completed, failed and unattempted steps. Never blindly retry. Check authorization is off when required, record the outcome and next due review. Separate real observations from estimates.\n\nBoth profiles · 1: avanza_verify_no_raw_failed_orders.\n\nStandard only · 1: avanza_verify_protection.",
+      "sources": [
+        {
+          "path": ".omp/agents/avanza-executor.md",
+          "line": 14,
+          "end_line": 16
+        },
+        {
+          "path": "avanza_mcp/core/bridge.py",
+          "line": 3651,
+          "end_line": 3674
+        },
+        {
+          "path": "docs/strategy-governance.md",
+          "line": 234,
+          "end_line": 246
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "request-role",
+      "from": "request",
+      "to": "role",
+      "variant": "emphasis"
+    },
+    {
+      "id": "role-dev",
+      "from": "role",
+      "to": "dev",
+      "variant": "default",
+      "label": "dev",
+      "role": "branch"
+    },
+    {
+      "id": "startup-host",
+      "from": "startup",
+      "to": "host",
+      "variant": "default",
+      "label": "UI"
+    },
+    {
+      "id": "startup-direct",
+      "from": "startup",
+      "to": "direct",
+      "variant": "default",
+      "label": "CLI"
+    },
+    {
+      "id": "host-bridge",
+      "from": "host",
+      "to": "bridge",
+      "variant": "security",
+      "label": "enabled"
+    },
+    {
+      "id": "role-coordinator",
+      "from": "role",
+      "to": "coordinator",
+      "variant": "security",
+      "label": "assigned",
+      "route": "straight",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "context-coordinator",
+      "from": "context",
+      "to": "coordinator",
+      "variant": "default",
+      "label": "rules"
+    },
+    {
+      "id": "coordinator-profiles",
+      "from": "coordinator",
+      "to": "profiles",
+      "variant": "emphasis"
+    },
+    {
+      "id": "profiles-bridge",
+      "from": "profiles",
+      "to": "bridge",
+      "variant": "emphasis",
+      "label": "/call"
+    },
+    {
+      "id": "bridge-capture",
+      "from": "bridge",
+      "to": "capture",
+      "variant": "emphasis",
+      "label": "scope"
+    },
+    {
+      "id": "capture-delta",
+      "from": "capture",
+      "to": "delta",
+      "variant": "dashed",
+      "label": "repeat",
+      "role": "branch"
+    },
+    {
+      "id": "capture-reconcile",
+      "from": "capture",
+      "to": "reconcile",
+      "variant": "emphasis",
+      "label": "full"
+    },
+    {
+      "id": "bridge-audits",
+      "from": "bridge",
+      "to": "audits",
+      "variant": "dashed",
+      "label": "optional",
+      "role": "branch"
+    },
+    {
+      "id": "audits-markets",
+      "from": "audits",
+      "to": "markets",
+      "variant": "dashed",
+      "label": "check",
+      "role": "branch"
+    },
+    {
+      "id": "markets-research",
+      "from": "markets",
+      "to": "research",
+      "variant": "dashed",
+      "label": "extra",
+      "role": "branch"
+    },
+    {
+      "id": "research-feeds",
+      "from": "research",
+      "to": "feeds",
+      "variant": "default",
+      "label": "read"
+    },
+    {
+      "id": "historical-reconcile",
+      "from": "historical",
+      "to": "reconcile",
+      "variant": "dashed",
+      "label": "sale"
+    },
+    {
+      "id": "reconcile-report",
+      "from": "reconcile",
+      "to": "report",
+      "variant": "emphasis"
+    },
+    {
+      "id": "budget-report",
+      "from": "budget",
+      "to": "report",
+      "variant": "security",
+      "label": "limit"
+    },
+    {
+      "id": "report-analyst",
+      "from": "report",
+      "to": "analyst",
+      "variant": "emphasis",
+      "label": "queue"
+    },
+    {
+      "id": "analyst-validation",
+      "from": "analyst",
+      "to": "validation",
+      "variant": "emphasis",
+      "label": "plan"
+    },
+    {
+      "id": "validation-reviewer",
+      "from": "validation",
+      "to": "reviewer",
+      "variant": "security",
+      "label": "valid"
+    },
+    {
+      "id": "reviewer-stop",
+      "from": "reviewer",
+      "to": "stop",
+      "variant": "security",
+      "label": "issues",
+      "role": "error"
+    },
+    {
+      "id": "reviewer-consent",
+      "from": "reviewer",
+      "to": "consent",
+      "variant": "security",
+      "label": "rechecked",
+      "route": "straight",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "consent-answer",
+      "from": "consent",
+      "to": "answer",
+      "variant": "default",
+      "label": "no",
+      "role": "branch"
+    },
+    {
+      "id": "consent-executor",
+      "from": "consent",
+      "to": "executor",
+      "variant": "security",
+      "label": "yes"
+    },
+    {
+      "id": "executor-grant",
+      "from": "executor",
+      "to": "grant",
+      "variant": "security",
+      "label": "live"
+    },
+    {
+      "id": "executor-paper",
+      "from": "executor",
+      "to": "paper",
+      "variant": "dashed",
+      "label": "paper",
+      "role": "branch"
+    },
+    {
+      "id": "grant-broker",
+      "from": "grant",
+      "to": "broker",
+      "variant": "security",
+      "label": "pass"
+    },
+    {
+      "id": "broker-readback",
+      "from": "broker",
+      "to": "readback",
+      "variant": "emphasis",
+      "label": "verify"
+    }
+  ],
+  "mainPath": [
+    "request",
+    "role",
+    "coordinator",
+    "profiles",
+    "bridge",
+    "capture",
+    "reconcile",
+    "report"
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Explore all 95 tools",
+      "items": [
+        "Select a step, then Explain for names and access.",
+        "Review workers see 22 tools through the same UI."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Keep evidence fresh",
+      "items": [
+        "Repeat screens still fetch all five sources.",
+        "Only full captures feed reports. Audit separately."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Approval is not execution",
+      "items": [
+        "A revised plan needs a new independent verdict.",
+        "A failed readback stops the sequence. Never retry blindly."
+      ]
+    }
+  ]
+}

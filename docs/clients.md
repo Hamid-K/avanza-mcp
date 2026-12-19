@@ -29,6 +29,22 @@ point references them by their canonical paths rather than duplicating them
 for each provider. Runtime logs and session files also remain in their existing
 locations; provider-specific copies are not created.
 
+### Agent startup
+
+Open the checkout root so the client sees the shared entry point. Follow
+[role and approval](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#role-and-approval)
+first. Start from the [prompt examples](../README.md#example-prompts) and
+read only the [tool group](../README.md#available-mcp-tools) needed for the
+task. The interactive [operating map](diagrams/avanza.html) and
+[before/after comparison](diagrams/review-shift.html) are for people, not
+startup context. Do not paste their source into an agent prompt.
+
+For trading work, load the required private context, then follow the
+[deterministic review route](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#deterministic-review-route).
+A published template does not update an existing private goal, saved prompt,
+scheduled job or running session. Verify the actual tool profile and bridge
+on each client. Do not assume it inherits OMP's model routing or permissions.
+
 ## Switching Clients
 
 1. Before leaving a substantial session, update
@@ -39,8 +55,9 @@ locations; provider-specific copies are not created.
 3. Start the next client in this repository. Its provider entry point resolves
    to the same canonical instructions.
 4. Verify the handoff against current Git status and runtime state. For account
-   work, call `avanza_status` or `avanza_capabilities` and refresh broker state;
-   never inherit a previous client's claim that data is current.
+   work, start with `avanza_status` and `review_startup=true`. Recheck scope
+   and refresh native evidence. Prior receipts and packet revisions are
+   references, not proof of freshness or authorization.
 
 ## Common MCP Transport
 
@@ -71,8 +88,8 @@ Open OMP at the repository root with `uv` on `PATH`. `.omp/mcp.json` registers
 Both connect to the same operator-controlled UI; neither authenticates a
 separate session. Only the operator should reload the UI when upgrading the
 bridge. Check the actual mode and grants after a restart. In a fresh OMP
-session, verify both profiles in `/mcp list` and the three deterministic
-review tools in the running bridge's `avanza_status` with `review_startup=true`
+session, verify both profiles in `/mcp list` and the four review features
+in the running bridge's `avanza_status` with `review_startup=true`
 before relying on the [review workflow](mcp-performance.md#deterministic-review-workflow).
 A new proxy catalog alone does not upgrade the running bridge.
 
@@ -89,6 +106,11 @@ independent verdict on the exact current packet. The 25-request soft budget
 is a wrap-up signal, not an approval deadline; a stopped review is incomplete.
 Developer tasks and prompt changes require Astra 6.3. See `.omp/RULES.md`.
 Keep local credentials, runtime data and personal overrides out of Git.
+
+For the other clients below, append `--review-only` after `mcp` to register
+the restricted profile instead of the standard catalog. Register it under a
+distinct client name if both are needed. Do not let a restricted reviewer
+fall back to the standard profile.
 
 ### Codex
 

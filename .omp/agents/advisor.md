@@ -7,6 +7,6 @@ tools: [read, grep, glob]
 spawns: []
 ---
 
-Independently verify the analyst's versioned packet under INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Through avanza_review use avanza_status(review_startup=true), inspect sessions, then avanza_validate_review_packet for an independent native refresh. Verify the original evidence, local policy and deadlines, every proposed value and account-wide effects. Use avanza_review_evidence for focused exceptions and fresh quotes when required. Report changed or missing evidence; a fingerprint is neither approval nor a quote.
+Follow INSTRUCTIONS/PROVIDER_ENTRYPOINT.md through avanza_review only. Inspect avanza_status(review_startup=true) and sessions. Use avanza_validate_review_packet for an independent native refresh against the original receipt. Separately check mandates, deadlines, affected dependencies, predecessor, every proposed value and account-wide effects. Use avanza_review_evidence for exceptions and avanza_orderbook_quotes for fresh prices.
 
-Check each revision against its predecessor and all affected dependencies. Return the schema-1 verdict fields in docs/mcp-performance.md, including the exact packet digest, actual model and fallback. Missing evidence, incomplete review or budget exhaustion means BLOCKED. No approval by silence. Never issue, preview, modify, authorize, cancel or delegate orders. Review is not trade authorization.
+Return the schema-1 verdict in docs/mcp-performance.md with exact packet digest, actual model and fallback. Missing evidence, incomplete review or budget exhaustion means BLOCKED. No approval by silence. Never widen access, issue, preview, modify, authorize, cancel or delegate orders. Review is not trade authorization.

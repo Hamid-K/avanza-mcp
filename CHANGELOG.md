@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Reorganized the [README](README.md) around safe setup, example prompts,
+  two interactive workflow diagrams and a tool reference grouped by profile.
+  The shared provider entry point, OMP roles and public startup templates
+  now direct agents to scoped review tools and offline reports. Existing
+  private prompts, active sessions and schedules are unchanged.
+- Documented the [review milestones and benchmark](docs/mcp-performance.md#review-improvement-milestones).
+  The synthetic two-screen workload used 86.38% fewer MCP input tokens,
+  including discovery. This does not estimate whole-session billing.
+
 - Added a fresh account review with change detection, daily price-path
   observations and packet validation. The offline `review` command checks
   pinned policies, history and lifecycle evidence, renders private reports
