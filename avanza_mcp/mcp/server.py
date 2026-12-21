@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 # Positive selection: a new tool is never exposed to reviewers by default.
 REVIEW_ACCOUNT_TOOLS = {
-    "avanza_portfolio_review", "avanza_validate_review_packet", "avanza_review_price_path",
+    "avanza_portfolio_review", "avanza_validate_review_packet", "avanza_review_price_path", "avanza_review_registry",
     "avanza_review_evidence", "avanza_position_strategy_audit", "avanza_stoploss_strategy_audit",
     "avanza_live_snapshot", "avanza_instrument_stoplosses", "avanza_instrument_open_orders",
     "avanza_transactions", "avanza_instrument_transactions", "avanza_verify_no_raw_failed_orders",
@@ -69,6 +69,9 @@ def mcp_tools_catalog(*, review_only: bool = False) -> list[dict[str, Any]]:
 
         if review_only:
             properties.pop("session_id", None)
+            if name == "avanza_portfolio_review":
+                # Only the standard coordinator proxy can create a private capture file.
+                properties.pop("pin_capture", None)
             if name == "avanza_instrument_open_orders":
                 # The raw order envelope is login-wide, not instrument-scoped.
                 properties.pop("include_raw", None)

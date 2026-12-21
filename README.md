@@ -2,7 +2,7 @@
 
 Monitor an Avanza portfolio, reconcile orders and stop-losses, and review changes from a **local web app, terminal UI, CLI or MCP client**. The authenticated UI owns the Avanza sessions. Agents can inspect the same accounts through a local proxy without receiving your login credentials.
 
-[Quick start](#quick-start) · [Workflow map](#how-a-review-works) · [Connect an agent](#mcp-server-registration--run) · [Example prompts](#example-prompts) · [95 MCP tools](#available-mcp-tools) · [Safety](#safety) · [Development](#development)
+[Quick start](#quick-start) · [Workflow map](#how-a-review-works) · [Connect an agent](#mcp-server-registration--run) · [Example prompts](#example-prompts) · [96 MCP tools](#available-mcp-tools) · [Safety](#safety) · [Development](#development)
 
 > [!WARNING]
 > Experimental software using an unofficial API. Start with **paper mode on** and **MCP writes off**. The standard MCP profile can still change local paper state. For analysis without even order previews, use `--review-only`. A confirmed direct CLI order goes to Avanza, not the UI's paper ledger.
@@ -39,7 +39,7 @@ Prefer another interface? Run **one UI at a time** per checkout. Direct account 
 
 [Interactive operating map](docs/diagrams/avanza.html) · [Full-size SVG](docs/diagrams/avanza.svg) · [Editable Archify source](docs/diagrams/avanza.json)
 
-Open the HTML locally in a browser. On GitHub, download the file first. Select a step and choose **Explain** for example prompts, rules, source locations and exact tool names by access profile. The map covers all 95 tools; the 22 review tools are a subset, not an additional server login.
+Open the HTML locally in a browser. On GitHub, download the file first. Select a step and choose **Explain** for example prompts, rules and source locations. The diagrams are snapshots of the first deterministic workflow at `366dd18`. Review v2 adds [read-only registry checks and pinned handoffs](docs/mcp-performance.md#registry-and-campaign-checks). Use the current [tool table](#available-mcp-tools) for access.
 
 ### What moved from prompts to Python
 
@@ -78,12 +78,12 @@ The dashed boxes mark manual steps the workflow replaces, not removed APIs or op
 3. Reload the client. Check `tools/list`, then call `avanza_status` with `{"review_startup":true}`. Inspect the sessions, active account, grants, mode, `mcp_contract_revision` and `review_version`. The compact status lists review features, **not** the full tool catalog. `avanza_capabilities` observes the same state.
 4. Verify the intended login and account. Call `avanza_sessions` and `avanza_accounts` when required. Use explicit `tenant_session_id` **and** `account_id` on scoped requests. Never guess from UI selection or reuse identifiers from another login. Paper `session_id` groups ledger activity; it is not the tenant ID.
 
-The proxy forwards calls to the UI's token-protected localhost bridge. It cannot authenticate to Avanza on its own. Remote-only HTTP clients cannot register this stdio command directly. A newly installed proxy does not upgrade a running UI: if `review_version: 1` or a required capability is missing, ask the operator to reload the UI and recheck the actual state. Do not bypass MCP.
+The proxy forwards calls to the UI's token-protected localhost bridge. It cannot authenticate to Avanza on its own. Remote-only HTTP clients cannot register this stdio command directly. Check for **`review_version: 2`** in compact status and `avanza_review_registry` in both profiles. The dashboard package version is separate. If either check fails, the operator should reload the UI when safe and open a fresh client session. Do not bypass MCP.
 
 | Profile | Who uses it | Boundary |
 |---|---|---|
-| `avanza_review` · `mcp --review-only` | Analyst and independent advisor | 22 allowlisted reads. Rejects previews, writes, grants, account switching and credential management before forwarding. |
-| `avanza_cli` · `mcp` | Standard client; separately authorized execution worker | All 95 tools. Availability is not permission. Live calls still need every [safety check](#safety). |
+| `avanza_review` · `mcp --review-only` | Analyst, evidence support and independent advisor | 23 allowlisted reads. Metadata validation cannot commit changes. No order previews, writes, grants, account switching or credential management. |
+| `avanza_cli` · `mcp` | Standard client; separately authorized execution worker | All 96 tools. Availability is not permission. Live calls still need every [safety check](#safety). |
 
 <details>
 <summary>First read: example MCP tool names and arguments</summary>
@@ -115,6 +115,8 @@ Check `sources`, `book_count`, `returned_count`, `blockers` and per-instrument f
 
 ### Example prompts
 
+In OMP, run **`/avanza-review on`** before trading work and check `/avanza-review status`. The [project guard](docs/clients.md#omp) restricts tools, not trading permissions. It also activates on a named trading-worker dispatch. Start a separate developer session for code changes.
+
 **Developer session** — the default role, with no trading authority:
 
 > Explain how repeat reviews handle expired evidence. Cite the implementation and tests. Do not edit files or access accounts.
@@ -131,11 +133,11 @@ The [provider entry point](INSTRUCTIONS/PROVIDER_ENTRYPOINT.md) is shared by `AG
 
 ### From capture to verdict
 
-1. **Capture.** Ask `avanza_portfolio_review` for the exact tenant, account and `transactions_from` date covering all required bookings. It refreshes buying power, bookings, positions, stops and orders. Reads are sequential, not atomic. Keep the original full response privately.
-2. **Screen.** For another pass, send `view: "changes"` and the previous `evidence_fingerprint` as `previous_fingerprint`. Fresh reads still occur. Missing indexes return full data. Inspect removed instruments, shared constraints and blockers. Use `avanza_review_evidence` for focused exceptions and `avanza_review_price_path` for previously recorded stages, not invented thresholds.
-3. **Reconcile.** The offline command joins a full capture with dated policy, bookings, lifecycle events and source references. A delta alone cannot produce a complete report. A successfully rendered report may still say `BLOCKED`.
-4. **Review.** The analyst returns one versioned packet per account. Validate it locally and with `avanza_validate_review_packet` before referral and again with the matching verdict. Changed terms go back to the analyst for a new revision and independent review. A digest does not prove reviewer identity.
-5. **Stop or hand back.** Report missing evidence, the reviewed proposal or a no-action decision. No verdict grants trading authority. Full-account governance checks, execution preflight and post-action readback remain separate.
+1. **Choose the purpose.** `governance` is the default. Live grants block a disarmed checkpoint. For observation during an authorized live session, explicitly use `review_mode: "operational"` throughout. It preserves safety flags and all other blockers, cannot certify governance and never changes permissions.
+2. **Capture once per scope.** The coordinator uses `avanza_portfolio_review` with explicit login, account and booking start. On the standard stdio profile, `pin_capture: true` privately saves the full result and returns a small `capture_ref`. Workers refresh independently with `view: "summary"`. For repeats use `view: "changes"` plus `previous_fingerprint`; inspect blockers, removals and shared changes. Neither projection is a report input.
+3. **Check the details.** Use `avanza_review_evidence` for exceptions and `avanza_review_price_path` for recorded stages. For registry maintenance, use `avanza_review_registry` with `describe`, then check the exact `registry_actions`. Never put metadata operations in a broker order list.
+4. **Build the handoff.** The analyst supplies decisions, not hashes. The offline `review` command binds them to the full capture and verified sources. Only `READY_FOR_REVIEW` can emit a `handoff-*.json`. If blocked, follow the returned field and next step rather than reading source code.
+5. **Challenge independently.** Use `avanza_validate_review_packet` with the handoff reference before referral, during independent review and again with the exact verdict. Revalidate offline too. Any change requires a new revision and fresh review. The reviewer never grants authorization; full audits, preflight and readback remain separate.
 
 [Review inputs and complete examples](docs/mcp-performance.md#deterministic-review-workflow) · [Packet and verdict fields](docs/mcp-performance.md#versioned-analyst-packet-and-verdict) · [Strategy governance](docs/strategy-governance.md)
 
@@ -144,12 +146,13 @@ The [provider entry point](INSTRUCTIONS/PROVIDER_ENTRYPOINT.md) is shared by `AG
 | Project role | Configured model | Responsibility |
 |---|---|---|
 | Coordinator | Neon medium | Scope and route work. Relay facts and reviewed plans without changing terms. |
+| `avanza-support` | Flash Lite low | Retrieve scoped facts only; no decisions, verdicts or actions. |
 | `slow` | Neon high | Make financial judgments and calculate all proposed parameters. Never execute. |
 | `advisor` | Carbon high | Independently refresh evidence and check every value. Return `APPROVE`, `REVISE` or `BLOCKED`. |
 | `avanza-executor` | Hydrogen low | Act only on a separately approved, unchanged plan. Stop on discrepancies and verify each result. |
 | Developer | Astra 6.3 | Only this model may edit code, tests, configuration, docs or prompts, with current-thread approval for that change. |
 
-These are [project settings](.omp/config.yml), not global defaults. Verify the actual model and report any reviewer fallback. Automatic advisors and progress probes are off; `/advisor off` does not disable explicit independent review. The advisor's 25-request soft budget is not approval by timeout. Missing or stale usage data stops **optional** work only. See [project rules](.omp/RULES.md) and [usage accounting](docs/mcp-performance.md#review-usage-and-duplicate-work).
+These are [project settings](.omp/config.yml), not global defaults. Verify the actual reviewer and any fallback. Automatic advisors and progress probes are off; `/advisor off` does not disable explicit review. The OMP guard caps each advisor at **25 model requests**, including revisions in that worker. An incomplete or aborted review is blocked, never approved. Missing usage data stops **optional** work only. See [project rules](.omp/RULES.md) and [usage accounting](docs/mcp-performance.md#review-usage-and-duplicate-work).
 
 ## Commands
 
@@ -175,7 +178,7 @@ uv run python avanza_cli.py review --input output/run.json
 uv run python avanza_cli.py review --input output/run.json --output-dir output/run-review
 ```
 
-The first command prints an operator summary. The second requires a **new** directory and writes `review.json`, `review.md`, `coverage.json`, `scheduler.json`, `governance.json` and `operator.json` with a common digest. Supply `--stats-db` only with a matching `usage` request. The command does not log in, trade, publish evidence or update standing instructions.
+The first command prints an operator summary. The second requires a **new** directory and writes `review.json`, `review.md`, `coverage.json`, `scheduler.json`, `governance.json` and `operator.json` with a common digest, plus a pinned handoff for each ready account. Supply `--stats-db` only with a matching `usage` request. The command does not log in, trade, publish governance evidence or update standing instructions.
 
 ### Textual TUI
 
@@ -213,10 +216,10 @@ Native price bars come from Avanza. TradingView is a separate optional view. Est
 
 ## Available MCP Tools
 
-The [standard catalog](avanza_mcp/mcp/catalog.py) has **95 tools**. The first group is also available through the [22-tool review profile](avanza_mcp/mcp/server.py). All other groups require the standard profile. Expand a group for the exact call names. Use the running client's `tools/list` for argument schemas; tool availability never overrides the controls above.
+The [standard catalog](avanza_mcp/mcp/catalog.py) has **96 tools**. The first group is also available through the [23-tool review profile](avanza_mcp/mcp/server.py). All other groups require the standard profile. Expand a group for exact call names. Use `tools/list` for current argument schemas; availability never overrides the controls above.
 
 <details open>
-<summary><strong>Both profiles · 22</strong> — startup, screening, evidence and checks</summary>
+<summary><strong>Both profiles · 23</strong> — startup, screening, evidence and checks</summary>
 
 | Tool | Purpose |
 |---|---|
@@ -224,7 +227,8 @@ The [standard catalog](avanza_mcp/mcp/catalog.py) has **95 tools**. The first gr
 | `avanza_capabilities` | Observe the same capability and safety state as status. |
 | `avanza_sessions` | List authenticated tenant sessions. |
 | `avanza_accounts` | List accounts for the specified login. |
-| `avanza_portfolio_review` | Refresh one account and booking window; return the full inventory or changes. |
+| `avanza_portfolio_review` | Refresh one account and booking window; return the full inventory, summary or changes. |
+| `avanza_review_registry` | Describe or validate position-plan registration, campaign reconciliation or baseline registration. Never writes or authorizes. |
 | `avanza_review_evidence` | Return the account exception index or fresh details for up to 20 instruments. |
 | `avanza_review_price_path` | Check recorded sale stages against verified completed daily bars. |
 | `avanza_validate_review_packet` | Recheck native evidence and validate a packet, predecessor and optional verdict. |

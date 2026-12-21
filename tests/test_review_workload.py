@@ -6,6 +6,7 @@ from collections import Counter
 import pytest
 
 from avanza_mcp.mcp.proxy import mcp_tool_response
+from avanza_mcp.review_delta import capture_summary
 from tests.test_portfolio_review import START, make_review
 from tests.test_position_strategy_audit import ACCOUNT, kernel, stop
 
@@ -70,9 +71,15 @@ def test_screening_coverage_and_payload(kernel, monkeypatch, tmp_path, drift):
     changed = read("avanza_portfolio_review", {**scope, "view": "changes",
                                                   "previous_fingerprint": capture["evidence_fingerprint"]})
     assert {r["orderbook_id"] for r in changed["rows"]} == (set(books[2:6]) if drift else set())
-    samples = {"baseline": _text(baseline), "fresh": _text(fresh), "repeat": _text({"avanza_portfolio_review": changed})}
+    brief = capture_summary(capture)
+    assert brief["orderbook_ids"] == books and brief["omitted_row_count"] == len(books)
+    assert brief["book_blockers"] == {b: r["blockers"] for b, r in current.items() if r["blockers"]}
+    assert "rows" not in brief and "receipt_sha256" not in brief
+    samples = {"baseline": _text(baseline), "fresh": _text(fresh), "repeat": _text({"avanza_portfolio_review": changed}),
+               "summary": _text({**fresh, "avanza_portfolio_review": brief})}
     lengths = {name: len(payload.encode()) for name, payload in samples.items()}
     assert lengths["fresh"] < lengths["baseline"] and lengths["repeat"] < lengths["fresh"]
+    assert lengths["summary"] < lengths["fresh"] / 4
     for name, payload in samples.items():
         (tmp_path / f"{name}.txt").write_text(payload, encoding="utf-8")
     print(json.dumps({"drift": drift, "bytes": lengths, "baseline_reads": before, "fresh_reads": after}, sort_keys=True))

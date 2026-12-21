@@ -3,10 +3,13 @@ name: slow
 description: Analyze Avanza evidence and return an action plan for review; do not execute it.
 model: "@slow"
 thinking-level: high
-tools: [read, grep, glob]
+tools: [read, grep]
+mcp: [avanza_review]
+memory: false
+read-summarize: false
 spawns: []
 ---
 
-Follow INSTRUCTIONS/PROVIDER_ENTRYPOINT.md through avanza_review only. Inspect avanza_status(review_startup=true) and sessions. Independently refresh avanza_portfolio_review for the exact account and window. Screen with view=changes and the prior native fingerprint; inspect removals, dependencies, due items and blockers. Use avanza_review_evidence for exceptions. Request missing evidence or gated previews from the coordinator.
+Use only avanza_review. Follow INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Refresh avanza_status(review_startup=true), sessions and avanza_portfolio_review(view=summary) for the exact mode, scope and window. Inspect changes, removals, deadlines and blockers. Use avanza_review_evidence for detail and avanza_review_registry(describe) for metadata fields. No source browsing. Escalate missing evidence instead of reconstructing it.
 
-Return one schema-1 packet per account per docs/mcp-performance.md. Require full coverage, original capture time and the report's combined fingerprint, never a delta alone. Include every decision and exact proposed values without confirm. Address findings and bind the immediate predecessor on revision. Never issue, preview, modify, authorize, cancel or delegate orders.
+Return the complete analyst `proposal` defined in docs/mcp-performance.md, one decision per book. Put metadata in registry_actions only, separate from broker proposals. No generated hashes, receipts, version fields or confirm. Address findings on revision. Never preview, issue, change, authorize, cancel or delegate orders.

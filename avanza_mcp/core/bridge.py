@@ -28,7 +28,7 @@ from avanza_mcp.core.position_strategy import (
     _REGULAR_BUCKETS, _WORKING_ORDER_STATUSES, _native_order_status, _native_orders,
     evidence_digest, native_quantity,
 )
-from avanza_mcp.core.review import review_evidence
+from avanza_mcp.core.review import canonical_position, review_evidence
 from avanza_mcp.external import feeds, tradingview_data as tv_data, zacks as zacks_feed
 from avanza_mcp.external.tradingview_data import (
     tradingview_heatmap_snapshot,
@@ -133,9 +133,11 @@ from avanza_mcp.rendering import (
     position_order_book_id,
     rows_as_dicts,
 )
-from avanza_mcp.review_contract import exact_scope as review_scope, require, text
+from avanza_mcp.review_contract import REGISTRY_TOOLS, exact_scope as review_scope, require, review_mode, text
 from avanza_mcp.review_delta import packet_evidence, project_capture
+from avanza_mcp.review_feedback import ReviewIssue, blocked_review, require_packet_inputs, review_steps
 from avanza_mcp.review_packet import validate_review_packet
+from avanza_mcp.review_registry import review_registry
 from avanza_mcp.stoploss_rules import validate_valid_until
 from avanza_mcp.stoploss_strategy_registry import (
     StopLossStrategyRegistry,
@@ -1339,9 +1341,10 @@ class CoreBridgeMixin:
         compact: bool = False,
         review_request: dict[str, Any] | None = None,
         portfolio_sources: dict[str, Any] | None = None,
+        registry_books: set[str] | None = None,
     ) -> dict[str, Any]:
         """Audit exact account exposure, optionally restricted to instruments."""
-        if (review_request is not None or portfolio_sources is not None) and (not refresh or prune_stale):
+        if (review_request is not None or portfolio_sources is not None or registry_books is not None) and (not refresh or prune_stale):
             raise ValueError("Review evidence requires a fresh, read-only audit.")
         if portfolio_sources is not None and (review_request is not None or orderbook_ids is not None):
             raise ValueError("Portfolio review requires a full account inventory.")
@@ -1507,7 +1510,8 @@ class CoreBridgeMixin:
             "complete": complete,
             "review_required": not complete,
             "governance_complete": governance_complete if account_checkpoint else False,
-            "governance_review_eligible": bool(account_checkpoint and governance_complete),
+            "governance_review_eligible": bool(account_checkpoint and governance_complete
+                                               and not self.live_trading_authorized_accounts),
             "position_strategy": position_strategy,
             "event_protection_screen": event_protection_screen,
             "stoploss_strategy": stoploss_strategy,
@@ -1520,6 +1524,13 @@ class CoreBridgeMixin:
             "compact": compact,
             "snapshot_atomic": False,
         }
+        if registry_books is not None:
+            result["native_terms"] = {
+                "stops": sorted(evidence_digest(item) for item in stop_items
+                                if stop_loss_order_book_id(item) in registry_books),
+                "orders": sorted(evidence_digest(item) for item in open_order_items
+                                 if open_order_order_book_id(item) in registry_books),
+            }
         if portfolio_sources is not None:
             safety = {
                 "read_write": self.mcp_write_enabled,
@@ -1587,8 +1598,9 @@ class CoreBridgeMixin:
         return ids
 
     def handle_mcp_tool_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        # A proposed packet can contain long private free text. Do not copy it to logs.
-        safe_args = {} if tool == "avanza_validate_review_packet" else arguments
+        # Never log proposal text, full captures, evidence digests or raw provider errors.
+        private_review = tool in {"avanza_validate_review_packet", "avanza_review_registry", "avanza_portfolio_review"}
+        safe_args = {} if private_review else arguments
         marker = self.mcp_stock_marker_for_call(safe_args)
         self.write_mcp_log(mcp_call_log_line(tool, safe_args, marker_override=marker))
         self.record_event("mcp", "tool_call", {"tool": tool, "arguments": safe_args})
@@ -1597,6 +1609,8 @@ class CoreBridgeMixin:
             verification_ok: bool | None = None
             if isinstance(result, dict) and "ok" in result:
                 verification_ok = bool(result["ok"])
+            if private_review and result.get("status") in ("BLOCKED", "REVISE"):
+                verification_ok = False
             if verification_ok is False:
                 self.write_mcp_log(f"[yellow]⚠ {tool}: call succeeded but verification FAILED.[/yellow]")
             else:
@@ -1605,8 +1619,8 @@ class CoreBridgeMixin:
                 "mcp",
                 "tool_result",
                 {"tool": tool, "ok": True, "verification_ok": verification_ok,
-                 "summary": ({"status": result["status"]} if tool == "avanza_validate_review_packet"
-                             else summarize_mcp_result(result))},
+                 "summary": ({k: result[k] for k in ("status", "review_mode", "view", "book_count", "returned_count")
+                              if k in result} if private_review else summarize_mcp_result(result))},
             )
             response = {
                 "ok": True,
@@ -1618,6 +1632,13 @@ class CoreBridgeMixin:
                 response["verification_ok"] = verification_ok
             return response
         except Exception as exc:
+            if private_review:
+                failure = blocked_review(exc)
+                code = failure["blockers"][0]
+                self.write_mcp_log(f"[red]✗ {tool}:[/red] {code}")
+                self.record_event("mcp", "tool_error", {"tool": tool, "error": code})
+                return {"ok": False, "tool": tool, "read_write": self.mcp_write_enabled,
+                        "error": code, "result": failure}
             self.write_mcp_log(f"[red]✗ {tool}:[/red] {exc}")
             self.record_event("mcp", "tool_error", {"tool": tool, "error": str(exc)})
             return {
@@ -1686,7 +1707,11 @@ class CoreBridgeMixin:
                 # Publish the restored UI context, not a temporary MCP tenant.
                 self.on_state_changed("mcp_status")
 
-    def _execute_mcp_tool_inner(self, tool: str, arguments: dict[str, Any]) -> Any:
+    def _execute_mcp_tool_inner(
+        self, tool: str, arguments: dict[str, Any], *, _registry_review: bool = False,
+    ) -> Any:
+        if _registry_review and (tool not in REGISTRY_TOOLS or arguments.get("confirm") is not False):
+            raise PermissionError("Registry evidence requires an unconfirmed position check.")
         avanza = self.require_connection()
         account_id = str(arguments.get("account_id") or self.selected_account_id or "")
         if "confirm" in arguments and not isinstance(arguments["confirm"], bool):
@@ -2406,6 +2431,9 @@ class CoreBridgeMixin:
                 "stoplosses": active_snapshot["stoplosses"],
             }
 
+        if tool == "avanza_review_registry":
+            return review_registry(self, arguments)
+
         if tool in {"avanza_portfolio_review", "avanza_validate_review_packet", "avanza_review_price_path"}:
             review_scope(arguments)
             scope = self.require_exact_position_scope(arguments)
@@ -2414,13 +2442,11 @@ class CoreBridgeMixin:
             snapshot, _ = self.account_snapshot_for_cache(account_id)
             source_request = arguments
             if tool == "avanza_validate_review_packet":
-                require(not arguments.keys() - {"tenant_session_id", "session_id", "account_id", "transactions_from",
-                                                "packet", "previous", "verdict", "receipt_sha256", "dependency_fingerprint"},
-                        "Unsupported packet selector.")
-                packet = arguments.get("packet")
-                require(review_scope(packet) == review_scope(scope), "Packet scope mismatch.")
-                receipt_id = text(arguments.get("receipt_sha256"), "receipt_sha256")
-                source_request = {**scope, "transactions_from": arguments.get("transactions_from")}
+                require_packet_inputs(arguments)
+                packet = arguments["packet"]
+                receipt_id = arguments["receipt_sha256"]
+                source_request = {**scope, "transactions_from": arguments["transactions_from"],
+                                  "review_mode": review_mode(arguments)}
             captures = read_review_sources(avanza, account_id, source_request)
             capture = self.position_strategy_live_snapshot(avanza, account_id, portfolio_sources=captures)
             if tool == "avanza_portfolio_review":
@@ -2429,14 +2455,24 @@ class CoreBridgeMixin:
             # remembered index has no positions, proposals or trading authority.
             index = snapshot.review_indexes.get(capture["evidence_fingerprint"], {})
             original_time = index.get("receipts", {}).get(receipt_id)
-            require(original_time is not None, "Original receipt missing, evicted or native evidence changed.")
-            evidence = packet_evidence(capture, arguments.get("dependency_fingerprint"), blockers=[])
+            if original_time is None:
+                changed = any(receipt_id in saved["receipts"] for saved in snapshot.review_indexes.values())
+                raise ReviewIssue("NATIVE_EVIDENCE_CHANGED" if changed else "RECEIPT_UNAVAILABLE", "receipt_sha256",
+                                  "Obtain a new full capture and rebuild the packet. Never substitute a later receipt.")
+            evidence = packet_evidence(capture, arguments["dependency_fingerprint"], blockers=[])
             evidence["captured_at"] = original_time
+            if "registry_actions" in packet:
+                check = review_registry(self, {**scope, "registry_actions": packet["registry_actions"]})
+                if check["status"] != "VALIDATED":
+                    return {**check, "ready_for_review": False, "review_accepted": False}
+                evidence["registry_fingerprint"] = check["registry_fingerprint"]
             checked = validate_review_packet(
                 packet, evidence, as_of=datetime.now(timezone.utc),
                 previous=arguments.get("previous"), verdict=arguments.get("verdict"),
             )
             return {**checked, "native_rechecked_at": capture["captured_at"],
+                    "governance_blockers": capture["governance_blockers"],
+                    "next_steps": review_steps(checked["blockers"]),
                     "external_dependencies_verified": False, "reviewer_identity_verified": False}
 
         if tool == "avanza_review_evidence":
@@ -2642,10 +2678,13 @@ class CoreBridgeMixin:
                     raise ValueError("Campaign approval must be an object.")
                 items.append({**item, "orderbook_id": native_id("orderbook_id", item.get("orderbook_id"))})
             books = {item["orderbook_id"] for item in items}
+            native_terms = [] if _registry_review else None
 
             def capture_baselines():
                 inventory = {}
-                states = self.exact_position_exposure(avanza, account_id, books, require_funds=True, stop_inventory=inventory)
+                states = self.exact_position_exposure(
+                    avanza, account_id, books, require_funds=True, stop_inventory=inventory, native_terms=native_terms,
+                )
                 for state in states.values():
                     state["active_sell_rows"] = []
                 for sid, raw in sorted(inventory.items()):
@@ -2675,6 +2714,8 @@ class CoreBridgeMixin:
                             "excluded_pre_review_ids": sorted(earlier), "native_chronology": chronology,
                         }
                     except ValueError as exc:
+                        if is_unauthorized_http_error(exc):
+                            raise
                         states[book]["baseline_replay_error"] = str(exc)
                 return states
 
@@ -2685,6 +2726,8 @@ class CoreBridgeMixin:
                 expected_fingerprint=arguments.get("expected_fingerprint"),
             )
             if not confirmed:
+                if native_terms is not None:
+                    result["native_fingerprint"] = evidence_digest(sorted(native_terms))
                 return result
             recorded = False
             try:
@@ -2761,6 +2804,7 @@ class CoreBridgeMixin:
                 avanza,
                 account_id,
                 refresh=True,
+                registry_books={str(item["order_book_id"]) for item in requested_items} if _registry_review else None,
             )
             if not live_snapshot["stoploss_strategy"]["complete"]:
                 raise ValueError(
@@ -3035,13 +3079,22 @@ class CoreBridgeMixin:
                                       "transaction_window": proof["native_chronology"]["date_range"]}
 
             if not confirmed:
-                return {
+                result = {
                     "dry_run": True,
                     "broker_mutation": False,
                     "account_id": account_id,
                     "count": len(previews),
                     "items": previews,
                 }
+                if _registry_review:
+                    # Bind observed terms/history, not transient preview timestamps.
+                    result["native_fingerprint"] = evidence_digest({
+                        "native_terms": live_snapshot["native_terms"],
+                        "positions": [canonical_position(c["live_state"]) for c in candidates],
+                        "transitions": transition_proofs,
+                        "inventory": {book: proof for book, (_, _, proof) in inventory_reviews.items()},
+                    })
+                return result
 
             self.ensure_position_strategy_registry_writable()
             entries = self.persist_existing_position_strategies(

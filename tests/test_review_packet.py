@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from avanza_mcp.review_contract import digest
-from avanza_mcp.review_packet import validate_review_packet
+from avanza_mcp.review_packet import assemble_review_packet, validate_review_packet
 
 NOW = datetime(2026, 1, 7, 11, tzinfo=timezone.utc)
 SCOPE = {"tenant_session_id": "demo-tenant", "account_id": "demo-account"}
@@ -52,6 +52,24 @@ def packet(evidence):
              "next_gate": "Next review", "actions": []},
         ],
     }
+
+
+@pytest.fixture
+def proposal(packet):
+    return {key: value for key, value in packet.items() if key not in {
+        *SCOPE, "schema_version", "revision", "evidence_as_of", "evidence_fingerprint",
+    }}
+
+
+@pytest.fixture
+def registry_proposal(proposal, evidence):
+    evidence["registry_fingerprint"] = "c" * 64
+    proposal["decisions"][0].update(disposition="NO_ACTION_DECISION", actions=[])
+    proposal["registry_actions"] = [action(
+        "avanza_position_strategy_reconcile_campaign", orderbook_id="book-a", execution_ids=["execution"],
+        protection_reason="Recorded exposure changed", next_gate="Reconcile protection",
+    )]
+    return proposal
 
 
 def verdict(packet):
@@ -247,3 +265,144 @@ def test_distinct_disclosed_fallback(packet, evidence):
     checked = validate_review_packet(packet, evidence, as_of=NOW, verdict=decision)
     assert checked["review_accepted"] and checked["fallback_used"] and checked["reviewer_model"] == decision["reviewer_model"]
     assert checked["fallback_reason"] == "Primary unavailable"
+
+
+def test_assembly_canonicalizes_only_decisions_and_detaches_values(packet, proposal, evidence):
+    expected = deepcopy(packet)
+    proposal["decisions"].reverse()
+    assembled = assemble_review_packet(proposal, evidence, as_of=NOW)
+    assert assembled == expected
+    assert proposal["decisions"][0]["orderbook_id"] == "book-b"
+    checked = validate_review_packet(assembled, evidence, as_of=NOW)
+    assert checked["packet_digest"] == digest(expected) and checked["action_category"] == "broker"
+    proposal["decisions"][1]["actions"][0]["arguments"]["price"] = 20
+    proposal["source_ids"].clear()
+    assert assembled == expected
+
+
+@pytest.mark.parametrize("override", [
+    "schema_version", "revision", "predecessor_digest", "tenant_session_id", "account_id",
+    "evidence_as_of", "evidence_fingerprint", "registry_fingerprint", "review_mode", "trade_authority",
+])
+def test_assembly_rejects_generated_fields_even_if_correct(proposal, evidence, packet, override):
+    proposal[override] = packet.get(override, "untrusted")
+    with pytest.raises(ValueError, match=override):
+        assemble_review_packet(proposal, evidence, as_of=NOW)
+
+
+@pytest.mark.parametrize("omitted", ["book", "price", "reason", "next_gate"])
+def test_assembly_never_fills_in_missing_decisions_or_terms(proposal, evidence, omitted):
+    rows = proposal["decisions"]
+    if omitted == "book":
+        rows.pop()
+    elif omitted == "price":
+        del rows[0]["actions"][0]["arguments"][omitted]
+    else:
+        del rows[1][omitted]
+    with pytest.raises(ValueError, match="decisions" if omitted == "book" else omitted):
+        assemble_review_packet(proposal, evidence, as_of=NOW)
+
+
+def test_assembly_rejects_cross_scope_or_backdated_predecessors(proposal, evidence):
+    first = assemble_review_packet(proposal, evidence, as_of=NOW)
+    for patch in ({"account_id": "other"}, {"tenant_session_id": "other"}, {"packet_id": "other"},
+                  {"evidence_as_of": "2026-01-07T10:01:00Z"}, {"revision": True}):
+        with pytest.raises(ValueError):
+            assemble_review_packet(proposal, evidence, as_of=NOW, previous={**first, **patch})
+
+
+def test_registry_review_separates_maintenance_and_binds_recheck(registry_proposal, evidence):
+    packet = assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+    approval = verdict(packet)
+    checked = validate_review_packet(packet, evidence, as_of=NOW, verdict=approval)
+    assert checked["action_category"] == "registry" and checked["review_accepted"]
+    assert not any(checked[key] for key in (
+        "registry_mutation", "broker_mutation", "governance_review_eligible", "trade_authority",
+    ))
+    registry_proposal["registry_actions"][0]["arguments"]["execution_ids"].append("new")
+    assert packet["registry_actions"][0]["arguments"]["execution_ids"] == ["execution"]
+    packet["registry_actions"][0]["arguments"]["next_gate"] = "Changed terms"
+    with pytest.raises(ValueError, match="packet_digest"):
+        validate_review_packet(packet, evidence, as_of=NOW, verdict=approval)
+    evidence["registry_fingerprint"] = "d" * 64
+    with pytest.raises(ValueError, match="registry_fingerprint"):
+        validate_review_packet(packet, evidence, as_of=NOW)
+    del evidence["registry_fingerprint"]
+    with pytest.raises(ValueError, match="registry_fingerprint"):
+        assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+    with pytest.raises(ValueError, match="registry_fingerprint"):
+        validate_review_packet(packet, evidence, as_of=NOW)
+
+
+@pytest.mark.parametrize("field", ["registry_actions", "registry_fingerprint"])
+def test_registry_fields_must_appear_together(registry_proposal, evidence, field):
+    packet = assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+    del packet[field]
+    with pytest.raises(ValueError, match=field):
+        validate_review_packet(packet, evidence, as_of=NOW)
+
+
+@pytest.mark.parametrize("bad", [
+    {"account_id": "other"}, {"tenant_session_id": "other"}, {"orderbook_id": "unreviewed"},
+    {"confirm": False}, {"session_id": "alias"}, {"expected_fingerprint": "d" * 64},
+])
+def test_registry_arguments_reject_wrong_scope_and_controls(registry_proposal, evidence, bad):
+    registry_proposal["registry_actions"][0]["arguments"].update(bad)
+    with pytest.raises(ValueError):
+        assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+
+
+def test_registry_rejects_empty_unsupported_or_mixed_actions(registry_proposal, evidence):
+    for actions in ([], [action("avanza_order_delete", order_id="order")], [action("other")]):
+        with pytest.raises(ValueError):
+            assemble_review_packet({**registry_proposal, "registry_actions": actions}, evidence, as_of=NOW)
+    registry_proposal["decisions"][0].update(
+        disposition="ACTION_PREPARED", actions=[action("avanza_order_delete", order_id="order")],
+    )
+    with pytest.raises(ValueError, match="cannot mix"):
+        assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+
+
+def test_registry_lineage_binds_changes_additions_and_removals(registry_proposal, evidence):
+    first = assemble_review_packet(registry_proposal, evidence, as_of=NOW)
+    registry_proposal["registry_actions"][0]["arguments"]["next_gate"] = "Later review"
+    evidence["registry_fingerprint"] = "d" * 64
+    second = assemble_review_packet(registry_proposal, evidence, as_of=NOW, previous=first)
+    assert second["revision"] == 2 and second["predecessor_digest"] == digest(first)
+    changed = {"shared_fields": ["registry_actions", "registry_fingerprint"], "orderbook_ids": ["book-a", "book-b"]}
+    assert validate_review_packet(second, evidence, as_of=NOW, previous=first)["material_changes"] == changed
+    del registry_proposal["registry_actions"], evidence["registry_fingerprint"]
+    third = assemble_review_packet(registry_proposal, evidence, as_of=NOW, previous=second)
+    assert third["revision"] == 3 and third["predecessor_digest"] == digest(second)
+    checked = validate_review_packet(third, evidence, as_of=NOW, previous=second)
+    assert checked["action_category"] == "none" and checked["material_changes"] == changed
+    first_proposal = {**registry_proposal, "registry_actions": first["registry_actions"]}
+    restored = {**evidence, "registry_fingerprint": first["registry_fingerprint"]}
+    fourth = assemble_review_packet(first_proposal, restored, as_of=NOW, previous=third)
+    assert validate_review_packet(fourth, restored, as_of=NOW, previous=third)["material_changes"] == changed
+    second["registry_actions"][0]["arguments"]["orderbook_id"] = "unreviewed"
+    with pytest.raises(ValueError):
+        assemble_review_packet(first_proposal, restored, as_of=NOW, previous=second)
+
+
+def test_operational_mode_stays_bound_and_blockers_survive(proposal, evidence):
+    governance = assemble_review_packet(proposal, evidence, as_of=NOW)
+    operational = {**evidence, "review_mode": "operational"}
+    packet = assemble_review_packet(proposal, operational, as_of=NOW)
+    assert packet["review_mode"] == "operational"
+    assert digest(governance) != digest(packet)
+    for wrong_packet, wrong_evidence in ((governance, operational), (packet, evidence)):
+        with pytest.raises(ValueError, match="review_mode"):
+            validate_review_packet(wrong_packet, wrong_evidence, as_of=NOW)
+        with pytest.raises(ValueError, match="review_mode"):
+            assemble_review_packet(proposal, wrong_evidence, as_of=NOW, previous=wrong_packet)
+    with pytest.raises(ValueError, match="review_mode"):
+        assemble_review_packet(proposal, {**evidence, "review_mode": "other"}, as_of=NOW)
+    with pytest.raises(ValueError, match="packet_digest"):
+        validate_review_packet(packet, operational, as_of=NOW, verdict=verdict(governance))
+    checked = validate_review_packet(packet, operational, as_of=NOW, verdict=verdict(packet))
+    assert checked["review_accepted"] and not checked["governance_review_eligible"]
+    operational["blockers"] = ["SOURCE_EXPIRED"]
+    blocked = validate_review_packet(packet, operational, as_of=NOW, verdict=verdict(packet))
+    assert blocked["status"] == "BLOCKED" and not blocked["review_accepted"]
+    assert blocked["blockers"] == ["SOURCE_EXPIRED"]

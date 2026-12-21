@@ -63,33 +63,39 @@ or expired session via broader access, another client or direct API.
 ### Deterministic review route
 
 Trading assistants: follow [the workflow](../docs/mcp-performance.md#deterministic-review-workflow)
-and stricter private checks. Use code for facts; reserve judgment for review.
+and stricter private checks. In OMP start with `/avanza-review on`. Never
+browse code, scripts, tests or diagrams to infer a tool contract. Stop and
+report missing capabilities. Use exact policy and assigned evidence paths,
+not transcripts. Request a narrower read instead of reopening spills.
 
-1. **Discover.** `avanza_status` with `review_startup=true` combines status,
-   capabilities and sessions. `avanza_capabilities` is the same observation.
-   Check `review_version`, supported features, sessions, paper mode, R/W and
-   grants. The compact feature list is not the catalog. Check `avanza_sessions`
-   and `avanza_accounts` separately when required.
-2. **Capture.** Call `avanza_portfolio_review` per explicit `tenant_session_id`
-   and `account_id`, with `transactions_from` covering required bookings.
-   Keep the full result privately. On repeat, use `view=changes` and pass
-   that scope's native `evidence_fingerprint` as `previous_fingerprint`.
-   Inspect returned view, removals, blockers, shared changes and deadlines.
-   If the baseline is lost, review the full fallback.
+1. **Discover.** Inspect `avanza_status` with `review_startup=true`, version
+   2, sessions, features, paper mode, R/W and grants. `avanza_capabilities`
+   is the same observation. Check `avanza_sessions` and `avanza_accounts`
+   separately when required. Use `tools/list` for the full profile.
+2. **Capture.** Use `avanza_portfolio_review` with explicit `tenant_session_id`,
+   `account_id`, booking start `transactions_from` and one `review_mode`.
+   Default `governance` requires disarmed evidence. Explicit `operational`
+   observes grants without governance credit. Never change grants to pass.
+   Coordinator: `pin_capture=true` on standard stdio. Workers: independently
+   refresh `view=summary`. For `view=changes` pass the prior native fingerprint;
+   check removals, blockers, shared changes and deadlines. A summary or delta
+   is not full evidence.
 3. **Investigate.** Use `avanza_review_evidence` for exceptions or up to 20
-   instruments, `avanza_review_price_path` for booked sales and recorded
-   stages. Get fresh quotes separately. A delta cannot feed a report.
-4. **Reconcile.** The coordinator uses `avanza_cli.py review` offline on
-   pinned sources, a full capture and one aware `as_of` for lots, policy,
-   lifecycle, schedule and reports. Owners resolve ambiguous prose. Send
-   workers the short queue, constraints and references, not transcripts.
-   In OMP, unknown usage or `STOP` stops optional work only.
-5. **Validate.** Bind the analyst packet to the report's combined fingerprint
-   and original evidence time. Validate locally and via
-   `avanza_validate_review_packet` with the original receipt before referral
-   and again with the matching independent verdict. Verify the actual model
-   and fallback separately. Return discrepancies to the analyst; re-review
-   revisions. Changed evidence or a lost receipt requires a new capture.
+   books, `avanza_review_price_path` for booked sales and recorded stages,
+   fresh quotes separately. Use `avanza_review_registry` with `describe`
+   then `registry_actions` to check non-broker maintenance. Never mix those
+   proposals with broker actions.
+4. **Build.** The analyst supplies decisions for every book. The coordinator
+   runs `avanza_cli.py review --input … --output-dir …` on the full capture,
+   pinned dependencies, one aware clock, `proposal` and required registry
+   check. Never calculate hashes or assemble a packet in a prompt. No ready
+   handoff means no referral. `STOP` or unknown usage stops optional work.
+5. **Validate.** Use `avanza_validate_review_packet` with the exact scope,
+   mode, booking start and returned `handoff`. Assign that file and hash in
+   the advisor task for independent verification. Recheck locally and natively
+   with the matching verdict. Verify reviewer identity and fallback. Return
+   gaps to the analyst; bind the previous handoff on revision. Refresh lost
+   or changed evidence. Incomplete review, including budget exhaustion, blocks.
 
 No delta, report or verdict replaces a fresh full audit, preflight or approval.
 Default to read-only and paper mode. Require separate current-session user

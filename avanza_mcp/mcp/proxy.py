@@ -16,13 +16,16 @@ from avanza_mcp.config import (
     MCP_SUPPORTED_PROTOCOL_VERSIONS,
 )
 from avanza_mcp.mcp import server as mcp_server
+from avanza_mcp.review_feedback import ReviewIssue, blocked_review, require_packet_inputs
+from avanza_mcp.review_io import expand_handoff, pin_capture
 
 
 MCP_PROTOCOL_META_KEY = "io.modelcontextprotocol/protocolVersion"
 MCP_SERVER_INSTRUCTIONS = (
     "Avanza-MCP exposes the same account, market-data, paper-trading, and guarded "
-    "broker tools to every MCP client. Begin with avanza_status or "
-    "avanza_capabilities. Use explicit tenant_session_id and account_id when "
+    "broker tools to every MCP client. Begin with avanza_status(review_startup=true). "
+    "Use avanza_portfolio_review(pin_capture=true) for private report input. "
+    "Use explicit tenant_session_id and account_id when "
     "account identity matters. Read-only and paper modes are the defaults; live "
     "broker mutation requires the server-side read/write gate, explicit live "
     "authorization for the active session, confirm=true, and post-mutation "
@@ -214,8 +217,9 @@ def mcp_discovery_result(*, review_only: bool = False) -> dict[str, Any]:
         "serverInfo": {"name": "avanza_review" if review_only else "avanza_cli", "version": APP_VERSION},
         "instructions": (
             "avanza_review is read-only. Begin with avanza_status(review_startup=true) and inspect sessions. "
-            "Verify exact tenant_session_id and account_id. Prefer avanza_portfolio_review for a full capture "
-            "and avanza_review_evidence for specific exceptions. No review grants trade authority."
+            "Verify tenant_session_id and account_id. Use avanza_portfolio_review(view=summary), "
+            "avanza_review_evidence for exceptions, avanza_review_registry for metadata schemas/checks and "
+            "avanza_validate_review_packet with a pinned handoff. No source browsing or trade authority."
             if review_only else MCP_SERVER_INSTRUCTIONS
         ),
     }
@@ -261,6 +265,35 @@ def _scope_review_status(status: dict[str, Any], schemas: dict[str, dict[str, An
         status[key] = False
 
 
+def _forward_tool(session_file: Path | None, tool: str, arguments: dict, schemas: dict | None) -> dict:
+    if schemas is not None:
+        _check_review_call(schemas, tool, arguments)
+        if tool == "avanza_instrument_open_orders":
+            # Older bridges default to the full login envelope.
+            arguments["include_raw"] = False
+    save = False
+    if tool == "avanza_portfolio_review" and "pin_capture" in arguments:
+        save = arguments.pop("pin_capture")
+        if type(save) is not bool or (save and arguments.get("view", "full") != "full"):
+            raise ReviewIssue("FULL_CAPTURE_REQUIRED", "pin_capture", "Pin a full capture only, never a summary or change list.")
+    if tool == "avanza_validate_review_packet":
+        if "handoff" in arguments:
+            arguments = expand_handoff(arguments)
+        else:
+            require_packet_inputs(arguments)
+    payload = call_mcp_bridge(load_mcp_session(session_file), tool, arguments)
+    if payload.get("ok"):
+        result = payload.get("result")
+        if save and payload.get("verification_ok") is not False:
+            payload["result"] = pin_capture(result, arguments)
+        if schemas is not None:
+            if tool in {"avanza_status", "avanza_capabilities"}:
+                _scope_review_status(result, schemas)
+            elif tool == "avanza_live_snapshot" and "capabilities" in result:
+                _scope_review_status(result["capabilities"], schemas)
+    return payload
+
+
 def run_mcp_stdio_proxy(session_file: Path | None = None, *, review_only: bool = False) -> None:
     discovery = mcp_discovery_result(review_only=review_only)
     tools = mcp_server.mcp_tools_catalog(review_only=review_only)
@@ -275,6 +308,7 @@ def run_mcp_stdio_proxy(session_file: Path | None = None, *, review_only: bool =
             return
         method = message.get("method")
         message_id = message.get("id")
+        tool_name = ""
         params = message.get("params") or {}
         if message_id is None and str(method).startswith("notifications/"):
             continue
@@ -349,19 +383,7 @@ def run_mcp_stdio_proxy(session_file: Path | None = None, *, review_only: bool =
                 arguments = params.get("arguments", {})
                 if not isinstance(arguments, dict):
                     raise ValueError("arguments must be an object.")
-                if schemas is not None:
-                    _check_review_call(schemas, tool_name, arguments)
-                    if tool_name == "avanza_instrument_open_orders":
-                        # Older bridges default to the full login envelope.
-                        arguments["include_raw"] = False
-                session = load_mcp_session(session_file)
-                payload = call_mcp_bridge(session, tool_name, arguments)
-                if schemas is not None and payload.get("ok"):
-                    result = payload.get("result")
-                    if tool_name in {"avanza_status", "avanza_capabilities"}:
-                        _scope_review_status(result, schemas)
-                    elif tool_name == "avanza_live_snapshot" and "capabilities" in result:
-                        _scope_review_status(result["capabilities"], schemas)
+                payload = _forward_tool(session_file, tool_name, arguments, schemas)
                 write_mcp_message(
                     output_stream,
                     mcp_success(
@@ -377,8 +399,11 @@ def run_mcp_stdio_proxy(session_file: Path | None = None, *, review_only: bool =
                     framing=framing,
                 )
         except Exception as exc:
-            write_mcp_message(
-                output_stream,
-                mcp_error(message_id, -32000, str(exc)),
-                framing=framing,
-            )
+            error = mcp_error(message_id, -32000, str(exc))
+            if tool_name in {"avanza_validate_review_packet", "avanza_review_registry", "avanza_portfolio_review"}:
+                failure = blocked_review(exc)
+                issue = failure["issues"][0]
+                error["error"].update(
+                    message=f"Review blocked: {issue['code']} ({issue['field']}). {issue['next_step']}", data=failure,
+                )
+            write_mcp_message(output_stream, error, framing=framing)

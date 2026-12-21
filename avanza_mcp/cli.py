@@ -1,6 +1,7 @@
 """Command-line interface: subcommands, argument parser, and entry point."""
 
 import argparse
+import json
 import os
 import sys
 import textwrap
@@ -24,6 +25,7 @@ from avanza_mcp.config import (
 )
 from avanza_mcp.market_data import merged_orderbook_metadata
 from avanza_mcp.mcp.proxy import run_mcp_stdio_proxy
+from avanza_mcp.review_feedback import blocked_review
 from avanza_mcp.review_io import run_review
 from avanza_mcp.records import (
     parse_transaction_types,
@@ -453,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
         "review", help="Validate local review evidence and generate private reports offline (no broker access).",
     )
     review.add_argument("--input", type=Path, required=True, help="Pinned review JSON under output/.")
-    review.add_argument("--output-dir", type=Path, help="New directory under output/; omit for a summary only.")
+    review.add_argument("--output-dir", type=Path, help="New private report directory under output/; ready proposals also emit pinned handoffs.")
     review.add_argument("--stats-db", type=Path, help="Explicit OMP stats.db for a scoped usage request, read only.")
     review.add_argument("--usage-only", action="store_true", help="Read counters and evaluate the optional-work budget only.")
     review.set_defaults(func=run_review)
@@ -877,5 +879,8 @@ def main() -> int:
         print("\nAborted.", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        if args.command == "review":
+            print(json.dumps(blocked_review(exc)), file=sys.stderr)
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
         return 1

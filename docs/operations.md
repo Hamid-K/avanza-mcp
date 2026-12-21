@@ -427,7 +427,8 @@ replace or govern that path.
 | `avanza_stoplosses` | List stop-loss orders with durable strategy intent and missing/mismatch metadata audit, optionally filtered by instrument, side, status, and compact mode. |
 | `avanza_stoploss_strategy_audit` | Refresh active broker stops and verify that each exact row reloads with matching durable local strategy metadata. |
 | `avanza_stoploss_strategy_register_batch` | Dry-run or atomically register reviewed intent for exact active broker rows; changes only the local registry, never Avanza. |
-| `avanza_portfolio_review` | Capture one fresh account and a verified transaction window. `view=changes` needs a previous fingerprint or returns the full capture. |
+| `avanza_portfolio_review` | Capture a fresh scoped booking window. Use `view=summary` for workers, `view=changes` for repeats or `pin_capture=true` on the standard proxy for a private full capture. |
+| `avanza_review_registry` | Describe or check exact registry and campaign proposals without confirmation or writes. See [registry checks](mcp-performance.md#registry-and-campaign-checks). |
 | `avanza_review_price_path` | Observe completed daily price paths against recorded stages. Unknown provenance, service or chronology blocks conclusions. |
 | `avanza_validate_review_packet` | Recheck one exact packet against fresh broker observations and a remembered receipt. Never submits, authenticates the reviewer or authorizes trading. |
 | `avanza_review_evidence` | Fresh exception index or compact details for up to 20 books. Use the exact tenant/account pair. Not a governance checkpoint. |

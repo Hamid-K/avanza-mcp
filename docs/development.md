@@ -490,6 +490,11 @@ uv run bash scripts/verify.sh
 
 ## Mandatory Quality Gates
 
+When changing the OMP trading guard, also run
+`node --test tests/avanza-review-guard.test.mjs` with Node 22.7+.
+The isolated discovery check requires OMP on `PATH`; it does not contact a
+provider, authenticate to a broker or read an operator profile.
+
 Install local git hooks once per clone:
 
 ```bash

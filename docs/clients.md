@@ -88,22 +88,45 @@ Open OMP at the repository root with `uv` on `PATH`. `.omp/mcp.json` registers
 Both connect to the same operator-controlled UI; neither authenticates a
 separate session. Only the operator should reload the UI when upgrading the
 bridge. Check the actual mode and grants after a restart. In a fresh OMP
-session, verify both profiles in `/mcp list` and the four review features
-in the running bridge's `avanza_status` with `review_startup=true`
+session, verify both profiles in `/mcp list`, all five review features and
+`review_version: 2` in `avanza_status` with `review_startup=true`
 before relying on the [review workflow](mcp-performance.md#deterministic-review-workflow).
 A new proxy catalog alone does not upgrade the running bridge.
 
-`.omp/config.yml` scopes `slow` and `advisor` to the review profile and
-the executor to the standard profile. The reviewer gets no mutation, preview,
-credential management, account switching or raw login-wide order tools.
-Status reports the underlying bridge mode and grants separately from profile
-permissions. The profile narrows the MCP interface, not local OS access.
+`.omp/config.yml` scopes `slow`, `advisor` and `avanza-support` to the review
+profile and the executor to the standard profile. The read-only profile
+can validate three registry operations but cannot confirm them, preview
+orders, manage credentials, switch accounts or access login-wide raw orders.
+
+Use **`/avanza-review on`** at the start of a trading session and check
+**`/avanza-review status`**. The project extension also activates on dispatch
+of a named trading worker. It stays active across resume. Use
+`/avanza-review off` only outside trading work. If the command is missing,
+stop and check project extension discovery; do not assume the guard loaded.
+Other clients must follow the same rules but do not inherit OMP hooks.
+
+- Trading workers cannot inspect repository source, scripts, tests or diagram
+  exports. Read policy Markdown by exact path and supply exact `output/` JSON
+  or Markdown paths **in each worker's task text**. Use field selectors such
+  as `?q=.packet.decisions[0]`. For truncated output, read at most three
+  non-overlapping `local://N.log:A-B` gaps of 100 lines each per spill.
+  Request narrower evidence if coverage is still incomplete.
+- Each new advisor task must name one hash-matching handoff file. Only the
+  assigned handoff may be used for native validation. With the guard on,
+  the coordinator can create new JSON inputs under existing `output/`
+  directories, use native MCP or a single mounted command and run the offline
+  review CLI. Shell pipelines, arbitrary code and changes to existing ledgers
+  are not permitted. Report any required ledger updates for separate authorized
+  handling. This is a tool policy, not an OS sandbox or trade permission.
 
 The project disables background advisors and progress-estimation requests.
 `/advisor off` affects only the current session's automatic reviewer, not
 explicit review tasks. An explicit financial review still requires an
-independent verdict on the exact current packet. The 25-request soft budget
-is a wrap-up signal, not an approval deadline; a stopped review is incomplete.
+independent verdict on the exact current packet. The extension limits each
+advisor worker to 25 model requests across follow-ups, fallback and revival.
+The last request is for the verdict, not more tools. Transport-internal retries
+are not individually metered. Aborted or incomplete work is **BLOCKED**;
+do not respawn to reset the limit. Required safety work must still finish.
 Developer tasks and prompt changes require Astra 6.3. See `.omp/RULES.md`.
 Keep local credentials, runtime data and personal overrides out of Git.
 

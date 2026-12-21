@@ -28,10 +28,10 @@ It is not a multiplier for the end-to-end screening comparison below.
 ### Agent context footprint
 
 The [shared entry point](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#deterministic-review-route)
-now routes agents to the relevant instructions, not the full catalog, diagram
-exports or unrelated history. The [OMP rules](../.omp/RULES.md) and role
-prompts refer to that workflow. Counting each source file once with the
-offline Gemini 4 tokenizer, compared with `366dd18`:
+routes agents to the relevant instructions, not the full catalog, diagram
+exports or unrelated history. This historical comparison counts each source
+file once with the offline Gemini 4 tokenizer at `366dd18` and `5f47f81`,
+before the v2 trading guard:
 
 | Instruction text | Before | After | Reduction |
 |---|---:|---:|---:|
@@ -72,9 +72,9 @@ recurring checks explicit:
 | Reports | Copy totals and findings between formats | [Render six files from one record](../avanza_mcp/review_io.py) | Whether governance requirements are met |
 | Usage | Investigate repeated work after the fact | [Attribute OMP counters, flag repeats and limit optional work](../avanza_mcp/review_usage.py) | Whether a mandatory check can be skipped. It cannot. |
 
-Four MCP tools expose the new review path: `avanza_review_evidence`,
-`avanza_portfolio_review`, `avanza_review_price_path` and
-`avanza_validate_review_packet`. The `review` CLI processes private inputs
+Five MCP tools expose the review path: `avanza_review_evidence`,
+`avanza_portfolio_review`, `avanza_review_price_path`, `avanza_review_registry`
+and `avanza_validate_review_packet`. The `review` CLI processes private inputs
 offline. Neither path replaces a financial decision, independent challenge,
 separate owner approval or broker-side verification.
 
@@ -176,11 +176,17 @@ files into Git. All examples below are synthetic.
 1. Call `avanza_status` with `review_startup: true`. Inspect the combined
    session inventory, actual paper mode, read/write flags, grants and supported
    review tools. `avanza_capabilities` returns the same observation. If a
-   separate check is mandated, still do it. A missing `review_version: 1`
-   means the running bridge has not supplied this contract.
+   separate check is mandated, still do it. Require `review_version: 2`
+   and `avanza_review_registry`. Check `tools/list` on the actual client too.
 2. Call `avanza_portfolio_review` with explicit `tenant_session_id`, `account_id`
    and `transactions_from` (Stockholm date, covering all required bookings).
-   Save the original full client result privately, not the terminal preview.
+   Set `review_mode` to `governance` (default) or explicitly `operational`.
+   On the standard stdio profile use `pin_capture: true` with `view: "full"`
+   to store the original under `output/review-captures/` and receive just a
+   summary and `capture_ref` (`file`, `sha256`). Put that reference in the
+   manifest's `sources` map. No caller path is accepted for capture writes.
+   Review-only workers cannot export; use `view: "summary"` for an independent
+   refresh with all book IDs, counts, changes and per-book blockers.
    This performs a new overview, booking window, portfolio, stop and order
    read. Missing identities, partial history or the 20,000-row cap cannot
    establish coverage. Fund availability, booked and provisional observations,
@@ -191,7 +197,8 @@ files into Git. All examples below are synthetic.
    inventories. Unknown or evicted keys return a full capture. Changes in
    buying power, fund commitments, safety state or the booking window invalidate
    the shared comparison. Review removals, due items and blockers even when
-   other books are unchanged. A delta is **not** valid report input.
+   other books are unchanged. A delta or summary is **not** valid report
+   input and does not issue a full-capture receipt.
 4. For a booked sale, `avanza_review_price_path` takes the same scope and
    booking start, `orderbook_id`, `sale_id`, `market` (NYSE or NASDAQ),
    aware `through`, optional chart `period`, and existing `stages` with
@@ -210,6 +217,48 @@ files into Git. All examples below are synthetic.
    `avanza_validate_review_packet` at each gate. A failed gate returns to the
    analyst, not to an order tool.
 
+### Operational review versus governance
+
+Use the same mode for capture, local account entry, packet and native checks.
+Live grants block governance with `LIVE_AUTHORIZATION_PRESENT`. Operational
+mode keeps that fact in `governance_blockers` and always adds
+`OPERATIONAL_REVIEW_ONLY`; the presence of a grant alone does not invalidate
+operational analysis. Other safety, freshness, coverage and policy checks
+still apply. Changing mode, grant revision or observed evidence invalidates
+reuse. A disarmed audit, actual reviewer identity and execution preflight
+must be checked separately. Do not change grants to make a review pass.
+
+### Registry and campaign checks
+
+Use `avanza_review_registry` on either profile. To see the required fields
+and nested constraints for one operation, send for example:
+
+```json
+{
+  "tenant_session_id": "demo-tenant",
+  "account_id": "demo-account",
+  "describe": "avanza_position_strategy_reconcile_campaign"
+}
+```
+
+Alternatively send `registry_actions` instead of `describe`. Each action
+has exactly `id`, `tool`, `arguments`. Repeat the two exact scope IDs in
+`arguments`. Up to 20 actions and 20 distinct books, one change per book:
+
+| Supported operation | Input specific to the operation |
+|---|---|
+| `avanza_position_strategy_register_batch` | `items` with `order_book_id`, instrument, live quantities and counts, classification, evidence and reviewed plan fields |
+| `avanza_position_strategy_reconcile_campaign` | `orderbook_id`, every new `execution_ids` entry, `protection_reason`, `next_gate` |
+| `avanza_position_campaign_baseline_register` | `items` with `orderbook_id`, `frozen_core_floor_pct`, `approval_source_id`, optional `pending_review_fingerprint` |
+
+Never include `confirm`, `prune_stale`, `session_id` or `expected_fingerprint`.
+These are checks against live facts, not a way to invoke a write. Retain the
+`VALIDATED` result as `registry_review` with the exact proposal. A `BLOCKED`
+result identifies the action, field and next step. Do not infer native terms
+or read implementation files. The native packet check repeats validation;
+a changed binding requires a new review. Separate sequential steps that
+depend on an earlier change require fresh evidence and a new packet.
+
 ### Offline report and evidence
 
 Run at repository root, against a private JSON input. No Avanza session,
@@ -223,7 +272,8 @@ Omit `--output-dir` to print only the operator summary. With an output
 directory, the command publishes a new owner-only directory containing
 `review.json`, `review.md`, `coverage.json`, `scheduler.json`, `governance.json`
 and `operator.json` bound by the same review digest. It refuses to overwrite a
-prior review. A successful render is **not** a passed review. For example, an
+prior review. Only ready accounts also get a pinned handoff. A successful
+render is **not** a passed review. For example, an
 unavailable account produces a blocked record, not an empty portfolio:
 
 ```json
@@ -273,7 +323,56 @@ lowercase SHA-256. Only unlinked Markdown and JSON under `output/` or
 
 ### Versioned analyst packet and verdict
 
-The packet has `schema_version: 1`, `packet_id`, `revision` (starts at 1),
+The analyst supplies an account's `proposal`, not the generated packet.
+For example, for an inventory with exactly one book and a pinned `rules`
+source, the analyst portion of a historical synthetic manifest could be:
+
+```json
+{
+  "packet_id": "example-review",
+  "analyst_model": "google-vertex/gemini-4-neon:high",
+  "valid_until": "2026-03-10T20:34:00Z",
+  "source_ids": ["rules"],
+  "constraints": ["Review only"],
+  "preconditions": ["Current evidence"],
+  "unresolved_risks": [],
+  "decisions": [{
+    "orderbook_id": "1001", "disposition": "NO_ACTION_DECISION",
+    "reason": "No action proposed in this fixture", "next_gate": "Next review",
+    "actions": []
+  }]
+}
+```
+
+- Supply one explicit decision per book, including unchanged books. No missing
+  decision or financial term is filled in. Use either `proposal` or `packet`,
+  never both. Give every cited source a verified binding. For a revision
+  reference the previous handoff under `sources` as `previous_packet`.
+- For metadata only, add `proposal.registry_actions` and the matching
+  `accounts[].registry_review` result from after the capture. Keep all
+  broker `actions` empty. The CLI derives the registry binding separately.
+- Run `review` with `--output-dir`. It derives scope, original timestamp,
+  combined fingerprint, revision, predecessor and packet digest. Check
+  `handoffs` in the operator summary. Only `READY_FOR_REVIEW` can emit one.
+  `account_index` addresses the sorted report accounts. The filename hashes
+  the exact request file bytes, **not** the canonical packet alone.
+- Pass `handoff` (the returned `{file, sha256}` object), the exact two scope
+  IDs, `transactions_from` and original `review_mode` to
+  `avanza_validate_review_packet`. The local stdio proxy checks the owner-only
+  `output/…/handoff-<sha256>.json` and forwards the request, never a path.
+  Do not mix inline packet fields with a handoff. Check the returned digest.
+  Include exactly one handoff path and hash in the advisor's task text.
+  The reviewer must read the actual assigned values and independently
+  revalidate; a `READY_FOR_REVIEW` result is not approval.
+- Recheck the same handoff with the actual `verdict` and rerun the offline
+  report with `packet` referencing the handoff and the same inputs. Return
+  `BLOCKED` or `REVISE` to the analyst. Follow `issues`, `findings` and
+  `next_steps` rather than guessing fields. `RECEIPT_UNAVAILABLE` or
+  `NATIVE_EVIDENCE_CHANGED` requires a new full capture and rebuilt packet.
+  Never derive a dependency hash from the receipt, combined or native hash.
+
+The generated packet retains `schema_version: 1` independently of the
+bridge review version. It has `packet_id`, `revision` (starts at 1),
 `tenant_session_id`, `account_id`, combined `evidence_fingerprint` from the
 offline report, original `evidence_as_of` (capture time), `valid_until`,
 `analyst_model`, string lists `source_ids`, `constraints`, `preconditions`,
@@ -289,7 +388,8 @@ The verdict binds `packet_id`, `revision`, `packet_digest`, both scope keys,
 (null without fallback), `reviewed_at`, `valid_until`, `result` (`APPROVE`,
 `REVISE` or `BLOCKED`) and `findings` (empty only on approval). Provide the
 original scope, `transactions_from`, `receipt_sha256`, `dependency_fingerprint`,
-`packet`, and optionally `previous` and `verdict` to `avanza_validate_review_packet`.
+`packet`, original mode, and optionally `previous` and `verdict` only for
+trusted inline validation clients. OMP reviewers must use a pinned handoff.
 The bridge requires a remembered original receipt and matching fresh native
 evidence. The coordinator must verify the model route, external dependencies
 and latest revision. Neither hashes nor supplied model names authenticate a

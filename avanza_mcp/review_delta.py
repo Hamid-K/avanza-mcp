@@ -3,13 +3,31 @@
 from datetime import datetime, timedelta
 from typing import Any
 
-from .review_contract import digest, exact_scope, instant, require, text
+from .review_contract import digest, exact_scope, instant, require, review_mode, text
 
 # Only these fields are part of the content hash. Source timestamps are still
 # bound to the receipt, but must not turn every refresh into a change.
-_CONTENT = ("schema_version", "tenant_session_id", "account_id", "audit_complete", "audit_governance_complete",
+_CONTENT = ("schema_version", "tenant_session_id", "account_id", "review_mode", "governance_blockers",
+            "audit_complete", "audit_governance_complete",
             "safety", "buying_power_sek", "fund_orders", "transaction_window", "blockers", "rows")
 _SOURCES = {"portfolio", "stoplosses", "open_orders", "transactions", "overview"}
+
+
+def governance_blockers(safety: dict, mode: str) -> list[str]:
+    """An operational review observes grants. It never certifies a disarmed checkpoint."""
+    require(isinstance(safety, dict) and all(type(safety.get(k)) is bool for k in (
+        "read_write", "paper_trading_enabled", "live_trading_allowed_for_account"
+    )) and type(safety.get("authorization_revision")) is int and safety["authorization_revision"] >= 0,
+            "Incomplete review safety state.")
+    state = safety.get("authorization_state")
+    granted = safety["live_trading_allowed_for_account"]
+    require(state in ("NONE", "PARTIAL", "ALL") and (state == "NONE" or safety["read_write"])
+            and (state != "ALL" or granted) and (state != "NONE" or not granted),
+            "Contradictory review safety state.")
+    blockers = ["LIVE_AUTHORIZATION_PRESENT"] if state != "NONE" else []
+    if mode == "operational":
+        blockers.append("OPERATIONAL_REVIEW_ONLY")
+    return blockers
 
 
 def receipt(capture: dict) -> str:
@@ -26,6 +44,12 @@ def verify_capture(capture: dict, *, as_of: datetime, max_age_seconds: int) -> l
     require(all(key in capture for key in _CONTENT) and isinstance(capture["rows"], list)
             and digest({key: capture[key] for key in _CONTENT}) == capture.get("evidence_fingerprint"),
             "Portfolio evidence fingerprint mismatch.")
+    mode = review_mode(capture)
+    disqualifiers = governance_blockers(capture["safety"], mode)
+    require(capture["governance_blockers"] == disqualifiers
+            and (not disqualifiers or capture["audit_governance_complete"] is False)
+            and (mode != "governance" or set(disqualifiers) <= set(capture["blockers"])),
+            "Inconsistent governance blockers.")
     require(capture.get("book_count") == capture.get("returned_count") == len(capture["rows"]),
             "Incomplete portfolio review row coverage.")
     source_map = capture.get("sources")
@@ -50,7 +74,9 @@ def comparison_index(capture: dict, *, dependencies: dict[str, str] | None = Non
     rows = capture["rows"]
     books = {text(row.get("orderbook_id"), "orderbook_id"): digest(row) for row in rows}
     require(len(books) == len(rows), "Duplicate review book.")
-    shared = digest({key: capture[key] for key in ("safety", "buying_power_sek", "fund_orders", "transaction_window", "blockers")})
+    shared = digest({key: capture[key] for key in (
+        "review_mode", "safety", "buying_power_sek", "fund_orders", "transaction_window", "blockers",
+    )})
     return {"scope": list(exact_scope(capture)), "fingerprint": capture["evidence_fingerprint"],
             "shared": shared, "books": books, "dependencies": dependencies or {}}
 
@@ -81,6 +107,21 @@ def changes(current: dict, previous: dict | None, due: set[str]) -> dict:
             "unchanged_count": len(current["books"]) - len(reasons)}
 
 
+def capture_summary(capture: dict) -> dict:
+    """Bound the detail per book without suppressing affected identities or failure flags."""
+    rows = capture["rows"]
+    funds = capture["fund_orders"]
+    summary = {k: v for k, v in capture.items() if k not in ("rows", "fund_orders", "receipt_sha256")}
+    summary.update(
+        view="summary", returned_count=0, omitted_row_count=len(rows),
+        orderbook_ids=[row["orderbook_id"] for row in rows],
+        book_blockers={row["orderbook_id"]: row["blockers"] for row in rows if row["blockers"]},
+        fund_order_count=len(funds) if funds is not None else None,
+        next_step="Use avanza_review_evidence for affected books. Only a pinned full capture can back a report.",
+    )
+    return summary
+
+
 def project_capture(capture: dict, request: dict, indexes: dict[str, dict]) -> dict:
     current = comparison_index(capture)
     previous = indexes.get(request.get("previous_fingerprint"))
@@ -92,20 +133,26 @@ def project_capture(capture: dict, request: dict, indexes: dict[str, dict]) -> d
     prior = indexes.pop(key, {})
     if len(indexes) >= 8:
         indexes.pop(next(iter(indexes)))
-    capture["receipt_sha256"] = receipt(capture)
     receipts = prior.get("receipts", {})
-    receipts[capture["receipt_sha256"]] = capture["captured_at"]
-    if len(receipts) > 8:
-        receipts.pop(next(iter(receipts)))
+    view = request.get("view", "full")
+    if view == "full" or (view == "changes" and previous is None):
+        # A summary or delta must not mint a full-review receipt, or evict one.
+        capture["receipt_sha256"] = receipt(capture)
+        receipts[capture["receipt_sha256"]] = capture["captured_at"]
+        if len(receipts) > 8:
+            receipts.pop(next(iter(receipts)))
     indexes[key] = {**current, "receipts": receipts}
     capture["changes"] = delta
     capture["book_count"] = len(capture["rows"])
     capture["observation"] = {
         "tool": "avanza_portfolio_review", "observed_at": capture["captured_at"],
-        "scope_fingerprint": digest(current["scope"]), "arguments_fingerprint": digest(capture["transaction_window"]),
+        "scope_fingerprint": digest(current["scope"]),
+        "arguments_fingerprint": digest([capture["transaction_window"], capture["review_mode"], view, request.get("previous_fingerprint")]),
         "result_fingerprint": key,
     }
-    if request.get("view") == "changes" and previous is not None:
+    if view == "summary":
+        return capture_summary(capture)
+    if view == "changes" and previous is not None:
         capture["rows"] = [row for row in capture["rows"] if row["orderbook_id"] in delta["reasons"]]
         capture["view"] = "changes"
     capture["returned_count"] = len(capture["rows"])
@@ -121,7 +168,7 @@ def packet_evidence(capture: dict, dependency_fingerprint: str, *, blockers: lis
     rows = capture["rows"]
     scope = {"tenant_session_id": capture["tenant_session_id"], "account_id": capture["account_id"]}
     return {
-        **scope, "captured_at": capture["captured_at"],
+        **scope, "captured_at": capture["captured_at"], "review_mode": review_mode(capture),
         "evidence_fingerprint": digest([capture["evidence_fingerprint"], dependency_fingerprint]),
         "orderbook_ids": sorted(books if books is not None else (r["orderbook_id"] for r in rows)),
         "blockers": sorted(set(blockers).union(capture["blockers"], *(r["blockers"] for r in rows))),

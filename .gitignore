@@ -57,5 +57,9 @@ INSTRUCTIONS/*
 !/.omp/agents/slow.md
 !/.omp/agents/advisor.md
 !/.omp/agents/avanza-executor.md
+!/.omp/agents/avanza-support.md
+!/.omp/extensions/
+/.omp/extensions/*
+!/.omp/extensions/avanza-review.js
 /.gemini/
 /GOAL-PROMPT.md

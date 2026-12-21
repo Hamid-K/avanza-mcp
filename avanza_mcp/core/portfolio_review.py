@@ -15,7 +15,8 @@ from avanza_mcp.market_data import (
 from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
 from avanza_mcp.records import confirmed_trade_window, transaction_price
 from avanza_mcp.rendering import fund_order_items, open_order_mcp_dict
-from avanza_mcp.review_contract import digest, exact_scope, instant, require, text
+from avanza_mcp.review_contract import REVIEW_MODES, digest, exact_scope, instant, require, review_mode, text
+from avanza_mcp.review_delta import governance_blockers
 from avanza_mcp.review_lifecycle import expiry_issues, quantity
 from avanza_mcp.review_path import review_price_path
 from avanza_mcp.venue_state import STOCKHOLM
@@ -32,7 +33,8 @@ def review_startup(status: dict) -> dict:
         key: row[key] for key in ("session_id", "active", "selected_account_id", "accounts_loaded", "auth_valid")
     } for row in status["sessions"]), key=lambda row: row["session_id"])
     return {
-        "review_version": 1, "app_version": status["app_version"],
+        "review_version": 2, "app_version": status["app_version"],
+        "review_modes": list(REVIEW_MODES), "default_review_mode": "governance",
         "mcp_contract_revision": status["mcp_contract_revision"], "mcp_enabled": status["mcp_enabled"],
         "read_write": status["read_write"], "paper_supported": True,
         "paper_trading_enabled": status["paper_trading_enabled"],
@@ -45,7 +47,8 @@ def review_startup(status: dict) -> dict:
         "sessions": sessions, "contract_features": status["contract_features"],
         "tool_list_scope": "REVIEW_FEATURES",
         "available_tools": [t for t in status["available_tools"] if t in {
-            "avanza_portfolio_review", "avanza_review_price_path", "avanza_validate_review_packet", "avanza_review_evidence",
+            "avanza_portfolio_review", "avanza_review_price_path", "avanza_validate_review_packet",
+            "avanza_review_evidence", "avanza_review_registry",
         }],
         "trade_authority": False, "broker_mutation": False,
     }
@@ -136,8 +139,9 @@ def native_price_path(avanza, request: dict) -> dict:
 
 def read_review_sources(avanza, account: str, arguments: dict) -> dict:
     require(not arguments.keys() - {"tenant_session_id", "session_id", "account_id", "transactions_from",
-                                     "previous_fingerprint", "view"}, "Unsupported portfolio review selector.")
-    require(arguments.get("view", "full") in ("full", "changes"), "view must be full or changes.")
+                                     "previous_fingerprint", "view", "review_mode"}, "Unsupported portfolio review selector.")
+    mode = review_mode(arguments)
+    require(arguments.get("view", "full") in ("full", "changes", "summary"), "view must be full, changes or summary.")
     if "previous_fingerprint" in arguments:
         prior = text(arguments["previous_fingerprint"], "previous_fingerprint")
         require(len(prior) == 64 and all(c in "0123456789abcdef" for c in prior), "Invalid previous_fingerprint.")
@@ -160,7 +164,7 @@ def read_review_sources(avanza, account: str, arguments: dict) -> dict:
                              "booked": not provisional, "price": transaction_price(raw), "source_hash": digest(raw)})
     for rows in trades.values():
         rows.sort(key=lambda t: (t["trade_date"], t["transaction_id"]))
-    return {"buying_power_sek": _sek(matching[0].get("buyingPower")),
+    return {"review_mode": mode, "buying_power_sek": _sek(matching[0].get("buyingPower")),
             "overview_at": overview_at, "trades_at": observed.isoformat(),
             "window": [start.isoformat(), end.isoformat()], "trades": trades}
 
@@ -254,8 +258,10 @@ def portfolio_capture(audit: dict, *, tenant: str, sources: dict, portfolio: dic
         blockers.add("FUND_COMMITMENT_REVIEW")
     if sources["buying_power_sek"] is None:
         blockers.add("BUYING_POWER_UNVERIFIED")
-    if safety["authorization_state"] != "NONE":
-        blockers.add("LIVE_AUTHORIZATION_PRESENT")
+    mode = sources["review_mode"]
+    disqualifiers = governance_blockers(safety, mode)
+    if mode == "governance":
+        blockers.update(disqualifiers)
     summary = audit["position_strategy"]
     plans = {p["orderbook_id"]: p for p in summary["positions"]}
     issues = defaultdict(set)
@@ -339,7 +345,9 @@ def portfolio_capture(audit: dict, *, tenant: str, sources: dict, portfolio: dic
         }
         rows.append(row)
     evidence = {"schema_version": 1, "tenant_session_id": tenant, "account_id": account,
-                "audit_complete": audit["scoped_complete"], "audit_governance_complete": audit["scoped_governance_complete"],
+                "review_mode": mode, "governance_blockers": disqualifiers,
+                "audit_complete": audit["scoped_complete"],
+                "audit_governance_complete": not disqualifiers and audit["scoped_governance_complete"],
                 "safety": safety, "buying_power_sek": sources["buying_power_sek"],
                 "fund_orders": sorted(funds, key=digest) if funds is not None else None,
                 "transaction_window": sources["window"], "blockers": sorted(blockers), "rows": rows}

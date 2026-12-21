@@ -58,6 +58,7 @@ task:
   agentMcp:
     slow: [avanza_review]
     advisor: [avanza_review]
+    avanza-support: [avanza_review]
     avanza-executor: [avanza_cli]
   agentModelOverrides:
     task: "@developer"

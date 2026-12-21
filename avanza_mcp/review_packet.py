@@ -1,4 +1,4 @@
-"""Validate analyst packets and declared independent verdicts, never execute them.
+"""Assemble and validate analyst packets and declared independent verdicts, never execute them.
 
 The coordinator supplies the original scoped evidence and the latest predecessor.
 Digest binding detects mismatches; it does not authenticate a model or a snapshot.
@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import math
 import re
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from avanza_mcp.review_contract import digest, exact_scope, instant, require, text
+from avanza_mcp.review_contract import digest, exact_scope, instant, require, review_mode, text
+from avanza_mcp.review_feedback import ReviewIssue
 from avanza_mcp.venue_state import STOCKHOLM
 from avanza_mcp.strategy_intent import STOPLOSS_STRATEGY_INTENTS, validate_mcp_stoploss_strategy_intent
 
@@ -20,6 +22,8 @@ _SCOPE = {"tenant_session_id", "account_id"}
 _SHARED = {"analyst_model", "evidence_fingerprint", "evidence_as_of", "valid_until",
            "source_ids", "constraints", "preconditions", "unresolved_risks"}
 _PACKET = _SCOPE | _SHARED | {"schema_version", "packet_id", "revision", "decisions"}
+_PROPOSAL = (_SHARED - {"evidence_fingerprint", "evidence_as_of"}) | {"packet_id", "decisions"}
+_REGISTRY = {"registry_actions", "registry_fingerprint"}
 _VERDICT = _SCOPE | {"packet_id", "revision", "packet_digest", "evidence_fingerprint", "reviewer_model",
                      "fallback_used", "fallback_reason", "reviewed_at", "valid_until", "result", "findings"}
 _ANALYSTS = ("google-vertex/gemini-4-neon", "openai-codex/gpt-6.2-astra")
@@ -44,8 +48,17 @@ _ARGUMENTS = {
 
 def _fields(row: Any, keys: set[str], label: str) -> None:
     require(isinstance(row, dict), f"{label} must be an object")
-    if row.keys() != keys:
-        raise ValueError(f"{label} missing {sorted(keys - row.keys())}; unexpected {sorted(row.keys() - keys)}")
+    if row.keys() == keys:
+        return
+    missing = keys - row.keys()
+    if missing:
+        raise ReviewIssue("MISSING_FIELD", f"{label}.{min(missing)}", "Supply the required field from the original evidence or analyst.")
+    extra = next(key for key in row if key not in keys)
+    # Only public field names may appear in diagnostics.
+    known = _PACKET | _VERDICT | _REGISTRY | {"review_mode", "confirm", "trade_authority", "broker_mutation",
+                                             "expected_fingerprint", "predecessor_digest", "session_id"}
+    field = extra if extra in known else "field"
+    raise ReviewIssue("UNEXPECTED_FIELD", f"{label}.{field}", "Remove the unexpected field. Do not supply generated bindings.")
 
 
 def _identity(value: Any, field: str) -> str:
@@ -162,7 +175,9 @@ def _decisions(packet: Row, today: date, inventory: dict[tuple[str, str], Row] |
             require(action_id not in action_ids, "duplicate action.id")
             action_ids.add(action_id)
             tool, args = text(action["tool"], "tool"), action["arguments"]
-            require(tool in _ARGUMENTS, "unsupported action.tool")
+            if tool not in _ARGUMENTS:
+                raise ReviewIssue("UNSUPPORTED_ACTION", "action.tool",
+                                  "Use broker order/stop tools only here. Validate metadata separately with avanza_review_registry.")
             _fields(args, _SCOPE | _ARGUMENTS[tool], f"{tool}.arguments")
             require(exact_scope(args) == exact_scope(packet), "action scope mismatch")
             for field in ("order_id", "stop_loss_id"):
@@ -195,11 +210,19 @@ def _packet(packet: Row, clock: datetime | None, inventory: dict[tuple[str, str]
     require(isinstance(packet, dict), "packet must be an object")
     revision = packet.get("revision")
     require(type(revision) is int and revision >= 1, "revision must be a positive integer")
-    _fields(packet, _PACKET if revision == 1 else _PACKET | {"predecessor_digest"}, "packet")
+    fields = _PACKET.copy()
+    if revision > 1:
+        fields.add("predecessor_digest")
+    if "review_mode" in packet:
+        fields.add("review_mode")
+    if _REGISTRY & packet.keys():
+        fields.update(_REGISTRY)
+    _fields(packet, fields, "packet")
     require(type(packet["schema_version"]) is int and packet["schema_version"] == 1, "unsupported schema_version")
-    exact_scope(packet)
+    scope = exact_scope(packet)
+    review_mode(packet)
     _identity(packet["packet_id"], "packet_id")
-    for key in ("evidence_fingerprint", "predecessor_digest"):
+    for key in ("evidence_fingerprint", "predecessor_digest", "registry_fingerprint"):
         if key in packet:
             require(bool(re.fullmatch(r"[0-9a-f]{64}", text(packet[key], key))), f"invalid {key}")
     _model(packet["analyst_model"], "analyst_model", _ANALYSTS)
@@ -212,29 +235,46 @@ def _packet(packet: Row, clock: datetime | None, inventory: dict[tuple[str, str]
     require(timedelta(0) < expiry - captured <= timedelta(days=1), "invalid packet valid_until or lifetime exceeds 24h")
     if clock is not None:
         require(captured <= clock < expiry, "future evidence_as_of or expired packet valid_until")
-    return _decisions(packet, (clock or captured).astimezone(STOCKHOLM).date(), inventory)
+    books = _decisions(packet, (clock or captured).astimezone(STOCKHOLM).date(), inventory)
+    if "registry_actions" in packet:
+        from avanza_mcp.review_registry import validate_registry_actions
+
+        require(not any(row["actions"] for row in books.values()), "registry_actions cannot mix with broker actions")
+        validate_registry_actions(packet["registry_actions"], scope=scope, books=set(books))
+    return books
+
+
+def _predecessor(packet: Row, previous: Row) -> dict[str, Row]:
+    old = _packet(previous, None, None)
+    require(exact_scope(previous) == exact_scope(packet) and previous["packet_id"] == packet["packet_id"],
+            "previous scope or packet_id mismatch")
+    require(review_mode(previous) == review_mode(packet), "previous review_mode mismatch")
+    require(instant(previous["evidence_as_of"], "previous.evidence_as_of") <= instant(packet["evidence_as_of"], "evidence_as_of"),
+            "evidence_as_of predates previous packet")
+    return old
 
 
 def _changes(packet: Row, books: dict[str, Row], previous: Row | None) -> Row:
     if previous is None:
         require(packet["revision"] == 1, "revision requires previous packet")
         return {"shared_fields": [], "orderbook_ids": []}
-    old = _packet(previous, None, None)
-    require(exact_scope(previous) == exact_scope(packet) and previous["packet_id"] == packet["packet_id"],
-            "previous scope or packet_id mismatch")
+    old = _predecessor(packet, previous)
     require(previous["revision"] + 1 == packet["revision"], "revision must immediately follow previous")
     require(packet["predecessor_digest"] == digest(previous), "predecessor_digest mismatch")
-    require(instant(previous["evidence_as_of"], "previous.evidence_as_of") <= instant(packet["evidence_as_of"], "evidence_as_of"),
-            "evidence_as_of predates previous packet")
-    shared = sorted(key for key in _SHARED if (set(packet[key]) != set(previous[key])
-                    if isinstance(packet[key], list) else packet[key] != previous[key]))
+    shared = [key for key in _SHARED if (set(packet[key]) != set(previous[key])
+              if isinstance(packet[key], list) else packet[key] != previous[key])]
+    # Registry actions are ordered, nested requests, not sets of string references.
+    shared.extend(key for key in _REGISTRY if packet.get(key) != previous.get(key))
+    shared.sort()
     changed = [book for book in old.keys() | books.keys() if shared or books.get(book) != old.get(book)]
     return {"shared_fields": shared, "orderbook_ids": sorted(changed)}
 
 
 def _verdict(verdict: Row, packet: Row, packet_digest: str, clock: datetime) -> None:
     _fields(verdict, _VERDICT, "verdict")
-    require(verdict["packet_digest"] == packet_digest, "verdict.packet_digest mismatch")
+    if verdict["packet_digest"] != packet_digest:
+        raise ReviewIssue("VERDICT_DIGEST_MISMATCH", "verdict.packet_digest",
+                          "Obtain an independent verdict on this exact packet revision.")
     require(type(verdict["revision"]) is int, "invalid verdict.revision")
     for key in ("packet_id", "revision", "tenant_session_id", "account_id", "evidence_fingerprint"):
         require(verdict[key] == packet[key], f"verdict.{key} mismatch")
@@ -254,10 +294,7 @@ def _verdict(verdict: Row, packet: Row, packet_digest: str, clock: datetime) -> 
     require(bool(findings) == (result != "APPROVE"), "findings disagree with verdict.result")
 
 
-def validate_review_packet(
-    packet: Row, evidence: Row, *, as_of: datetime, previous: Row | None = None, verdict: Row | None = None,
-) -> Row:
-    """Check original evidence, complete decisions, immediate lineage and an optional exact verdict."""
+def _bound_packet(packet: Row, evidence: Row, as_of: datetime) -> tuple[datetime, dict[str, Row], set[str]]:
     require(isinstance(as_of, datetime) and as_of.utcoffset() is not None, "as_of requires an aware datetime")
     clock = as_of.astimezone(timezone.utc)
     require(isinstance(evidence, dict), "evidence must be an object")
@@ -266,10 +303,52 @@ def validate_review_packet(
     blockers = _strings(evidence.get("blockers"), "blockers", empty=True)
     books = _packet(packet, clock, _inventory(evidence))
     require(exact_scope(packet) == scope, "packet scope differs from evidence")
-    require(packet["evidence_fingerprint"] == evidence.get("evidence_fingerprint"), "evidence_fingerprint mismatch")
+    require(review_mode(packet) == review_mode(evidence), "review_mode differs from evidence")
+    if packet["evidence_fingerprint"] != evidence.get("evidence_fingerprint"):
+        raise ReviewIssue("PACKET_BINDING_MISMATCH", "evidence_fingerprint",
+                          "Rebuild from the full capture and pinned dependencies. Do not use the native fingerprint alone.")
+    if "registry_actions" in packet and packet["registry_fingerprint"] != evidence.get("registry_fingerprint"):
+        raise ReviewIssue("REGISTRY_EVIDENCE_CHANGED", "registry_fingerprint",
+                          "Repeat avanza_review_registry and return the changed evidence to the analyst.")
     require(instant(packet["evidence_as_of"], "evidence_as_of") == instant(evidence.get("captured_at"), "captured_at"),
             "evidence_as_of differs from captured_at")
-    require(books.keys() == universe, "decisions must cover evidence.orderbook_ids exactly")
+    if books.keys() != universe:
+        raise ReviewIssue("INCOMPLETE_DECISIONS", "decisions",
+                          "Supply one decision for each instrument in the full evidence universe, including unchanged books.")
+    return clock, books, blockers
+
+
+def assemble_review_packet(
+    proposal: Row, evidence: Row, *, as_of: datetime, previous: Row | None = None,
+) -> Row:
+    """Bind analyst terms to validated evidence; never infer a decision, readiness or approval."""
+    require(isinstance(proposal, dict), "proposal must be an object")
+    registry = "registry_actions" in proposal
+    _fields(proposal, _PROPOSAL | {"registry_actions"} if registry else _PROPOSAL, "proposal")
+    require(isinstance(evidence, dict), "evidence must be an object")
+    tenant, account = exact_scope(evidence)
+    packet = {
+        **proposal, "schema_version": 1, "revision": 1, "tenant_session_id": tenant, "account_id": account,
+        "evidence_as_of": evidence.get("captured_at"), "evidence_fingerprint": evidence.get("evidence_fingerprint"),
+    }
+    if review_mode(evidence) == "operational":
+        packet["review_mode"] = "operational"
+    if registry:
+        packet["registry_fingerprint"] = evidence.get("registry_fingerprint")
+    if previous is not None:
+        _predecessor(packet, previous)
+        packet.update(revision=previous["revision"] + 1, predecessor_digest=digest(previous))
+    _bound_packet(packet, evidence, as_of)
+    packet = deepcopy(packet)
+    packet["decisions"].sort(key=lambda row: row["orderbook_id"])
+    return packet
+
+
+def validate_review_packet(
+    packet: Row, evidence: Row, *, as_of: datetime, previous: Row | None = None, verdict: Row | None = None,
+) -> Row:
+    """Check original evidence, complete decisions, immediate lineage and an optional exact verdict."""
+    clock, books, blockers = _bound_packet(packet, evidence, as_of)
     changes = _changes(packet, books, previous)
     packet_digest = digest(packet)
     if packet["unresolved_risks"]:
@@ -286,7 +365,14 @@ def validate_review_packet(
         if ready:
             status = "APPROVED" if result == "APPROVE" else result
     review = verdict or {}
+    category = "none"
+    if "registry_actions" in packet:
+        category = "registry"
+    elif any(row["actions"] for row in books.values()):
+        category = "broker"
     return {
+        "action_category": category, "review_mode": review_mode(packet),
+        "registry_mutation": False, "governance_review_eligible": False,
         "packet_digest": packet_digest, "status": status, "ready_for_review": ready,
         "review_accepted": status == "APPROVED", "material_changes": changes,
         "reviewer_model": review.get("reviewer_model"), "fallback_used": review.get("fallback_used"),

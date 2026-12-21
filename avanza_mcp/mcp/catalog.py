@@ -13,6 +13,7 @@ from avanza_mcp.position_strategy_registry import (
     NO_STOP_PROTECTION_CHOICES,
     POSITION_PROTECTION_CLASSIFICATIONS,
 )
+from avanza_mcp.review_contract import REGISTRY_TOOLS, REVIEW_MODES
 from avanza_mcp.strategy_intent import (
     SELL_STOPLOSS_STRATEGY_INTENTS,
     STOPLOSS_STRATEGY_INTENTS,
@@ -436,6 +437,10 @@ _REVIEW_SCOPE = {
     "transactions_from": {"type": "string", "format": "date", "description": "First required native booking date."},
 }
 _REVIEW_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_REVIEW_MODE = {
+    "type": "string", "enum": list(REVIEW_MODES), "default": "governance",
+    "description": "Explicit operational review may observe live grants; never certifies governance or authorizes a trade.",
+}
 _REVIEW_STARTUP = {
     "account_id": {"type": "string"},
     "review_startup": {
@@ -1082,30 +1087,57 @@ MCP_TOOLS = [
     {
         "name": "avanza_portfolio_review",
         "description": (
-            "Refresh account overview, booking window, holdings, stops and orders. "
-            "Full capture for private reports; changes requires a remembered fingerprint, else returns full. "
-            "No trade authority or final governance credit."
+            "Fresh account and booking review. Use summary for a compact blocker index; full for offline reports. "
+            "changes refreshes every source; a lost baseline returns full. Never grants authority."
         ),
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object", "required": list(_REVIEW_SCOPE), "additionalProperties": False,
-            "properties": {**_REVIEW_SCOPE, "view": {"enum": ["full", "changes"], "type": "string", "default": "full"},
-                           "previous_fingerprint": _REVIEW_DIGEST},
+            "properties": {**_REVIEW_SCOPE, "review_mode": _REVIEW_MODE,
+                           "view": {"enum": ["full", "changes", "summary"], "type": "string", "default": "full"},
+                           "previous_fingerprint": _REVIEW_DIGEST,
+                           "pin_capture": {"type": "boolean", "description": "Standard stdio only. Save full evidence privately under output/ and return a small summary + capture_ref."}},
+        },
+    },
+    {
+        "name": "avanza_review_registry",
+        "description": (
+            "Describe one metadata operation or validate exact proposed registry/campaign actions against fresh sources. "
+            "Use instead of reading source. No confirm, pruning, expected_fingerprint, trade or registry write."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object", "additionalProperties": False, "required": ["tenant_session_id", "account_id"],
+            "oneOf": [{"required": ["describe"]}, {"required": ["registry_actions"]}],
+            "properties": {
+                "tenant_session_id": _REVIEW_SCOPE["tenant_session_id"], "account_id": _REVIEW_SCOPE["account_id"],
+                "describe": {"type": "string", "enum": list(REGISTRY_TOOLS)},
+                "registry_actions": {"type": "array", "minItems": 1, "maxItems": REVIEW_BOOK_LIMIT, "items": {
+                    "type": "object", "additionalProperties": False, "required": ["id", "tool", "arguments"],
+                    "properties": {"id": {"type": "string"}, "tool": {"type": "string", "enum": list(REGISTRY_TOOLS)},
+                                   "arguments": {"type": "object", "description": "Exact scoped fields from describe."}},
+                }},
+            },
         },
     },
     {
         "name": "avanza_validate_review_packet",
         "description": (
-            "Compare a versioned analyst packet to a prior receipt and freshly re-read native evidence. "
-            "Optional verdict verifies binding, not reviewer identity, local policy or execution authority."
+            "Recheck the original receipt against fresh native evidence. Prefer the pinned handoff from the offline "
+            "review command. Never infer hashes. A verdict check verifies binding, not reviewer identity or authority."
         ),
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object", "additionalProperties": False,
-            "properties": {**_REVIEW_SCOPE, "packet": {"type": "object"}, "previous": {"type": "object"},
+            "properties": {**_REVIEW_SCOPE, "review_mode": _REVIEW_MODE,
+                           "handoff": {"type": "object", "additionalProperties": False,
+                                       "properties": {"file": {"type": "string"}, "sha256": _REVIEW_DIGEST},
+                                       "required": ["file", "sha256"]},
+                           "packet": {"type": "object"}, "previous": {"type": "object"},
                            "verdict": {"type": "object"}, "receipt_sha256": _REVIEW_DIGEST,
                            "dependency_fingerprint": _REVIEW_DIGEST},
-            "required": [*_REVIEW_SCOPE, "packet", "receipt_sha256", "dependency_fingerprint"],
+            "required": list(_REVIEW_SCOPE),
+            "oneOf": [{"required": ["handoff"]}, {"required": ["packet", "receipt_sha256", "dependency_fingerprint"]}],
         },
     },
     {
@@ -2203,6 +2235,7 @@ TENANT_SESSION_SCOPED_TOOLS = {
     "avanza_stoploss_strategy_audit",
     "avanza_stoploss_strategy_register_batch",
     "avanza_portfolio_review",
+    "avanza_review_registry",
     "avanza_validate_review_packet",
     "avanza_review_price_path",
     "avanza_review_evidence",

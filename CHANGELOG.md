@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Review v2 separates operational observation from disarmed governance.
+  Reviewers can check registry and campaign proposals without write access,
+  request compact evidence and validate a generated, pinned handoff. No
+  review or registry check grants trade authority.
+- Project OMP trading roles now use scoped evidence instead of reading source.
+  `/avanza-review on` protects the coordinator; the advisor has a 25-request
+  cap. Incomplete reviews stay blocked. Reload the UI and start a fresh OMP
+  session to activate the new workflow.
+
 - Reorganized the [README](README.md) around safe setup, example prompts,
   two interactive workflow diagrams and a tool reference grouped by profile.
   The shared provider entry point, OMP roles and public startup templates

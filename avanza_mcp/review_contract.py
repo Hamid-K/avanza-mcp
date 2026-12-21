@@ -7,6 +7,20 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+REVIEW_MODES = ("governance", "operational")
+REGISTRY_TOOLS = (
+    "avanza_position_strategy_register_batch",
+    "avanza_position_strategy_reconcile_campaign",
+    "avanza_position_campaign_baseline_register",
+)
+
+
+def review_mode(request: dict) -> str:
+    mode = request.get("review_mode", "governance")
+    require(mode in REVIEW_MODES, "Unsupported review_mode.")
+    return mode
+
+
 def require(condition: object, message: str) -> None:
     if not condition:
         raise ValueError(message)

@@ -4,12 +4,14 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from .review_contract import digest, exact_scope, instant, require, text
+from .review_contract import digest, exact_scope, instant, require, review_mode, text
 from .review_delta import changes, comparison_index, packet_evidence, verify_capture
 from .review_inventory import reconcile_inventory
 from .review_lifecycle import lifecycle, quantity
-from .review_packet import validate_review_packet
+from .review_feedback import ReviewIssue, review_steps
+from .review_packet import assemble_review_packet, validate_review_packet
 from .review_policy import review_policy
+from .review_registry import verify_registry_review
 
 
 _NO_AUTHORITY = {"trade_authority": False, "broker_mutation": False, "paper_mutation": False,
@@ -56,16 +58,63 @@ def _coverage(rows: list[dict]) -> dict:
             "cross_instrument_antal_aggregated": False}
 
 
+def _review_decisions(account: dict, evidence: dict, as_of: datetime, age_seconds: int, deadlines: list) -> tuple:
+    """Bind analyst-authored facts only. Never infer a decision for an omitted instrument."""
+    if "proposal" in account and "packet" in account:
+        raise ReviewIssue("AMBIGUOUS_PACKET", "proposal", "Supply the analyst proposal or the existing packet, not both.")
+    previous = account.get("previous_packet")
+    verdict = account.get("verdict")
+    if "proposal" not in account and "packet" not in account:
+        require(not {"verdict", "previous_packet", "registry_review"} & account.keys(), "No verdict without current packet.")
+        assessment = {"status": "AWAITING_ANALYSIS", "review_accepted": False, "ready_for_review": False,
+                      "blockers": sorted(set(evidence["blockers"]) | {"ANALYST_PACKET_MISSING"})}
+        return None, assessment
+
+    draft = account.get("proposal", account.get("packet"))
+    require(isinstance(draft, dict), "Provide a packet or proposal object.")
+    if "registry_actions" in draft:
+        proof = account.get("registry_review")
+        if not proof:
+            raise ReviewIssue("REGISTRY_CHECK_REQUIRED", "registry_review",
+                              "Run avanza_review_registry with the exact registry_actions and bind its result.")
+        try:
+            token = verify_registry_review(proof, draft["registry_actions"], scope=exact_scope(account))
+            checked_at = instant(proof["checked_at"], "checked_at")
+        except ValueError as exc:
+            raise ReviewIssue("REGISTRY_CHECK_INVALID", "registry_review",
+                              "Repeat the read-only registry check with the same scope and unmodified actions.") from exc
+        if not instant(evidence["captured_at"], "captured_at") <= checked_at <= as_of or (
+            as_of - checked_at >= timedelta(seconds=age_seconds)
+        ):
+            raise ReviewIssue("REGISTRY_CHECK_STALE", "registry_review.checked_at",
+                              "Refresh the registry check after the full capture and before the report clock.")
+        evidence["registry_fingerprint"] = token
+    else:
+        require("registry_review" not in account, "Unexpected registry review without registry_actions.")
+    packet = (assemble_review_packet(draft, evidence, as_of=as_of, previous=previous)
+              if "proposal" in account else draft)
+    assessment = validate_review_packet(packet, evidence, as_of=as_of, previous=previous, verdict=verdict)
+    if deadlines and instant(packet["valid_until"], "valid_until") > min(deadlines):
+        raise ReviewIssue("DEPENDENCY_EXPIRY", "valid_until",
+                          "Packet extends past a dependency deadline. Obtain a current analyst revision.")
+    return packet, assessment
+
+
 def _account(account: dict, *, source_hashes: dict[str, str], as_of: datetime, age_seconds: int) -> dict:
     tenant, owner = scope = exact_scope(account)
     identity = {"tenant_session_id": tenant, "account_id": owner}
     capture = account.get("capture")
     if capture is None:
-        require(not account.get("packet") and not account.get("verdict"), "No packet without native evidence.")
+        require(not {"packet", "proposal", "verdict", "previous_packet", "registry_review"} & account.keys(),
+                "No packet without native evidence.")
         return {**identity, "status": "UNAVAILABLE", "coverage": None, "rows": None,
                 "blockers": ["CAPTURE_UNAVAILABLE"], **_NO_AUTHORITY}
     require(exact_scope(capture) == scope, "Wrong account capture.")
     gaps = set(verify_capture(capture, as_of=as_of, max_age_seconds=age_seconds))
+    mode = review_mode(account)
+    if mode != capture["review_mode"]:
+        raise ReviewIssue("REVIEW_MODE_MISMATCH", "review_mode", "Explicitly match the original full capture mode.")
+    identity.update(review_mode=mode, governance_blockers=capture["governance_blockers"])
     inventory = reconcile_inventory(capture, master=account.get("master"), path=account.get("path"),
                                     allocations=account.get("allocations", []), as_of=as_of)
     gaps.update(inventory["blockers"])
@@ -85,7 +134,8 @@ def _account(account: dict, *, source_hashes: dict[str, str], as_of: datetime, a
     require(exact_scope({**identity, **policy_input}) == scope, "Policy account mismatch.")
     if "orderbook_ids" in policy_input:
         require(sorted(policy_input["orderbook_ids"]) == books, "Policy scope does not cover the inventory.")
-    policy = review_policy({**identity, **policy_input, "orderbook_ids": books}, as_of=as_of)
+    policy = review_policy({"tenant_session_id": tenant, "account_id": owner, **policy_input, "orderbook_ids": books},
+                           as_of=as_of)
     if any(source_hashes.get(row["source_ref"]) != row["source_sha256"] for row in policy["sources"]):
         gaps.add("POLICY_SOURCE_UNVERIFIED")
     gaps.update(policy["blockers"])
@@ -156,25 +206,23 @@ def _account(account: dict, *, source_hashes: dict[str, str], as_of: datetime, a
     delta = changes(index, previous, due)
     if delta["removed_orderbook_ids"]:
         evidence["blockers"] = sorted(set(evidence["blockers"]) | {"REMOVED_BOOKS_REQUIRE_RECONCILIATION"})
-    packet = account.get("packet")
-    verdict = account.get("verdict")
-    decisions = {}
-    if packet is None:
-        require(verdict is None and account.get("previous_packet") is None, "No verdict without current packet.")
-        assessment = {"status": "AWAITING_ANALYSIS", "review_accepted": False, "ready_for_review": False,
-                      "blockers": sorted(set(evidence["blockers"]) | {"ANALYST_PACKET_MISSING"})}
-    else:
-        assessment = validate_review_packet(packet, evidence, as_of=as_of,
-                                            previous=account.get("previous_packet"), verdict=verdict)
-        if deadlines:
-            require(instant(packet["valid_until"], "valid_until") <= min(deadlines),
-                    "Packet extends past a dependency deadline.")
-        decisions = {r["orderbook_id"]: r for r in packet["decisions"]}
+    packet, assessment = _review_decisions(account, evidence, as_of, age_seconds, deadlines)
+    if packet and set(packet["source_ids"]) - source_hashes.keys():
+        raise ReviewIssue("PACKET_SOURCES_UNBOUND", "source_ids", "Pin every cited source in the manifest's sources map.")
+    decisions = {r["orderbook_id"]: r for r in packet["decisions"]} if packet else {}
+    handoff = {}
+    if assessment["status"] == "READY_FOR_REVIEW":
+        request = {"tenant_session_id": tenant, "account_id": owner, "review_mode": mode,
+                   "transactions_from": capture["transaction_window"][0], "receipt_sha256": capture["receipt_sha256"],
+                   "dependency_fingerprint": dep, "packet": packet}
+        if account.get("previous_packet") is not None:
+            request["previous"] = account["previous_packet"]
+        handoff["validation_request"] = request
     for row in rows:
         decision = decisions.get(row["orderbook_id"], {})
         row.update(disposition=decision.get("disposition", "UNREVIEWED"), reason=decision.get("reason"),
                    next_gate=decision.get("next_gate"), proposals=decision.get("actions", []))
-    return {**identity, **_NO_AUTHORITY, "status": assessment["status"], "assessment": assessment,
+    return {**identity, **_NO_AUTHORITY, **handoff, "status": assessment["status"], "assessment": assessment,
             "blockers": assessment["blockers"], "captured_at": capture["captured_at"], "sources": capture["sources"],
             "safety": capture["safety"], "buying_power_sek": capture["buying_power_sek"],
             "fund_orders": capture["fund_orders"], "transaction_window": capture["transaction_window"],
@@ -195,9 +243,12 @@ def build_review(manifest: dict, *, source_hashes: dict[str, str], as_of: dateti
             for a in sorted(accounts, key=exact_scope)]
     blockers = sorted(set().union(*(row["blockers"] for row in rows)))
     operator = {"accounts": len(rows), "books": sum(len(row["rows"] or []) for row in rows),
+                "review_modes": dict(sorted(Counter(row.get("review_mode", "unavailable") for row in rows).items())),
+                "governance_blockers": sorted({b for row in rows for b in row.get("governance_blockers", [])}),
                 "queue": sum(len(row.get("changes", {}).get("reasons", {})) for row in rows),
                 "reviews": dict(sorted(Counter(row["status"] for row in rows).items())),
-                "blockers": blockers, "optional_work": usage["optional_work"] if usage else "STOP",
+                "blockers": blockers, "next_steps": review_steps(blockers),
+                "optional_work": usage["optional_work"] if usage else "STOP",
                 "required_safety_continues": True, **_NO_AUTHORITY}
     record = {**_NO_AUTHORITY, "schema_version": 1, "review_id": review_id, "as_of": as_of.isoformat(),
               "accounts": rows, "usage": usage, "operator": operator, "sources": source_hashes}

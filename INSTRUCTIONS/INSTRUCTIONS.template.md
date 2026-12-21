@@ -39,9 +39,9 @@ Public-safe example only; the private rulebook and current user decisions are au
 
 ## Avanza MCP Operating Rules
 
-- Follow the [shared review route](PROVIDER_ENTRYPOINT.md#deterministic-review-route). Begin with `avanza_status` using `review_startup=true`. Do not repeat its alias as independent evidence.
-- Use `avanza_portfolio_review` for the full booking window per exact account. For repeat screening use `view=changes` and the previous native fingerprint; inspect changes, removals, due items and blockers. Use `avanza_review_evidence` for exceptions and `avanza_review_price_path` for recorded stages only.
-- Follow the [packet and reporting contract](../docs/mcp-performance.md#deterministic-review-workflow). The offline `review` command processes approved local inputs only. Neither deltas nor reports substitute for full audits, independently refreshed evidence, a matched verdict, exact approval or readback.
+- Follow the [shared review route](PROVIDER_ENTRYPOINT.md#deterministic-review-route). In OMP enable `/avanza-review on` first. Check `avanza_status` with `review_startup=true` and `review_version: 2`. No source browsing or improvised scripts to reconstruct tool contracts.
+- Use `avanza_portfolio_review` with one exact scope, booking start and review mode. Operational observation cannot certify disarmed governance. Pin full captures through standard stdio. Workers use summaries, deltas and `avanza_review_evidence` for exceptions. Use `avanza_review_price_path` only for existing stages and `avanza_review_registry` to describe or check separate metadata actions.
+- Follow the [packet and reporting contract](../docs/mcp-performance.md#deterministic-review-workflow). Require a generated handoff and independent refresh via `avanza_validate_review_packet`. No full audit, preflight, verdict, authorization or readback may be skipped. Stop on missing evidence rather than inferring a digest.
 - The analyst owns financial decisions and order calculations. The independent advisor checks exact values and returns a verdict bound to the current revision. Under OMP both use only `avanza_review`; ask the coordinator for required evidence outside that profile. A missing or failed check blocks referral or action.
 - Use canonical MCP tool names only. For open orders use `avanza_open_orders`; for stop-loss listings use `avanza_stoplosses`.
 - Verify:

@@ -212,6 +212,7 @@ class CorePositionStrategyMixin:
     def exact_position_exposure(
         self, avanza, account_id: str, books: set[str], *, require_funds: bool = False,
         stop_inventory: dict[str, dict] | None = None, instrument_names: dict[str, str] | None = None,
+        native_terms: list[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Read full fresh native collections, never infer zero from an omitted/filtered row."""
         states = {
@@ -296,6 +297,8 @@ class CorePositionStrategyMixin:
                 raise ValueError("Missing or contradictory native stop/order side.")
             if book not in books:
                 return
+            if native_terms is not None:
+                native_terms.append(evidence_digest([bucket, row]))
             volume = native_quantity(nested_value(row, "order", "volume") if stop else row.get("volume"))
             if volume <= 0 or stop and row.get("volume") is not None and native_quantity(row["volume"]) != volume:
                 raise ValueError("Unresolved or contradictory native stop/order Antal.")
