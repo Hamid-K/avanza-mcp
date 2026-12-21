@@ -11,6 +11,11 @@ The Web UI and the TUI are **mutually exclusive**: both acquire
 `.avanza_ui.lock` at startup and refuse to start while the other is
 running (stale locks from dead processes are reclaimed automatically).
 
+Broker orders and stops belong to the selected account, not every account
+under that login. A failed order refresh is shown as unavailable. Do not
+interpret it as zero working orders. Paper stops are separate from regular
+paper orders and live orders.
+
 ## Running
 
 ```bash

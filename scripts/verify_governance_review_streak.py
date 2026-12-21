@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LEDGER = ROOT / "output" / "PORTFOLIO_GOVERNANCE_REVIEW_STREAK.json"
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
+# Older, already blocked reviews counted only books with an active SELL.
+ALL_TARGETS_FROM = datetime(2026, 12, 14, tzinfo=STOCKHOLM)
 EXPECTED_ACCOUNTS = {
     ("personal", "5227886"),
     ("darkcell", "7616265"),
@@ -64,18 +66,11 @@ BROKER_SELL_REVIEW_STATUSES = {
     "PROTECTION_REVIEW_REQUIRED",
     "NOT_ASSESSED",
 }
-STRATEGY_TARGET_COVERAGE_STATUSES = {
-    "MATCHED",
-    "UNDERCOVERED",
-    "OVERCOVERED",
-    "MISSING",
-    "NOT_APPLICABLE",
-}
 STRATEGY_TARGET_MISMATCH_STATUSES = {
-    "UNDERCOVERED",
-    "OVERCOVERED",
-    "MISSING",
+    "UNDERCOVERED", "OVERCOVERED", "MISSING", "ROW_MISMATCH",
+    "INVALID", "OVERCOMMITTED", "REVIEW_REQUIRED",
 }
+STRATEGY_TARGET_COVERAGE_STATUSES = STRATEGY_TARGET_MISMATCH_STATUSES | {"MATCHED", "NOT_APPLICABLE"}
 NO_STOP_EVIDENCE_STATUSES = {
     "CURRENT",
     "MISSING",
@@ -427,15 +422,13 @@ def _broker_sell_protection_state(account: dict[str, Any]) -> dict[str, Any]:
     target_statuses = [
         str(row.get("strategy_target_coverage_status") or "").strip().upper()
         for row in per_instrument or []
-        if _nonnegative_integer(row.get("active_sell_row_count"))
-        and row.get("active_sell_row_count") > 0
     ]
     target_status_unknown_count = sum(
         status not in STRATEGY_TARGET_COVERAGE_STATUSES
         for status in target_statuses
     )
     derived_target_mismatch_count = sum(
-        status != "MATCHED" for status in target_statuses
+        status in STRATEGY_TARGET_MISMATCH_STATUSES for status in target_statuses
     )
     strategy_target_contract_current = bool(
         _nonnegative_integer(reported_target_mismatch_count)
@@ -503,6 +496,12 @@ def _validate_broker_sell_protection(
     assessment_status = state["assessment_status"]
     coverage_status = state["coverage_status"]
     review_status = state["review_status"]
+    historical_zero_sell = (
+        as_of is not None and as_of < ALL_TARGETS_FROM
+        and "target_coverage_state_counts" not in block
+        and state["zero_sell_material_position_count"] not in (0, None)
+        and review_status == "PROTECTION_REVIEW_REQUIRED"
+    )
     _require(
         assessment_status in BROKER_SELL_ASSESSMENT_STATUSES,
         f"{label}.broker_sell_protection assessment_status is invalid",
@@ -723,15 +722,28 @@ def _validate_broker_sell_protection(
             f"{row_label}.active_sell_rows must be a list",
             errors,
         )
+        _require(
+            target_status in STRATEGY_TARGET_COVERAGE_STATUSES,
+            f"{row_label}.strategy_target_coverage_status is missing or invalid",
+            errors,
+        )
         if _nonnegative_integer(row_active_sell_count) and row_active_sell_count > 0:
-            _require(
-                target_status in STRATEGY_TARGET_COVERAGE_STATUSES,
-                f"{row_label}.strategy_target_coverage_status is missing or invalid",
-                errors,
-            )
             _require(
                 target_status != "NOT_APPLICABLE",
                 f"{row_label} active SELL row cannot have NOT_APPLICABLE strategy target coverage",
+                errors,
+            )
+        elif _nonnegative_number(protection_target_antal) and protection_target_antal > 0:
+            _require(
+                target_status in STRATEGY_TARGET_MISMATCH_STATUSES,
+                f"{row_label} positive target without a SELL must count as a mismatch",
+                errors,
+            )
+        elif target_status == "NOT_APPLICABLE" and not historical_zero_sell:
+            _require(
+                row.get("no_stop_exception_evidence_status") == "CURRENT"
+                and row.get("no_stop_exception_protection_choice") == "DELIBERATELY_UNPROTECTED_CORE",
+                f"{row_label} NOT_APPLICABLE requires a current deliberate no-stop decision",
                 errors,
             )
         if target_status == "MATCHED":
@@ -943,9 +955,17 @@ def _validate_broker_sell_protection(
             errors,
         )
     if _nonnegative_integer(reported_target_mismatch_count):
+        # Do not rewrite archived hashes or award streak credit under obsolete semantics.
+        expected = state["derived_target_mismatch_count"]
+        if historical_zero_sell:
+            expected = sum(
+                _nonnegative_integer(r.get("active_sell_row_count"))
+                and r["active_sell_row_count"] > 0
+                and r.get("strategy_target_coverage_status") in STRATEGY_TARGET_MISMATCH_STATUSES
+                for r in per_instrument or []
+            )
         _require(
-            reported_target_mismatch_count
-            == state["derived_target_mismatch_count"],
+            reported_target_mismatch_count == expected,
             f"{label}.broker_sell_protection strategy target mismatch count differs from per-instrument evidence",
             errors,
         )

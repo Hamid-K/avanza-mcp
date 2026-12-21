@@ -71,7 +71,10 @@ not transcripts. Request a narrower read instead of reopening spills.
 1. **Discover.** Inspect `avanza_status` with `review_startup=true`, version
    2, sessions, features, paper mode, R/W and grants. `avanza_capabilities`
    is the same observation. Check `avanza_sessions` and `avanza_accounts`
-   separately when required. Use `tools/list` for the full profile.
+   separately when required. Use `tools/list` for the full profile. An
+   installation check ends here. In [guarded OMP](../docs/clients.md#guarded-startup-in-omp)
+   use native MCP or, for the coordinator only, one mounted command per
+   Bash call. Never combine output labels, status and sessions in one call.
 2. **Capture.** Use `avanza_portfolio_review` with explicit `tenant_session_id`,
    `account_id`, booking start `transactions_from` and one `review_mode`.
    Default `governance` requires disarmed evidence. Explicit `operational`
@@ -83,8 +86,11 @@ not transcripts. Request a narrower read instead of reopening spills.
 3. **Investigate.** Use `avanza_review_evidence` for exceptions or up to 20
    books, `avanza_review_price_path` for booked sales and recorded stages,
    fresh quotes separately. Use `avanza_review_registry` with `describe`
-   then `registry_actions` to check non-broker maintenance. Never mix those
-   proposals with broker actions.
+   then `registry_actions` on the same tool to check non-broker maintenance.
+   Follow the [campaign example](../docs/mcp-performance.md#registry-and-campaign-checks).
+   `SCHEMA` is not replay. Supply all required fields from evidence, never
+   `confirm` or guessed values. A rejected call leaves chronology untested.
+   Keep registry proposals separate from broker actions.
 4. **Build.** The analyst supplies decisions for every book. The coordinator
    runs `avanza_cli.py review --input … --output-dir …` on the full capture,
    pinned dependencies, one aware clock, `proposal` and required registry

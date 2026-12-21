@@ -45,11 +45,11 @@ from avanza_mcp.external.tradingview_session import (
     tradingview_session_status,
 )
 from avanza_mcp.market_data import (
-    broker_payload_orderbook_ids,
+    broker_listing,
+    broker_listings_conflict,
     currency_metadata_evidence,
     infer_currency_from_metadata,
     iso_from_any_timestamp,
-    metadata_from_market_guide_payload,
     order_stock_name,
     orderbook_quote_row,
     payload_to_json_safe,
@@ -106,6 +106,8 @@ from avanza_mcp.records import (
     parse_optional_iso_date,
     parse_transaction_types,
     position_mcp_dict,
+    read_broker_orderbook,
+    read_market_guide,
     stop_loss_mcp_dict,
     stop_loss_order_book_id,
     search_rows_with_market_data,
@@ -205,6 +207,29 @@ def _native_stop_execution_terms(raw, normalized):
         if any(unit not in ("", None) for unit in units):
             raise ValueError("Ambiguous native campaign stop currency.")
     return {"order_valid_days": _native_order_validity(raw.get("order") or {}), "currency": currency}
+
+
+def _bind_regular_order_evidence(payload, account_id: str, orders: list[dict]) -> None:
+    """Match reviewed rows to the original envelope, before grouping and display dedup."""
+    if not orders:
+        return
+    by_id = {}
+    for bucket, raw, group in _native_orders(payload, account_id, require_funds=False):
+        if bucket not in _REGULAR_BUCKETS or native_account_id(raw, group) != account_id:
+            continue
+        oid = native_id("regular order ID", raw.get("orderId"), raw.get("id"), raw.get("order_id"))
+        if oid in by_id:
+            raise ValueError("Duplicate native regular order ID in account audit.")
+        side = native_id("order side", *(str(raw[k]).upper() for k in ("side", "type", "orderType", "order_type")
+                                         if raw.get(k) not in ("", None)),
+                         {"buyOrders": "BUY", "sellOrders": "SELL"}.get(bucket))
+        by_id[oid] = native_book_id(raw), side, raw
+    for order in orders:
+        source = by_id.get(order["order_id"])
+        if (source is None or order["account_id"] != account_id
+                or source[:2] != (order["order_book_id"], order["side"])):
+            raise ValueError("Regular order does not match the native account, book and side.")
+        order["native_row_sha256"] = evidence_digest(source[2])
 
 
 def _cash_dividend_or_tax(raw: dict[str, Any]) -> str | None:
@@ -981,7 +1006,7 @@ class CoreBridgeMixin:
             "mcp_enabled": self.mcp_server is not None,
             "read_write": self.mcp_write_enabled,
             "read_write_enabled": self.mcp_write_enabled,
-            "paper_trading": True,
+            "paper_supported": True,
             "paper_trading_enabled": self.paper_mode_enabled,
             "live_trading_allowed_for_this_session": live_authorized,
             "live_trading_allowed_for_account": live_authorized,
@@ -1410,14 +1435,19 @@ class CoreBridgeMixin:
                 if isinstance(entry, dict) and str(entry.get("orderbook_id") or "") in selected_ids:
                     scoped_metadata_stop_items.append(item)
             metadata_stop_items = scoped_metadata_stop_items
-        positions = [
-            position_mcp_dict(item, self.realtime_status_for_position(item))
-            for item in position_items
-        ]
+        positions = []
+        for item in position_items:
+            if native_quantity(item.get("volume")) < 0:
+                raise ValueError("Negative holding cannot establish position coverage.")
+            positions.append(position_mcp_dict(item, self.realtime_status_for_position(item)))
         metadata_stop_rows = {}
         for item in metadata_stop_items:
             row = self.stoploss_mcp_row(item)
             if str(row.get("status") or "").strip().upper() == "ACTIVE":
+                volume = native_quantity(utils.nested_value(item, "order", "volume"))
+                if (volume <= 0 or volume != row["volume"] or row["side"] not in {"BUY", "SELL"}
+                        or item.get("volume") is not None and native_quantity(item["volume"]) != volume):
+                    raise ValueError("Unresolved active stop side or quantity in position audit.")
                 row.update(_native_stop_execution_terms(item, row))
             metadata_stop_rows[id(item)] = row
         stoplosses = [metadata_stop_rows[id(item)] for item in stop_items]
@@ -1427,6 +1457,7 @@ class CoreBridgeMixin:
             if str(row.get("status") or "").strip().upper() == "ACTIVE"
         ]
         open_orders = [open_order_mcp_dict(item) for item in open_order_items]
+        _bind_regular_order_evidence(_orders_payload, account_id, open_orders)
         failed_statuses = {
             "ERROR",
             "FAILED",
@@ -1444,12 +1475,18 @@ class CoreBridgeMixin:
             for row in open_orders
             if str(row.get("Status") or "").strip().upper() in failed_statuses
         ]
+        # Failed submissions remain explicit audit blockers, not working
+        # quantities. Their remaining volume is unknown, not a reported zero.
+        working_orders = (
+            [row for row in open_orders if str(row.get("Status") or "").strip().upper() not in failed_statuses]
+            if order_errors else open_orders
+        )
         captured_at = datetime.now(timezone.utc)
         position_strategy = self.position_strategy_summary(
             account_id,
             positions,
             active_stoplosses,
-            open_orders,
+            working_orders,
             prune_stale=prune_stale,
             orderbook_ids=orderbook_ids,
             as_of=captured_at,
@@ -3315,7 +3352,8 @@ class CoreBridgeMixin:
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "account_id": account_id,
                 "read_write": self.mcp_write_enabled,
-                "paper_trading": self.paper_mode_enabled,
+                "paper_supported": True,
+                "paper_trading_enabled": self.paper_mode_enabled,
                 "live_trading_allowed_for_this_session": self.account_live_trading_authorized(account_id),
                 "live_trading_allowed_for_account": self.account_live_trading_authorized(account_id),
                 "poll_interval_seconds": LIVE_REFRESH_SECONDS,
@@ -3364,17 +3402,19 @@ class CoreBridgeMixin:
                 side=str(arguments.get("side") or "") or None,
                 status=str(arguments.get("status") or "") or None,
                 compact=bool(arguments.get("compact", False)),
+                refresh=bool(arguments.get("refresh", False)),
             )
 
         if tool == "avanza_instrument_open_orders":
             return self.open_orders_snapshot(
                 avanza,
                 account_id,
-                include_raw=bool(arguments.get("include_raw", True)),
+                include_raw=bool(arguments.get("include_raw", False)),
                 orderbook_id=str(arguments["orderbook_id"]),
                 side=str(arguments.get("side") or "") or None,
                 status=str(arguments.get("status") or "") or None,
                 compact=bool(arguments.get("compact", False)),
+                refresh=bool(arguments.get("refresh", False)),
             )
 
         if tool == "avanza_instrument_transactions":
@@ -3425,52 +3465,16 @@ class CoreBridgeMixin:
             payload = self.quote_payload_for_order_book(orderbook_id, refresh=bool(arguments.get("refresh", True)))
             raw_quote = payload.get("quote") if isinstance(payload, dict) and isinstance(payload.get("quote"), dict) else payload
             raw_quote = raw_quote if isinstance(raw_quote, dict) else {}
-            quote = orderbook_quote_row(orderbook_id, payload)
-            quote_ids = broker_payload_orderbook_ids(payload)
-            quote_identity_conflict = any(value != orderbook_id for value in quote_ids)
-            quote_identity_exact = bool(quote_ids) and not quote_identity_conflict
-            try:
-                guide_payload = payload_to_json_safe(
-                    avanza_ext.avanza_private_get(
-                        avanza,
-                        f"/_api/market-guide/stock/{orderbook_id}",
-                        options={},
-                    )
-                )
-            except Exception:
-                guide_payload = None
-            guide_ids = broker_payload_orderbook_ids(guide_payload)
-            guide_identity_conflict = any(value != orderbook_id for value in guide_ids)
-            guide_identity_exact = bool(guide_ids) and not guide_identity_conflict
-            guide_metadata = (
-                metadata_from_market_guide_payload(orderbook_id, guide_payload)
-                if guide_identity_exact and isinstance(guide_payload, dict)
-                else {}
-            )
-
-            def canonical_market(value: Any) -> str:
-                raw = str(value or "").strip().upper()
-                if raw in {
-                    "NASDAQ", "NASDAQ GLOBAL SELECT MARKET", "NASDAQ GLOBAL MARKET",
-                    "NASDAQ CAPITAL MARKET", "NASDAQ STOCK MARKET",
-                }:
-                    return "NASDAQ"
-                if raw in {"NYSE", "NEW YORK STOCK EXCHANGE"}:
-                    return "NYSE"
-                return raw
-
-            quote_symbol = str(quote.get("ticker") or "").strip().upper() if quote_identity_exact else ""
-            guide_symbol = str(guide_metadata.get("ticker") or "").strip().upper()
-            quote_market = canonical_market(quote.get("market")) if quote_identity_exact else ""
-            guide_market = canonical_market(guide_metadata.get("market"))
-            identity_conflict = (
-                quote_identity_conflict
-                or guide_identity_conflict
-                or bool(quote_symbol and guide_symbol and quote_symbol != guide_symbol)
-                or bool(quote_market and guide_market and quote_market != guide_market)
-            )
-            symbol = "" if identity_conflict else quote_symbol or guide_symbol
-            market = "" if identity_conflict else quote_market or guide_market
+            quote = broker_listing(orderbook_id, payload)
+            guide = broker_listing(orderbook_id, read_market_guide(avanza, orderbook_id))
+            orderbook_data = read_broker_orderbook(avanza, orderbook_id)
+            orderbook_received_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            book = broker_listing(orderbook_id, orderbook_data, require_root=True)
+            identity_conflict = broker_listings_conflict(quote, guide, book)
+            # Listing identity can come from the exact order book. Trading
+            # status and eligibility cannot inherit that response's identity.
+            symbol = "" if identity_conflict else quote.symbol or guide.symbol or book.symbol
+            market = "" if identity_conflict else quote.market or guide.market or book.market
             raw_updated = raw_quote.get("updated")
             if raw_updated is None and isinstance(payload, dict):
                 raw_updated = payload.get("updated")
@@ -3478,36 +3482,18 @@ class CoreBridgeMixin:
                 raw_updated = raw_quote.get("timeOfLast") or (payload.get("timeOfLast") if isinstance(payload, dict) else None)
             broker_as_of = iso_from_any_timestamp(raw_updated)
             broker_evidence = {
-                "source": "AUTHENTICATED_AVANZA_MARKETDATA" if quote_identity_exact and not identity_conflict else None,
+                "source": "AUTHENTICATED_AVANZA_MARKETDATA" if quote.identity == "EXACT" and not identity_conflict else None,
                 "tenant_session_id": tenant_session_id,
                 "account_id": exact_account_id,
                 "orderbook_id": orderbook_id,
                 "symbol": symbol,
                 "market": market,
                 "as_of": broker_as_of,
-                "status": quote.get("trading_status"),
+                "status": raw_quote.get("tradingStatus") or (payload.get("tradingStatus") if isinstance(payload, dict) else None),
                 "buyable": None,
                 "sellable": None,
             }
-            # This authenticated route may expose a separate orderbook status,
-            # but its response is not account/side scoped. Keep it diagnostic
-            # until a source proves those scopes and an independent status time.
-            try:
-                orderbook_payload = payload_to_json_safe(avanza.get_order_book(orderbook_id))
-            except Exception:
-                orderbook_payload = None
-            orderbook_received_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            orderbook_data = orderbook_payload if isinstance(orderbook_payload, dict) else {}
-            orderbook_ids = broker_payload_orderbook_ids(orderbook_data)
-            for key in ("id", "orderbookId", "orderBookId", "orderbook_id"):
-                value = orderbook_data.get(key)
-                if isinstance(value, (str, int)) and str(value).strip():
-                    orderbook_ids.append(str(value).strip())
-            orderbook_identity = (
-                "CONFLICT" if any(value != orderbook_id for value in orderbook_ids)
-                else "EXACT" if orderbook_ids
-                else "UNVERIFIED"
-            )
+            # The orderbook's own status has no account/side scope.
             status_value = orderbook_data.get("orderbookStatus")
             status_field = "orderbookStatus" if isinstance(status_value, str) and status_value.strip() else None
             status_time_field = None
@@ -3618,15 +3604,19 @@ class CoreBridgeMixin:
                 result["ready_for_regular_order"] = False
             result["broker_quote_error"] = None if isinstance(payload, dict) else "BROKER_QUOTE_UNAVAILABLE"
             result["broker_identity_conflict"] = identity_conflict
-            result["broker_quote_identity"] = "CONFLICT" if quote_identity_conflict else "EXACT" if quote_identity_exact else "UNVERIFIED"
-            result["broker_guide_identity"] = "CONFLICT" if guide_identity_conflict else "EXACT" if guide_identity_exact else "UNVERIFIED"
+            result["broker_quote_identity"] = quote.identity
+            result["broker_guide_identity"] = guide.identity
             result["broker_quote_timestamp_source"] = "RAW_BROKER_UPDATED_OR_TIME_OF_LAST" if broker_as_of else "UNAVAILABLE"
             result["broker_orderbook_diagnostic"] = {
                 "source": "AUTHENTICATED_AVANZA_ORDERBOOK" if orderbook_data else None,
                 "route_available": bool(orderbook_data),
                 "received_at": orderbook_received_at,
-                "identity": orderbook_identity,
-                "observed_orderbook_ids": sorted(set(orderbook_ids)),
+                "identity": book.identity,
+                "observed_orderbook_ids": sorted(book.ids),
+                "used_for_listing_identity": not identity_conflict and bool(
+                    (book.symbol and not (quote.symbol or guide.symbol))
+                    or (book.market and not (quote.market or guide.market))
+                ),
                 "status_field": status_field,
                 "status_value": status_value.strip()[:64] if status_field else None,
                 "status_as_of_field": status_time_field,

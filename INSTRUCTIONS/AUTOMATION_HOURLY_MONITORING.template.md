@@ -30,7 +30,14 @@ Follow the [shared review route](PROVIDER_ENTRYPOINT.md#deterministic-review-rou
 
 Require review version 2. Use `avanza_portfolio_review` per authorized scope and window. Request `view=summary` for screening, `view=changes` with a prior native fingerprint for repeats. Inspect removals, shared constraints, due items and blockers. Operational observation never earns governance credit. Use `avanza_review_evidence` for exceptions and `avanza_review_registry` for metadata checks; do not browse source. Only full captures feed offline reports. Require an analyst proposal, generated handoff and independently verified verdict. Keep required audits; never dispatch execution from monitoring.
 
-Use canonical Avanza MCP names only:
+In OMP use native MCP or one mounted command per coordinator Bash call.
+Never combine status and session discovery with shell labels or chains.
+For registry checks, describe the operation first, then validate the exact
+proposal through `avanza_review_registry` without `confirm`. Missing inputs
+are blockers, not successful checks. Do not fall back to a writer.
+
+These canonical tools include standard-profile reads. Restricted workers
+must stay on `avanza_review` and report missing evidence to the coordinator:
 - `avanza_open_orders`
 - `avanza_open_orders_raw`
 - `avanza_stoplosses`

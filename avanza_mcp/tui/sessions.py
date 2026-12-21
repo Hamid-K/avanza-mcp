@@ -143,7 +143,7 @@ class SessionsMixin:
                 self.apply_portfolio_data(self.latest_portfolio_data, fetch_quotes=False, allow_status_lookup=False)
             else:
                 self.apply_accounts_overview({"accounts": self.accounts}, announce=False)
-            self.apply_stoploss_orders_data(self.latest_stoploss_items, self.latest_open_order_items)
+            self.apply_stoploss_orders_data(self.latest_stoploss_items)
             self.refresh_selected_account_live()
         if announce:
             self.write_log(f"Switched session to {context.label} ({context.session_id}).")

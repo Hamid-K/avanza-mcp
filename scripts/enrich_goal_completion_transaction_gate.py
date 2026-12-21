@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import copy
 import hashlib
 import os
 import re
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -25,6 +27,7 @@ pin_governance_scope()
 
 try:
     from scripts.verify_buyback_ladder_artifact import (
+        require_current_release,
         sold_marker_dynamic_reconciliation_rows,
         sold_marker_governance_gap_rows,
         validate_full_dynamic_governance_mirror,
@@ -36,6 +39,7 @@ try:
     )
 except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
     from verify_buyback_ladder_artifact import (
+        require_current_release,
         sold_marker_dynamic_reconciliation_rows,
         sold_marker_governance_gap_rows,
         validate_full_dynamic_governance_mirror,
@@ -49,31 +53,9 @@ except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT_GLOB = "PORTFOLIO_REQUIREMENT_LEVEL_COMPLETION_AUDIT_*.json"
-TRANSACTION = ROOT / "output" / "PORTFOLIO_TRANSACTION_COVERAGE_AUDIT_20260806.json"
-RAW_TRANSACTION_RECOVERY_GLOB = "PORTFOLIO_RAW_TRANSACTION_RECOVERY_[0-9]*.json"
-MANUAL_EXIT_LIVE = ROOT / "output" / "PORTFOLIO_MANUAL_EXIT_LIVE_RECONCILIATION_20260806_1936.json"
-SCHEDULER = ROOT / "output" / "PORTFOLIO_SCHEDULER_COVERAGE_AUDIT_20260806.json"
-CATALYST = ROOT / "output" / "PORTFOLIO_CATALYST_COVERAGE_AUDIT_20260806.json"
-BUYBACK = ROOT / "output" / "PORTFOLIO_BUYBACK_DAILY_COVERAGE_20260806.json"
-BUYBACK_REPAIR = ROOT / "output" / "PORTFOLIO_BUYBACK_REPAIR_REFRESH_20260806.json"
-DYNAMIC_BUYBACK_GLOB = "PORTFOLIO_BUYBACK_LIVE_COVERAGE_[0-9]*.json"
-SOLD_MARKER_REMEDIATION_GLOB = "PORTFOLIO_SOLD_MARKER_REMEDIATION_LIVE_[0-9]*.json"
-FULL_HISTORY_CANONICAL_GLOB = "PORTFOLIO_FULL_HISTORY_CANONICAL_[0-9]*.json"
 FULL_DYNAMIC_GOVERNANCE_MIRROR_GLOB = (
     "PORTFOLIO_FULL_DYNAMIC_GOVERNANCE_MIRROR_[0-9]*.json"
 )
-OFFICIAL_CLOSE_REACHABILITY_GLOB = "PORTFOLIO_R*_OFFICIAL_CLOSE_REACHABILITY_[0-9]*.json"
-CURRENT_RAW_BOUNDARY_GLOB = "PORTFOLIO_R*_FULL_RAW_BOUNDARY_*.json"
-STRATEGY = ROOT / "output" / "PORTFOLIO_INSTRUMENT_STRATEGY_MASTER_20260731.json"
-FACTOR = ROOT / "output" / "PORTFOLIO_FACTOR_EXPOSURE_20260731.json"
-PENDING = ROOT / "output" / "PORTFOLIO_PENDING_ORDER_IMPLEMENTATION_20260731.json"
-DISPLACEMENT = ROOT / "output" / "PORTFOLIO_CAPITAL_DISPLACEMENT_20260731.json"
-RISK = ROOT / "output" / "PORTFOLIO_RISK_GOVERNANCE_20260731.json"
-LIVE = ROOT / "output" / "PORTFOLIO_LIVE_RECONCILIATION_20260731_1400.json"
-BUY_GOVERNANCE = ROOT / "output" / "PORTFOLIO_ACTIVE_BUY_GOVERNANCE_AUDIT_20260805.json"
-FORWARD_KPI = ROOT / "output" / "PORTFOLIO_FORWARD_KPI_COVERAGE_AUDIT_20260806.json"
-LIVE_STRATEGY_AUDIT_GLOB = "PORTFOLIO_PER_ACCOUNT_STRATEGY_AUDIT_LIVE_[0-9]*.json"
-POSITION_REGISTRY = ROOT / ".avanza_position_strategy.json"
 EXPECTED_SCOPE = [
     {"tenant_session_id": render_scope_text("__PRIMARY_TENANT__"), "account_id": render_scope_text("__PRIMARY_ACCOUNT__"), "account": render_scope_text("__PRIMARY_LABEL__")},
     {"tenant_session_id": render_scope_text("__SECONDARY_TENANT__"), "account_id": render_scope_text("__SECONDARY_ACCOUNT__"), "account": render_scope_text("__SECONDARY_LABEL__")},
@@ -783,6 +765,17 @@ def _classify_native_under25_position(row: dict[str, Any]) -> dict[str, Any] | N
     }
 
 
+def snapshot_paper_mode_off(snapshot: dict[str, Any]) -> bool:
+    """A capability advertises support; only an explicit toggle proves mode."""
+    capabilities = snapshot.get("capabilities")
+    if not isinstance(capabilities, dict) or capabilities.get("paper_trading_enabled") is not False:
+        return False
+    if "paper_supported" in snapshot or "paper_trading_enabled" in snapshot:
+        return snapshot.get("paper_trading_enabled") is False
+    # Older snapshots expose the effective toggle in nested capabilities.
+    return "paper_trading" not in snapshot or snapshot["paper_trading"] is False
+
+
 def _current_native_review(
     five_role_link: dict[str, Any],
     evaluated_at: str,
@@ -871,7 +864,7 @@ def _current_native_review(
             or final_capability.get("selected_account_id") != account
             or final_capability.get("can_place_live_orders") is True
             or final_capability.get("paper_trading_enabled") is not False
-            or snapshot.get("paper_trading") is True
+            or not snapshot_paper_mode_off(snapshot)
         ):
             raise ValueError(f"current native audit fields are unavailable: {tenant}")
         under25 = [
@@ -939,7 +932,7 @@ def _current_native_review(
     started = _aware_timestamp(native["evidence_started_at"], "native evidence_started_at")
     freshness = (
         "CURRENT"
-        if timedelta(0) <= evaluated - started <= timedelta(seconds=FIVE_ROLE_NATIVE_MAX_AGE_SECONDS)
+        if timedelta(0) <= evaluated - started <= timedelta(seconds=native["max_age_seconds"])
         else "STALE"
     )
     return {
@@ -1036,6 +1029,25 @@ def _current_review_sections(
             "reason": "Provenance is bound; section-specific semantic approval remains required",
         }
     return sections
+
+
+def transaction_window_current(facts: dict[str, Any], as_of: datetime) -> bool:
+    """A non-truncation flag alone does not establish a dated current window."""
+    start = facts.get("transaction_window_start")
+    end = facts.get("transaction_window_end")
+    try:
+        first = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+    except (ValueError, TypeError):
+        return False
+    return (
+        start == first.isoformat()
+        and end == last.isoformat()
+        and first <= last == as_of.astimezone(ZoneInfo("Europe/Stockholm")).date()
+        and facts.get("transaction_chronology_nontruncated") is True
+        and type(facts.get("transaction_count")) is int
+        and facts["transaction_count"] >= 0
+    )
 
 
 def _apply_pinned_current_audit(
@@ -1137,18 +1149,15 @@ def _apply_pinned_current_audit(
         "freshness": native_review["freshness"],
     }
     enriched["current_control_state"] = {
-        render_scope_text("__PRIMARY_TENANT__"): (
-            f"{facts[1]['position_count']} current positions; "
-            f"{facts[1]['stop_strategy_row_count']} stop metadata rows; "
-            f"{facts[1]['position_zero_sell_material_count']} material zero-SELL rows; "
-            f"{facts[1]['recent_fill_review_count']} recent-fill review items"
-        ),
-        render_scope_text("__SECONDARY_TENANT__"): (
-            f"{facts[0]['position_count']} current positions; "
-            f"{facts[0]['stop_strategy_row_count']} stop metadata rows; "
-            f"{facts[0]['position_zero_sell_material_count']} material zero-SELL rows; "
-            f"{facts[0]['recent_fill_review_count']} recent-fill review items"
-        ),
+        **{
+            account["tenant_session_id"]: (
+                f"{account['facts']['position_count']} current positions; "
+                f"{account['facts']['stop_strategy_row_count']} stop metadata rows; "
+                f"{account['facts']['position_zero_sell_material_count']} material zero-SELL rows; "
+                f"{account['facts']['recent_fill_review_count']} recent-fill review items"
+            )
+            for account in account_rows
+        },
         "session": "UNKNOWN_PENDING_VERIFIED_VENUE_SESSION",
         "session_verification": "UNAVAILABLE",
         "live_authorization": {render_scope_text("__PRIMARY_TENANT__"): False, render_scope_text("__SECONDARY_TENANT__"): False},
@@ -1213,17 +1222,26 @@ def _apply_pinned_current_audit(
         "native_accounts_sha256": native_review["accounts_sha256"],
         "status": "CURRENT_SOURCE_BOUND_REVIEW_OPEN" if current else "STALE_SOURCE_BOUND_REVIEW_OPEN",
     }
+    unproven_windows = sorted(
+        scope for scope, account in accounts.items()
+        if not transaction_window_current(account["facts"], local_now)
+    )
     enriched["transaction_coverage"] = {
-        "status": "PINNED_SCHEMA3_WITH_BOUNDED_NATIVE_TRANSACTION_WINDOWS",
+        "status": (
+            "PINNED_SCHEMA3_TRANSACTION_WINDOW_EVIDENCE_INCOMPLETE" if unproven_windows
+            else "PINNED_SCHEMA3_WITH_BOUNDED_NATIVE_TRANSACTION_WINDOWS"
+        ),
         "source_binding": native_review["bundle_source_binding"],
-        render_scope_text("__PRIMARY_TENANT___window"): {
-            key: facts[1][key] for key in ("transaction_window_start", "transaction_window_end", "transaction_count")
-        },
-        render_scope_text("__SECONDARY_TENANT___window"): {
-            key: facts[0][key] for key in ("transaction_window_start", "transaction_window_end", "transaction_count")
+        **{
+            f"{account['tenant_session_id']}_window": {
+                key: account["facts"][key]
+                for key in ("transaction_window_start", "transaction_window_end", "transaction_count")
+            }
+            for account in account_rows
         },
         "complete_20_session_cost_window": False,
         "native_windows_nontruncated": all(row["transaction_chronology_nontruncated"] for row in facts),
+        "unproven_current_window_scopes": unproven_windows,
         "historical_full_source_parity": five_role_link["validation"]["status"],
     }
     enriched["strategy_audit_coverage"] = {
@@ -1345,7 +1363,7 @@ def _apply_pinned_current_audit(
     enriched["completion_blockers"] = pinned_blockers
     requirement_rows = {str(row.get("id")): row for row in enriched.get("requirements", []) if isinstance(row, dict)}
     messages = {
-        "R1": ("CURRENT_PINNED_ACCOUNTING_PARITY_WITH_REVIEW_GAPS", "Pinned schema-3 source/lot parity passes, while the bounded Oct 16 native transaction windows do not establish every current economic decision.", "Reconcile current exact decision scope and older raw chronology without treating the recent window as 20 sessions."),
+        "R1": ("CURRENT_PINNED_ACCOUNTING_PARITY_WITH_REVIEW_GAPS", "Pinned schema-3 source/lot parity passes; native transaction evidence does not establish every current economic decision.", "Reconcile current exact decision scope and older raw chronology without treating the recent window as 20 sessions."),
         "R2": ("CURRENT_HOLDINGS_TARGET_UNVERIFIED_FACTOR_CAPACITY_UNAVAILABLE", f"Current native holdings show {below20} positions below SEK 20,000 and {borderline} in the SEK 20,000-25,000 band; approved targets are unverified in this source and full factor/capacity review is unavailable.", "Bind each exact approved target or intentional classification without replacing older approvals; review funding, factors and conditional headroom."),
         "R3": ("CURRENT_BUYBACK_PLANNING_OPEN_ECONOMIC_RESTORATION", "Pinned recovery roles retain exact path blockers; active unfilled BUYs have zero executed-recovery and economic-restoration credit.", "Resolve path blockers through exact filled allocations or explicit approved target changes; do not credit dormant or accepted orders as exposure."),
         "R4": ("CURRENT_NATIVE_PROTECTION_GOVERNANCE_REVIEW_REQUIRED", f"Current native audits show {zero_sell} material zero-SELL positions and {reviews} recent-fill review items; governance completion is false on both accounts even though strategy rows may be recorded.", "Classify stop/profit intent and review newly filled BUY protection with stock-specific evidence."),
@@ -1455,39 +1473,6 @@ def latest_audit_path() -> Path:
     return paths[-1]
 
 
-def latest_dynamic_buyback_path() -> Path:
-    paths = sorted((ROOT / "output").glob(DYNAMIC_BUYBACK_GLOB))
-    if not paths:
-        raise FileNotFoundError("no dated dynamic buyback coverage artifact found")
-    return paths[-1]
-
-
-def latest_sold_marker_remediation_path() -> Path:
-    paths = sorted((ROOT / "output").glob(SOLD_MARKER_REMEDIATION_GLOB))
-    if not paths:
-        raise FileNotFoundError("no dated sold-marker remediation artifact found")
-    return paths[-1]
-
-
-def latest_live_strategy_audit_path() -> Path | None:
-    paths = sorted((ROOT / "output").glob(LIVE_STRATEGY_AUDIT_GLOB))
-    return paths[-1] if paths else None
-
-
-def latest_raw_transaction_recovery_path() -> Path | None:
-    paths = sorted((ROOT / "output").glob(RAW_TRANSACTION_RECOVERY_GLOB))
-    return paths[-1] if paths else None
-
-
-def _latest_output_path(pattern: str) -> Path | None:
-    paths = sorted((ROOT / "output").glob(pattern))
-    return paths[-1] if paths else None
-
-
-def latest_full_history_canonical_path() -> Path | None:
-    return _latest_output_path(FULL_HISTORY_CANONICAL_GLOB)
-
-
 def latest_full_dynamic_governance_mirror_path(
     canonical_payload_sha256: str,
 ) -> Path | None:
@@ -1516,14 +1501,6 @@ def latest_full_dynamic_governance_mirror_path(
         if observed_sha256 == expected_sha256:
             return path
     return None
-
-
-def latest_official_close_reachability_path() -> Path | None:
-    return _latest_output_path(OFFICIAL_CLOSE_REACHABILITY_GLOB)
-
-
-def latest_current_raw_boundary_path() -> Path | None:
-    return _latest_output_path(CURRENT_RAW_BOUNDARY_GLOB)
 
 
 def _raw_transaction_recovery_is_complete(payload: dict[str, Any]) -> bool:
@@ -2288,11 +2265,7 @@ def _five_role_current_release_link(
         raise ValueError("pinned five-role immutable release directory is invalid")
 
     current_pointer = root / "current"
-    if not current_pointer.is_symlink():
-        raise ValueError("five-role publication current pointer is missing")
-    pointer_target = Path(os.readlink(current_pointer))
-    if pointer_target != Path("releases") / release_id:
-        raise ValueError("five-role publication current pointer changed after readback")
+    require_current_release(root, release_id)
 
     receipt_path = release_dir / "publication.json"
     if not receipt_path.is_file() or receipt_path.is_symlink():
@@ -3873,11 +3846,11 @@ def main() -> int:
     parser.add_argument(
         "--publication-root",
         type=Path,
-        help=(
-            "Schema-2 five-role publication root. When supplied, resolve and "
-            "verify current once and bind that immutable release into the audit."
-        ),
+        required=True,
+        help="Verify and bind the published schema-2 release; loose roles are diagnostic only.",
     )
+    parser.add_argument("--expected-current-release-id", help="Reject any other published release.")
+    parser.add_argument("--audit", type=Path, help="Existing objective audit to enrich (default: newest dated audit).")
     parser.add_argument(
         "--current-review-evidence",
         type=Path,
@@ -3893,9 +3866,7 @@ def main() -> int:
         help="Write a private dry-run audit to this path instead of replacing the ignored production audit.",
     )
     args = parser.parse_args()
-    publication_root = args.publication_root
-    if args.current_review_evidence is not None and publication_root is None:
-        parser.error("--current-review-evidence requires --publication-root")
+    publication_root = ROOT / args.publication_root
     current_review_evidence = None
     if args.current_review_evidence is not None:
         review_path = args.current_review_evidence
@@ -3904,175 +3875,31 @@ def main() -> int:
         if review_path.is_symlink() or not review_path.is_file():
             raise ValueError("current review evidence manifest is missing or linked")
         current_review_evidence = json.loads(review_path.read_text(encoding="utf-8"))
-    if publication_root is not None and not publication_root.is_absolute():
-        publication_root = ROOT / publication_root
-    pinned_five_role_release = None
-    if publication_root is not None:
-        try:
-            from scripts.enrich_r17_economic_classification import (
-                read_pinned_five_role_governance_release,
-            )
-        except ModuleNotFoundError:
-            from enrich_r17_economic_classification import (  # type: ignore[no-redef]
-                read_pinned_five_role_governance_release,
-            )
+    try:
+        from scripts.enrich_r17_economic_classification import read_pinned_five_role_governance_release
+    except ModuleNotFoundError:  # Direct script execution.
+        from enrich_r17_economic_classification import read_pinned_five_role_governance_release
 
-        pinned_five_role_release = read_pinned_five_role_governance_release(
-            publication_root
-        )
-    audit_path = latest_audit_path()
-    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    pinned_five_role_release = read_pinned_five_role_governance_release(
+        publication_root, expected_release_id=args.expected_current_release_id
+    )
+    audit_path = ROOT / args.audit if args.audit is not None else latest_audit_path()
+    if audit_path.is_symlink() or not audit_path.is_file():
+        raise ValueError("goal audit input is missing or linked")
+    audit = json.loads(audit_path.read_bytes())
+    if not isinstance(audit, dict) or audit.get("artifact") != "PORTFOLIO_REQUIREMENT_LEVEL_COMPLETION_AUDIT":
+        raise ValueError("enrichment requires an existing requirement-level objective audit")
     output_path = args.output or audit_path
     if not output_path.is_absolute():
         output_path = ROOT / output_path
-    if output_path.is_symlink() or not output_path.parent.is_dir():
-        raise ValueError("goal audit output path is linked or its parent is missing")
-    transaction = json.loads(TRANSACTION.read_text(encoding="utf-8"))
-    scheduler = json.loads(SCHEDULER.read_text(encoding="utf-8"))
-    catalyst = json.loads(CATALYST.read_text(encoding="utf-8"))
-    strategy = json.loads(STRATEGY.read_text(encoding="utf-8"))
-    factor = json.loads(FACTOR.read_text(encoding="utf-8"))
-    pending = json.loads(PENDING.read_text(encoding="utf-8"))
-    displacement = json.loads(DISPLACEMENT.read_text(encoding="utf-8"))
-    risk = json.loads(RISK.read_text(encoding="utf-8"))
-    buyback = json.loads(BUYBACK.read_text(encoding="utf-8"))
-    live = json.loads(LIVE.read_text(encoding="utf-8"))
-    buy_governance = json.loads(BUY_GOVERNANCE.read_text(encoding="utf-8"))
-    forward_kpi = json.loads(FORWARD_KPI.read_text(encoding="utf-8"))
-    buyback_repair = json.loads(BUYBACK_REPAIR.read_text(encoding="utf-8")) if BUYBACK_REPAIR.exists() else {}
-    if pinned_five_role_release is not None:
-        pinned_roles = pinned_five_role_release["roles"]
-        release_dir = Path(pinned_five_role_release["release_dir"])
-        receipt_roles = pinned_five_role_release["receipt"]["roles"]
-        current_buyback = copy.deepcopy(pinned_roles["dynamic"])
-        sold_marker_recovery = copy.deepcopy(pinned_roles["remediation"])
-        full_history_canonical = copy.deepcopy(pinned_roles["canonical"])
-        full_dynamic_governance_mirror = copy.deepcopy(pinned_roles["mirror"])
-        current_buyback_path = release_dir / receipt_roles["dynamic"]["filename"]
-        sold_marker_recovery_path = (
-            release_dir / receipt_roles["remediation"]["filename"]
-        )
-        full_history_canonical_path = (
-            release_dir / receipt_roles["canonical"]["filename"]
-        )
-        full_dynamic_governance_mirror_path = (
-            release_dir / receipt_roles["mirror"]["filename"]
-        )
-    else:
-        current_buyback_path = latest_dynamic_buyback_path()
-        current_buyback = json.loads(
-            current_buyback_path.read_text(encoding="utf-8")
-        )
-        sold_marker_recovery_path = latest_sold_marker_remediation_path()
-        sold_marker_recovery = json.loads(
-            sold_marker_recovery_path.read_text(encoding="utf-8")
-        )
-        full_history_canonical_path = latest_full_history_canonical_path()
-        full_history_canonical = None
-        full_dynamic_governance_mirror_path = None
-        if (
-            full_history_canonical_path is not None
-            and full_history_canonical_path.exists()
-        ):
-            full_history_canonical = json.loads(
-                full_history_canonical_path.read_text(encoding="utf-8")
-            )
-            full_dynamic_governance_mirror_path = (
-                latest_full_dynamic_governance_mirror_path(
-                    _payload_sha256(full_history_canonical)
-                )
-            )
-    official_close_reachability_path = latest_official_close_reachability_path()
-    current_raw_boundary_path = latest_current_raw_boundary_path()
-    required_full_paths = {
-        "full-history canonical": full_history_canonical_path,
-        "full dynamic governance mirror": full_dynamic_governance_mirror_path,
-        "official-close reachability": official_close_reachability_path,
-        "current raw boundary": current_raw_boundary_path,
-    }
-    missing_full_paths = [
-        label
-        for label, path in required_full_paths.items()
-        if path is None or not path.exists()
-    ]
-    if missing_full_paths:
-        raise FileNotFoundError(
-            "missing required full-governance artifacts: "
-            + ", ".join(missing_full_paths)
-        )
-    assert full_history_canonical_path is not None
-    assert full_dynamic_governance_mirror_path is not None
-    assert official_close_reachability_path is not None
-    assert current_raw_boundary_path is not None
-    assert full_history_canonical is not None
-    if pinned_five_role_release is None:
-        full_dynamic_governance_mirror = json.loads(
-            full_dynamic_governance_mirror_path.read_text(encoding="utf-8")
-        )
-    official_close_reachability = json.loads(
-        official_close_reachability_path.read_text(encoding="utf-8")
-    )
-    current_raw_boundary = json.loads(
-        current_raw_boundary_path.read_text(encoding="utf-8")
-    )
-    manual_exit_live_reconciliation = json.loads(MANUAL_EXIT_LIVE.read_text(encoding="utf-8")) if MANUAL_EXIT_LIVE.exists() else {}
-    raw_transaction_recovery_path = latest_raw_transaction_recovery_path()
-    raw_transaction_recovery = (
-        json.loads(raw_transaction_recovery_path.read_text(encoding="utf-8"))
-        if raw_transaction_recovery_path is not None
-        else {}
-    )
-    live_strategy_audit_path = latest_live_strategy_audit_path()
-    live_strategy_audit = (
-        json.loads(live_strategy_audit_path.read_text(encoding="utf-8"))
-        if live_strategy_audit_path is not None
-        else {}
-    )
-    position_registry = json.loads(POSITION_REGISTRY.read_text(encoding="utf-8")) if POSITION_REGISTRY.exists() else {}
+    if (output_path.is_symlink() or not output_path.parent.is_dir()
+            or output_path.resolve().is_relative_to(publication_root.resolve())):
+        raise ValueError("goal audit output must be outside the publication, unlinked, with an existing parent")
     rendered = (
         json.dumps(
             enrich(
                 audit,
-                transaction,
-                scheduler,
-                catalyst,
-                strategy,
-                factor,
-                pending,
-                displacement,
-                risk,
-                buyback,
-                live,
-                buy_governance,
-                forward_kpi,
-                live_strategy_audit,
-                buyback_repair,
-                manual_exit_live_reconciliation,
-                raw_transaction_recovery,
-                position_registry=position_registry,
-                current_buyback=current_buyback,
-                current_buyback_source=f"output/{current_buyback_path.name}",
-                sold_marker_recovery=sold_marker_recovery,
-                sold_marker_recovery_source=f"output/{sold_marker_recovery_path.name}",
-                raw_transaction_recovery_source=(
-                    f"output/{raw_transaction_recovery_path.name}"
-                    if raw_transaction_recovery_path is not None
-                    else None
-                ),
-                full_history_canonical=full_history_canonical,
-                full_history_canonical_source=(
-                    f"output/{full_history_canonical_path.name}"
-                ),
-                full_dynamic_governance_mirror=full_dynamic_governance_mirror,
-                full_dynamic_governance_mirror_source=(
-                    f"output/{full_dynamic_governance_mirror_path.name}"
-                ),
-                official_close_reachability=official_close_reachability,
-                official_close_reachability_source=(
-                    f"output/{official_close_reachability_path.name}"
-                ),
-                current_raw_boundary=current_raw_boundary,
-                current_raw_boundary_source=f"output/{current_raw_boundary_path.name}",
+                {},
                 pinned_five_role_release=pinned_five_role_release,
                 five_role_publication_root=publication_root,
                 current_review_evidence=current_review_evidence,
@@ -4081,15 +3908,23 @@ def main() -> int:
         )
         + "\n"
     )
-    if args.output is not None:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        descriptor = os.open(output_path, flags, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(rendered)
-    else:
-        output_path.write_text(rendered, encoding="utf-8")
+    # Serialize the commit with pointer CAS, not with expensive rendering.
+    # Readers never create the publisher's lock or write inside the release.
+    with (publication_root / ".writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        require_current_release(publication_root, pinned_five_role_release["release_id"])
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(rendered)
+                handle.flush()
+                if args.output is None:
+                    os.replace(temporary, output_path)
+                else:
+                    # Explicit dry-run output must never overwrite an existing file.
+                    os.link(temporary, output_path)
+            finally:
+                temporary.unlink(missing_ok=True)
     print(f"[goal-audit] linked transaction coverage into {output_path}")
     return 0
 

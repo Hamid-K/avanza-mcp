@@ -29,9 +29,15 @@ except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
 pin_governance_scope()
 
 try:
-    from scripts.verify_buyback_ladder_artifact import sold_marker_governance_gap_rows
+    from scripts.enrich_goal_completion_transaction_gate import snapshot_paper_mode_off, transaction_window_current
+    from scripts.verify_buyback_ladder_artifact import (
+        require_current_release, sold_marker_governance_gap_rows, validate_pinned_sell_assessment,
+    )
 except ModuleNotFoundError:  # Direct script execution resolves sibling modules.
-    from verify_buyback_ladder_artifact import sold_marker_governance_gap_rows
+    from enrich_goal_completion_transaction_gate import snapshot_paper_mode_off, transaction_window_current
+    from verify_buyback_ladder_artifact import (
+        require_current_release, sold_marker_governance_gap_rows, validate_pinned_sell_assessment,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2873,7 +2879,7 @@ def _validate_current_native_review(
 
 
 def _validate_current_review_sections(
-    payload: dict[str, Any], errors: list[str]
+    payload: dict[str, Any], errors: list[str], *, require_complete: bool = False
 ) -> None:
     sections = payload.get("current_review_sections")
     _require(
@@ -2893,6 +2899,8 @@ def _validate_current_review_sections(
         )
         if not isinstance(row, dict):
             continue
+        if require_complete and row.get("status") in {"BLOCKED", "UNAVAILABLE"}:
+            errors.append(f"current review section remains incomplete: {name}")
         if row.get("status") == "UNAVAILABLE":
             _require(
                 row.get("source_binding") is None
@@ -3087,7 +3095,7 @@ def _validate_current_native_account_readback(
             and final_capability.get("selected_account_id") == account_id
             and final_capability.get("can_place_live_orders") is not True
             and final_capability.get("paper_trading_enabled") is False
-            and snapshot.get("paper_trading") is not True,
+            and snapshot_paper_mode_off(snapshot),
             f"current native account exact broker scope or authorization differs: {scope}",
             errors,
         )
@@ -3373,9 +3381,19 @@ def _validate_current_derived_claims(
         }
         for tenant, account in FIVE_ROLE_NATIVE_SCOPE
     }
+    audit_at = _aware_timestamp(payload.get("generated_at"))
+    unproven_windows = sorted(
+        scope for scope, row in per_scope.items()
+        if audit_at is None or not transaction_window_current(row, audit_at)
+    )
     _require(
         isinstance(transactions, dict)
-        and transactions.get("status") == "PINNED_SCHEMA3_WITH_BOUNDED_NATIVE_TRANSACTION_WINDOWS"
+        and audit_at is not None
+        and transactions.get("status") == (
+            "PINNED_SCHEMA3_TRANSACTION_WINDOW_EVIDENCE_INCOMPLETE" if unproven_windows
+            else "PINNED_SCHEMA3_WITH_BOUNDED_NATIVE_TRANSACTION_WINDOWS"
+        )
+        and transactions.get("unproven_current_window_scopes") == unproven_windows
         and transactions.get("source_binding") == review.get("bundle_source_binding")
         and transactions.get(render_scope_text("__PRIMARY_TENANT___window")) == expected_windows[render_scope_text("__PRIMARY_TENANT__")]
         and transactions.get(render_scope_text("__SECONDARY_TENANT___window")) == expected_windows[render_scope_text("__SECONDARY_TENANT__")]
@@ -4236,7 +4254,7 @@ def validate(payload: dict[str, Any]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit", type=Path, default=latest_audit_path())
+    parser.add_argument("--audit", type=Path, help="Existing objective audit (default: newest dated audit).")
     parser.add_argument(
         "--publication-root",
         type=Path,
@@ -4245,22 +4263,34 @@ def main() -> int:
             "read back from this root's current pointer."
         ),
     )
+    parser.add_argument("--expected-current-release-id", help="Reject any other published release.")
     parser.add_argument(
         "--require-complete",
         action="store_true",
         help="Fail unless the audit proves the full objective complete.",
     )
     args = parser.parse_args()
-    path = args.audit if args.audit.is_absolute() else ROOT / args.audit
-    if not path.exists():
-        print(f"[goal-audit] missing: {path}")
+    if args.expected_current_release_id is not None and args.publication_root is None:
+        parser.error("--expected-current-release-id requires --publication-root")
+    path = ROOT / args.audit if args.audit is not None else latest_audit_path()
+    if path.is_symlink() or not path.is_file():
+        print(f"[goal-audit] missing or linked: {path}")
         return 2
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        print(f"[goal-audit] FAIL: cannot read audit: {exc}")
+        return 1
+    if not isinstance(payload, dict):
+        print("[goal-audit] FAIL: audit must be a JSON object")
+        return 1
     errors = validate(payload)
     current_review = (
         "current_native_review" in payload or "current_review_sections" in payload
     )
-    if payload.get("complete") is True or current_review:
+    if args.publication_root is not None and not current_review and payload.get("complete") is not True:
+        errors.append("pinned structural verification requires a release-bound current audit, not a historical diagnostic")
+    if payload.get("complete") is True or current_review or args.publication_root is not None:
         publication_root = args.publication_root
         if publication_root is None:
             errors.append(
@@ -4270,11 +4300,16 @@ def main() -> int:
             if not publication_root.is_absolute():
                 publication_root = ROOT / publication_root
             link = payload.get("current_five_role_release", {})
-            expected_release_id = (
-                str(link.get("release_id") or "")
-                if isinstance(link, dict)
-                else ""
-            )
+            audit_release_id = link.get("release_id") if isinstance(link, dict) else None
+            if not _is_sha256(audit_release_id):
+                print("[goal-audit] FAIL: audit has no published release identity")
+                return 1
+            expected_release_id = args.expected_current_release_id
+            if expected_release_id is None:
+                expected_release_id = audit_release_id
+            elif expected_release_id != audit_release_id:
+                print("[goal-audit] FAIL: audit differs from expected current release")
+                return 1
             try:
                 try:
                     from scripts.enrich_r17_economic_classification import (
@@ -4284,9 +4319,6 @@ def main() -> int:
                         _five_role_current_release_link,
                         _current_native_review,
                     )
-                    from scripts.verify_buyback_ladder_artifact import (
-                        validate_five_role_governance_publication,
-                    )
                 except ModuleNotFoundError:
                     from enrich_r17_economic_classification import (  # type: ignore[no-redef]
                         read_pinned_five_role_governance_release,
@@ -4295,24 +4327,12 @@ def main() -> int:
                         _five_role_current_release_link,
                         _current_native_review,
                     )
-                    from verify_buyback_ladder_artifact import (  # type: ignore[no-redef]
-                        validate_five_role_governance_publication,
-                    )
 
                 pinned = read_pinned_five_role_governance_release(
                     publication_root,
                     expected_release_id=expected_release_id,
                 )
-                semantic_errors = validate_five_role_governance_publication(
-                    pinned,
-                    expected_release_id=expected_release_id,
-                )
-                if semantic_errors:
-                    errors.extend(
-                        "current audit semantic publication readback failed: "
-                        + error
-                        for error in semantic_errors
-                    )
+                # Reconstructing the compact link validates all five roles and bound sources.
                 current_link = _five_role_current_release_link(
                     pinned,
                     publication_root,
@@ -4322,30 +4342,32 @@ def main() -> int:
                     errors.append(
                         "current audit five-role link does not equal current-pointer readback"
                     )
-                if current_review:
+                if current_review or payload.get("complete") is True:
+                    expected_review = _current_native_review(current_link, payload.get("generated_at"))
                     _validate_current_native_account_readback(payload, errors)
-                    expected_review = _current_native_review(
-                        current_link, payload.get("generated_at")
-                    )
                     if payload.get("current_native_review") != expected_review:
                         errors.append(
                             "current native review facts differ from pinned native source readback"
                         )
-                evaluated_at = _aware_timestamp(current_link.get("evaluated_at"))
                 now = datetime.now().astimezone()
-                if (
-                    evaluated_at is None
-                    or evaluated_at > now
-                    or now - evaluated_at
-                    > timedelta(seconds=FIVE_ROLE_NATIVE_MAX_AGE_SECONDS)
-                ) and (
-                    payload.get("complete") is True
-                    or payload.get("current_native_review", {}).get("freshness")
-                    == "CURRENT"
-                ):
-                    errors.append(
-                        "current audit five-role evaluation is stale"
-                    )
+                if payload.get("complete") is True:
+                    validate_pinned_sell_assessment(pinned["roles"]["dynamic"], errors, require_clean=True)
+                    if any(
+                        not transaction_window_current(row["facts"], now)
+                        for row in expected_review["accounts"].values()
+                    ):
+                        errors.append("completed audit requires current nontruncated exact-account transaction windows")
+                    _validate_current_review_sections(payload, errors, require_complete=True)
+                if payload.get("complete") is True or payload.get("current_native_review", {}).get("freshness") == "CURRENT":
+                    native = current_link["native_source_generation"]
+                    started = _aware_timestamp(native.get("evidence_started_at"))
+                    audit_at = _aware_timestamp(payload.get("generated_at"))
+                    if (
+                        started is None or audit_at is None or not started <= audit_at <= now
+                        or now - started > timedelta(seconds=native["max_age_seconds"])
+                    ):
+                        errors.append("current audit native evidence is stale or future-dated")
+                require_current_release(publication_root, expected_release_id)
             except Exception as exc:
                 errors.append(
                     "current audit current-pointer readback failed: "

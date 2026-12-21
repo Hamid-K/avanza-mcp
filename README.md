@@ -52,7 +52,7 @@ The original system already audited positions and stops. Reviewers still had to 
 | MCP calls for a repeat without startup | 5 | 1 |
 | Combined MCP input tokens, both cases | 533,746 | 72,705 |
 
-**86.38% fewer MCP input tokens** across two synthetic 50-instrument cases, each with one catalog, a first screen and a repeat. One case was clean; the other retained four instruments requiring attention. This is not a measured reduction in whole-session tokens or billing.
+**86.38% fewer MCP input tokens** in the original two synthetic 50-instrument cases, each with one catalog, a first screen and a repeat. One case was clean; the other retained four instruments requiring attention. A [separate v2 measurement](docs/mcp-performance.md#review-v2-summary-size) compares summaries with full first screens. Neither measures whole-session tokens or billing.
 
 [Before/after diagram](docs/diagrams/review-shift.html) · [Milestones, method and limitations](docs/mcp-performance.md#review-improvement-milestones) · [Editable source](docs/diagrams/review-shift.json)
 
@@ -79,6 +79,8 @@ The dashed boxes mark manual steps the workflow replaces, not removed APIs or op
 4. Verify the intended login and account. Call `avanza_sessions` and `avanza_accounts` when required. Use explicit `tenant_session_id` **and** `account_id` on scoped requests. Never guess from UI selection or reuse identifiers from another login. Paper `session_id` groups ledger activity; it is not the tenant ID.
 
 The proxy forwards calls to the UI's token-protected localhost bridge. It cannot authenticate to Avanza on its own. Remote-only HTTP clients cannot register this stdio command directly. Check for **`review_version: 2`** in compact status and `avanza_review_registry` in both profiles. The dashboard package version is separate. If either check fails, the operator should reload the UI when safe and open a fresh client session. Do not bypass MCP.
+
+**Quick check in OMP:** enable `/avanza-review on` in a trading session. Use [one command per Bash call](docs/clients.md#guarded-startup-in-omp) and check the response before continuing. To check installation, stop at discovery. To test a campaign with authorized evidence, use the [read-only registry example](docs/mcp-performance.md#registry-and-campaign-checks). A missing argument means the check did not run.
 
 | Profile | Who uses it | Boundary |
 |---|---|---|
@@ -214,6 +216,17 @@ Native price bars come from Avanza. TradingView is a separate optional view. Est
 - **Metadata is not protection.** The stop and position registries record intent and reviewed exposure, never authority. Do not silently rebaseline drift. A holding-only exception cannot explain stop or order changes. Scope, active SELL quantity, retained core and any repair shortfall must be checked separately. [Protection evidence](docs/operations.md#typed-position-protection-evidence) · [Campaign reconciliation](docs/operations.md#frozen-campaign-reconciliation) · [Post-fill rules](docs/operations.md#post-fill-campaign-transitions)
 - **Keep private data local.** Bridge and TradingView sessions prefer macOS Keychain when available and can fall back to local files. Protect `.avanza_*`, private instructions, `output/`, `tmp/` and [logs](docs/operations.md#logs). Logs, remembered profiles and prior reports are not live evidence. Never publish account identifiers or secrets.
 
+Contract `2026-12-14.scoped-evidence-v1` separates `paper_supported` from
+`paper_trading_enabled` on status, capabilities and live snapshots. Use the
+latter for actual mode; do not infer mode from tool availability. Brokers
+with missing or contradictory evidence require a fresh read. Always supply
+both session and account for reviewed actions and verify that exact pair.
+
+A recorded campaign is not evidence that the holding still meets its floor.
+Check `campaign_compliance` for actual inventory, all outstanding sales and
+the original gross allowance. Target comparison includes positions with no
+active SELL. A review flag neither creates a stop nor authorizes a rebuy.
+
 ## Available MCP Tools
 
 The [standard catalog](avanza_mcp/mcp/catalog.py) has **96 tools**. The first group is also available through the [23-tool review profile](avanza_mcp/mcp/server.py). All other groups require the standard profile. Expand a group for exact call names. Use `tools/list` for current argument schemas; availability never overrides the controls above.
@@ -242,7 +255,7 @@ The [standard catalog](avanza_mcp/mcp/catalog.py) has **96 tools**. The first gr
 | `avanza_instrument_chart` | Fetch native price history. Omit points when only a summary is needed. |
 | `avanza_instrument_chart_bundle` | Combine prices, events, coverage warnings and optional private markers. |
 | `avanza_orderbook_quotes` | Request quotes and selected fields for specific order books. |
-| `avanza_venue_state` | Check US calendar, listing, halt and broker evidence for an instrument and side. Unknown is not ready. |
+| `avanza_venue_state` | Read-only U.S. instrument and side review. Checks the official 2026 calendar and listing directories using exact broker identity, including the native order book when the quote or guide lacks listing fields. A verified listing is not trading permission. Missing account/side status or complete active-halt evidence keeps `ready_for_regular_order=false`; Nasdaq’s daily RSS cannot rule out multi-day halts. |
 | `avanza_fee_estimate` | Model fees, FX and break-even cost; distinguish estimates from exact evidence. |
 | `avanza_recovery_reachability` | Separate practical BUY participation from remote or explained residuals. |
 | `avanza_verify_no_raw_failed_orders` | Check for failed or rejected regular orders. Absence alone does not prove success. |
@@ -274,13 +287,13 @@ The [standard catalog](avanza_mcp/mcp/catalog.py) has **96 tools**. The first gr
 | `avanza_stoplosses` | List stops and their local strategy metadata status. |
 | `avanza_open_orders` | List regular open and pending orders. |
 | `avanza_open_orders_raw` | Inspect normalized orders and optional raw broker data. Treat as sensitive. |
-| `avanza_ongoing_orders` | Combine pending orders and stops, optionally with paper orders. |
+| `avanza_ongoing_orders` | List scoped stops, regular and fund orders, plus optional paper orders. Check `fund_orders_available` before treating a zero as evidence. |
 | `avanza_account_performance` | Read account performance for a period. |
-| `avanza_account_cost_attribution` | Replay returns excluding posted commission and modeled FX costs. |
+| `avanza_account_cost_attribution` | Replay scoped trades using native execution IDs. Only verified SEK amounts enter cost scenarios; unconverted turnover and missing commissions remain explicit. |
 | `avanza_frozen_holdings_attribution` | Reconstruct the starting portfolio path; missing price or FX evidence blocks the comparison. |
 | `avanza_protection_gaps` | Check exact SELL targets, failed stops and overcoverage. |
 | `avanza_recent_fills_needing_protection` | Compare recent BUY fills with supplied protection targets. |
-| `avanza_sold_today_buyback_state` | Distinguish same-day sales and actual repurchases from conditional exposure. |
+| `avanza_sold_today_buyback_state` | Report individual sales and observed same-day BUYs. A matching ticker or date does not allocate a fill. Attributed BUY stops reserve coverage but never restore units. |
 | `avanza_verify_protection` | Check specified SELL targets; without them, check failures and overcoverage. |
 
 </details>
@@ -394,6 +407,20 @@ uv run --locked --extra dev --group dev scripts/verify.sh
 ```
 
 The [public release gate](docs/development.md#mandatory-quality-gates) compiles and runs synthetic tests with required browser coverage. It does not certify any account. The separate [private governance gate](docs/development.md#private-governance-verification), `scripts/verify_governance.sh`, requires explicit local scope and current evidence. Synthetic examples never substitute.
+
+This reads an existing release; it does not refresh, rewrite or publish private
+evidence. Use `--require-complete` for the additional completion checks. A
+failed or stale source remains a blocker. Updating derived evidence is a
+separate, explicit operation (`scripts/regenerate_governance.sh`), not a
+prerequisite that the verifier runs on your behalf.
+
+Buy-back governance has two separate evidence layers: the archived daily
+ledger remains a fixed historical snapshot, while
+the published release selected by `output/five-role-publication/current`
+binds the dynamic universe and has no fixed candidate count. Loose dated
+copies are diagnostic only. The live validator derives account,
+one-share, low-exposure, full-exit, state, and percentage-coverage totals from
+its rows and rejects copied percentage vectors across different instruments.
 
 For private strategy records, `avanza-strategy-audit` compares the master, clean sheet and registry. `avanza-strategy-sync` previews corrections to the two analysis files only. It requires a reason and matching exposure; it cannot change the registry or broker. A passing structural check is not [objective completion](docs/development.md#current-objective-audit).
 

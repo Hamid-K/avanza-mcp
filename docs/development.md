@@ -78,16 +78,24 @@ This private gate retains account identity, provenance, freshness and
 objective-completion validation. Expired decisions remain expired and missing
 evidence remains missing. A passing code gate does not certify account state,
 complete a trading objective, or authorize any live or paper action. The
-private pipeline retains its existing local artifact builders; it does not
-refresh broker data or renew source decisions automatically.
+verification pipeline is read-only. It pins the release selected by
+`output/five-role-publication/current` once; `--publication-root` and
+`--expected-current-release-id` allow an explicit trusted selection. Use
+`--require-complete` to gate on the streak, transaction evidence and objective
+as well. Structural validation is not completion.
+
+Regeneration is a separate **writing** operation. Only after explicit
+approval to replace derived artifacts, run `scripts/regenerate_governance.sh`
+with the same root and expected release ID. It neither refreshes broker state
+nor selects a new production release. Never run it to make a stale claim pass.
 
 The private governance verification includes checks for the dynamic
 instrument/account-position strategy identity contract, the buy-back
 freshness/authority contract,
 and the authoritative factor/order/displacement/risk overlays. The fixed
 August 6 buy-back ledger is validated only as a historical snapshot. Current
-coverage comes from the latest dated `PORTFOLIO_BUYBACK_LIVE_COVERAGE` artifact,
-whose row count and per-account split are dynamic. The validator derives every
+coverage comes from the pinned release's dynamic role, not the newest loose
+`PORTFOLIO_BUYBACK_LIVE_COVERAGE` filename. The validator derives every
 summary count from exact tenant/account/orderbook rows, requires percentage-only
 presentation, rejects copied vectors across different instruments, and keeps
 unsupported stages at `PERCENTAGE_NOT_SET`. Both exact account snapshots must
@@ -320,6 +328,17 @@ validator rejects stale native source bindings, missing replacement/fill
 transitions, active-versus-filled overlap, and target-build recovery credit.
 
 ### Current Objective Audit
+
+For a separate decision-only inventory, `scripts.reconcile_review_inventory.reconcile`
+accepts named native account captures, a dated strategy master and the pinned
+path role. Use the original response scope, not the selected UI account.
+Include every authorized review scope, even when flat or inaccessible. Retain
+unkeyed lots as exceptions. The result distinguishes historical accounting
+reservations from actual economic restoration and does not advance `current`.
+Freeze the two registry inputs and record their hashes with the source IDs,
+times and any gaps in trade history. A later review is not a replacement for
+an immutable native release.
+
 
 Build the objective audit from the immutable five-role release selected by
 `--publication-root`. `current_native_review` schema 1 derives exact configured

@@ -692,8 +692,8 @@ def write_reviewed_registry(call: Callable, action: dict[str, Any], item: dict[s
                             *, execute: bool, journal: Journal | None = None) -> None:
     if any(item[key] != value for key, value in registry_fingerprint(state).items()):
         raise Blocked("Reviewed registry plan does not match the exact verified exposure.")
-    args = {k: action["arguments"][k] for k in ("tenant_session_id", "account_id")}
-    args.update(items=[item], prune_stale=False)
+    scope = account_scope(action["arguments"])
+    args = {**scope, "items": [item], "prune_stale": False}
     preview = check_payload(call(REGISTRY_TOOL, {**args, "confirm": False}))["result"]
     if preview.get("dry_run") is not True or preview.get("broker_mutation") is not False or preview.get("account_id") != args["account_id"] or preview.get("count") != 1:
         raise Blocked("Registry preview did not prove the exact local-only update.")
@@ -708,9 +708,9 @@ def write_reviewed_registry(call: Callable, action: dict[str, Any], item: dict[s
         return
     if state_summary(scoped_state(call, action)) != state_summary(state):
         raise Blocked("Broker state changed before the local registry update.")
-    journal.append(event="METADATA_SUBMITTING", action_id=action["id"], request_sha256=digest(args))
+    journal.append(event="METADATA_SUBMITTING", action_id=action["id"], request_sha256=digest(args), **scope)
     payload = call(REGISTRY_TOOL, {**args, "confirm": True})
-    journal.append(event="METADATA_RESPONSE", action_id=action["id"], response=payload)
+    journal.append(event="METADATA_RESPONSE", action_id=action["id"], response=payload, **scope)
     # The native 'ok' uses strict completeness, which can be false for a
     # preserved, unrelated holding-only exception. Verify governance and the
     # exact target instead; never treat an arbitrary nested error as success.
@@ -736,14 +736,28 @@ def write_reviewed_registry(call: Callable, action: dict[str, Any], item: dict[s
     audit = check_payload(call("avanza_position_strategy_audit", {k: args[k] for k in ("tenant_session_id", "account_id")}))["result"]
     if not audit_ready(audit):
         raise Blocked("Account drift remains after the exact local registry update.")
-    journal.append(event="METADATA_VERIFIED", action_id=action["id"])
+    journal.append(event="METADATA_VERIFIED", action_id=action["id"], **scope)
+
+
+def account_scope(arguments: dict[str, Any]) -> dict[str, str]:
+    return {key: arguments[key] for key in ("tenant_session_id", "account_id")}
+
+
+def scoped_status(call: Callable, scope: dict[str, str]) -> dict[str, Any]:
+    status = check_payload(call("avanza_status", scope))["result"]
+    if (status.get("authorization_scope") != "ACCOUNT"
+            or status.get("active_session_id") != scope["tenant_session_id"]
+            or status.get("selected_account_id") != scope["account_id"]
+            or not isinstance(status.get("live_trading_allowed_for_account"), bool)):
+        raise Blocked("Status does not identify the exact requested account authorization.")
+    return status
 
 
 def preflight(call: Callable, action: dict[str, Any], plan: dict[str, Any], execute: bool, now: datetime,
               pending_registry: set[str] | None = None, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
     args = action["arguments"]
     tenant, account = args["tenant_session_id"], args["account_id"]
-    status = check_payload(call("avanza_status", {"tenant_session_id": tenant}))["result"]
+    status = scoped_status(call, account_scope(args))
     if status.get("mcp_contract_revision") != plan["contract_revision"] or action["tool"] not in status.get("available_tools", []):
         raise Blocked("Live MCP contract/tools differ from the reviewed manifest.")
     sessions = status.get("sessions", [])
@@ -772,7 +786,7 @@ def preflight(call: Callable, action: dict[str, Any], plan: dict[str, Any], exec
             raise Blocked("Account capital is not numeric.") from exc
         if not math.isfinite(capital) or capital < action["quote_guard"]["min_capital_sek"]:
             raise Blocked("Capital fell below the reviewed factor/risk denominator.")
-    if execute and (status.get("read_write") is not True or status.get("live_trading_allowed_for_this_session") is not True):
+    if execute and (status.get("read_write") is not True or status["live_trading_allowed_for_account"] is not True):
         raise Blocked("Existing scoped live authorization is OFF; this runner never enables it.")
     if now >= timestamp(plan["expires_at"]):
         raise Blocked("Manifest expired; obtain a newly reviewed plan, not a timestamp edit.")
@@ -962,18 +976,31 @@ def run(plan: dict[str, Any], call: Callable, console: Console, *, execute: bool
         console.print("No executable actions. Review the manifest's blocked decisions.", style="yellow")
         return 2
     journal = Journal(journal_path) if execute else None
-    attempted_tenants: set[str] = set()
+    attempted_scopes: set[tuple[str, str]] = set()
+    scope: dict[str, str] = {}
     portfolio_guards = copy.deepcopy(plan.get("portfolio_guards", []))
+
+    def guard_portfolios() -> None:
+        nonlocal scope
+        for guard in portfolio_guards:
+            scope = account_scope(guard)
+            check_portfolio_guards(call, [guard])
+
     code = 0
     try:
         # Preflight every row before the first mutation. Same-instrument staged
         # actions belong in separate freshly reviewed plans, not guessed states.
-        scopes = [(a["arguments"]["tenant_session_id"], a["arguments"]["account_id"], a["orderbook_id"]) for a in plan["actions"]]
-        if len(scopes) != len(set(scopes)):
-            raise Blocked("Use one canonical stop batch for same-instrument ladders; re-review other follow-ups.")
-        account_scopes = {(scope[0], scope[1]) for scope in scopes}
-        check_portfolio_guards(call, portfolio_guards)
+        scopes = set()
+        for action in plan["actions"]:
+            scope = account_scope(action["arguments"])
+            instrument = (scope["tenant_session_id"], scope["account_id"], action["orderbook_id"])
+            if instrument in scopes:
+                raise Blocked("Use one canonical stop batch for same-instrument ladders; re-review other follow-ups.")
+            scopes.add(instrument)
+        account_scopes = {(tenant, account) for tenant, account, _ in scopes}
+        guard_portfolios()
         for update in plan.get("registry_updates", []):
+            scope = account_scope(update)
             if (update["tenant_session_id"], update["account_id"]) not in account_scopes:
                 raise Blocked("Registry repair is outside this manifest's account scopes.")
             ref = {"id": update["id"], "orderbook_id": update["orderbook_id"], "arguments": update}
@@ -982,6 +1009,7 @@ def run(plan: dict[str, Any], call: Callable, console: Console, *, execute: bool
                 raise Blocked("Registry repair's reviewed broker state changed.")
             write_reviewed_registry(call, ref, update["item"], state, execute=False)
         for action in plan["actions"]:
+            scope = account_scope(action["arguments"])
             if journal and (action["id"] in journal.attempted or digest({"tool": action["tool"], "arguments": action["arguments"]}) in journal.requests):
                 raise Blocked("This action/request was already submitted or is uncertain. Never retry it blindly.")
             pending = {u["orderbook_id"] for u in plan.get("registry_updates", [])
@@ -994,8 +1022,9 @@ def run(plan: dict[str, Any], call: Callable, console: Console, *, execute: bool
         if not execute:
             console.print("Dry run complete. No live authorization, broker or paper state changed.", style="bold green")
             return 0
-        check_portfolio_guards(call, portfolio_guards)
+        guard_portfolios()
         for update in plan.get("registry_updates", []):
+            scope = account_scope(update)
             ref = {"id": update["id"], "orderbook_id": update["orderbook_id"], "arguments": update}
             state = scoped_state(call, ref)
             if state_summary(state) != update["expected_state"]:
@@ -1003,23 +1032,22 @@ def run(plan: dict[str, Any], call: Callable, console: Console, *, execute: bool
             write_reviewed_registry(call, ref, update["item"], state, execute=True, journal=journal)
             console.print(f"VERIFIED LOCAL REGISTRY  {update['id']}", style="green", markup=False)
         for action in plan["actions"]:
-            check_portfolio_guards(call, portfolio_guards)
+            guard_portfolios()
+            scope = account_scope(action["arguments"])
             before = preflight(call, action, plan, True, now(), clock=now)
-            tenant = action["arguments"]["tenant_session_id"]
-            attempted_tenants.add(tenant)
             request_hash = digest({"tool": action["tool"], "arguments": action["arguments"]})
             journal.append(event="SUBMITTING", plan_id=plan["plan_id"], action_id=action["id"], request_sha256=request_hash,
-                           tool=action["tool"], tenant_session_id=tenant, account_id=action["arguments"]["account_id"],
-                           reviewed_action=action, manifest_sha256=digest(plan))
+                           tool=action["tool"], **scope, reviewed_action=action, manifest_sha256=digest(plan))
+            attempted_scopes.add((scope["tenant_session_id"], scope["account_id"]))
             payload = call(action["tool"], {**action["arguments"], "confirm": True})
-            journal.append(event="RESPONSE", action_id=action["id"], response=payload)
+            journal.append(event="RESPONSE", action_id=action["id"], response=payload, **scope)
             response = check_payload(payload)["result"]
             if response.get("dry_run") is not False or response.get("warnings") or response.get("warning"):
                 raise Blocked("Submission has warnings or does not prove a live action.")
             after = scoped_state(call, action)
             verify_change(before, after, action, response)
             advance_portfolio_guard(portfolio_guards, action, after)
-            journal.append(event="VERIFIED", action_id=action["id"], state=state_summary(after))
+            journal.append(event="VERIFIED", action_id=action["id"], state=state_summary(after), **scope)
             if "post_position_plan" in action:
                 write_reviewed_registry(call, action, action["post_position_plan"], after, execute=True, journal=journal)
             console.print(f"VERIFIED  {action['id']}", style="bold green", markup=False)
@@ -1028,21 +1056,29 @@ def run(plan: dict[str, Any], call: Callable, console: Console, *, execute: bool
         code = 1
         console.print(f"STOPPED: {exc}", style="bold red", markup=False)
         if journal:
-            journal.append(event="STOPPED", reason=type(exc).__name__, detail=str(exc))
+            journal.append(event="STOPPED", reason=type(exc).__name__, detail=str(exc), **scope)
     finally:
         # Never switch on permissions. Revoke only scopes in which this run
-        # attempted a submission, and continue cleanup if one tenant is offline.
-        for tenant in sorted(attempted_tenants):
+        # attempted a submission, and continue cleanup if one account is offline.
+        for tenant, account in sorted(attempted_scopes):
+            scope = {"tenant_session_id": tenant, "account_id": account}
             try:
-                check_payload(call("avanza_live_session_revoke", {"tenant_session_id": tenant}))
-                status = check_payload(call("avanza_status", {"tenant_session_id": tenant}))["result"]
-                if status.get("live_trading_allowed_for_this_session") is not False:
+                revoked = check_payload(call("avanza_live_session_revoke", scope))["result"]
+                if (revoked.get("authorization_scope") != "ACCOUNT"
+                        or any(revoked.get(key) != value for key, value in scope.items())
+                        or revoked.get("live_trading_allowed_for_this_session") is not False):
+                    raise Blocked("Revoke did not acknowledge the exact account.")
+                if scoped_status(call, scope)["live_trading_allowed_for_account"] is not False:
                     raise Blocked("Authorization OFF was not verified.")
-                journal.append(event="AUTHORIZATION_OFF", tenant_session_id=tenant)
-                console.print(f"Authorization OFF: {tenant}", style="cyan", markup=False)
-            except Exception as exc:
+                journal.append(event="AUTHORIZATION_OFF", **scope)
+                console.print(f"Authorization OFF: {tenant}/{account}", style="cyan", markup=False)
+            except (Exception, KeyboardInterrupt) as exc:
                 code = 1
-                console.print(f"CRITICAL: revoke/verify {tenant} manually in the existing UI. {exc}", style="bold red", markup=False)
+                console.print(f"CRITICAL: revoke/verify {tenant}/{account} manually in the existing UI. {exc}", style="bold red", markup=False)
+                try:
+                    journal.append(event="AUTHORIZATION_OFF_UNVERIFIED", reason=type(exc).__name__, detail=str(exc), **scope)
+                except OSError as journal_error:
+                    console.print(f"CRITICAL: could not journal cleanup of {tenant}/{account}: {journal_error}", style="bold red", markup=False)
         if journal:
             journal.close()
     return code

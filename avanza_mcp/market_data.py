@@ -7,7 +7,7 @@ import math
 import re
 import secrets
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from avanza.constants import Resolution, TimePeriod
@@ -697,6 +697,7 @@ BROKER_VERIFIED_CURRENCY_SOURCES = frozenset(
         "AVANZA_MOVERS_EXPLICIT_CURRENCY",
         "AVANZA_INDEX_EXPLICIT_CURRENCY",
         "MARKET_DATA_EXPLICIT_CURRENCY",
+        "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY",
         "MARKET_GUIDE_EXPLICIT_CURRENCY",
         "MARKET_GUIDE_LISTING_CURRENCY",
     }
@@ -716,6 +717,7 @@ CURRENCY_SOURCE_PRIORITY = {
     "AVANZA_MOVERS_EXPLICIT_CURRENCY": 80,
     "AVANZA_INDEX_EXPLICIT_CURRENCY": 80,
     "MARKET_DATA_EXPLICIT_CURRENCY": 90,
+    "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY": 92,
     "MARKET_GUIDE_EXPLICIT_CURRENCY": 95,
     "MARKET_GUIDE_LISTING_CURRENCY": 100,
 }
@@ -731,6 +733,7 @@ _FATAL_CURRENCY_PROVENANCE_CONFLICTS = frozenset(
         "ORDERBOOK_ID_MISMATCH",
         "CURRENCY_ORDERBOOK_ID_MISMATCH",
         "ORDERBOOK_IDENTITY_TRAVERSAL_LIMIT",
+        "BROKER_LISTING_CONFLICT",
         "CURRENCY_BRANCH_UNBOUND",
         "CURRENCY_BRANCH_AMBIGUOUS",
         "CURRENCY_CROSS_BRANCH_CONFLICT",
@@ -824,10 +827,11 @@ def _broker_payload_identity_scan(payload: Any) -> dict[str, Any]:
     node_count = 0
     limit_exceeded = False
     cycle_detected = False
+    invalid_identity = False
     active: set[int] = set()
 
     def visit(value: Any, path: tuple[str, ...], depth: int) -> None:
-        nonlocal node_count, limit_exceeded, cycle_detected
+        nonlocal node_count, limit_exceeded, cycle_detected, invalid_identity
         if not isinstance(value, (dict, list)):
             return
         if depth > _ORDERBOOK_IDENTITY_MAX_DEPTH:
@@ -851,6 +855,8 @@ def _broker_payload_identity_scan(payload: Any) -> dict[str, Any]:
             for raw_key, raw_value in value.items():
                 key = _payload_key(raw_key)
                 if key == "orderbookid" or (key == "id" and (not path or path[-1] == "orderbook")):
+                    if raw_value is not None and type(raw_value) not in (str, int):
+                        invalid_identity = True
                     text = str(raw_value or "").strip()
                     if text:
                         identities.append({"value": text, "path": path, "key": key})
@@ -874,6 +880,7 @@ def _broker_payload_identity_scan(payload: Any) -> dict[str, Any]:
     return {
         "ids": values,
         "identities": identities,
+        "invalid_identity": invalid_identity,
         "currencies": currencies,
         "limit_exceeded": limit_exceeded,
         "cycle_detected": cycle_detected,
@@ -895,6 +902,76 @@ def broker_payload_orderbook_ids(payload: Any) -> list[str]:
     if _strict_json_payload_error(payload):
         return []
     return list(_broker_payload_identity_scan(payload)["ids"])
+
+
+class BrokerListing(NamedTuple):
+    identity: str
+    ids: tuple[str, ...] = ()
+    symbol: str = ""
+    market: str = ""
+
+
+def _listing_market(value: str) -> str:
+    if value in {
+        "XNAS", "NASDAQ GLOBAL SELECT MARKET", "NASDAQ GLOBAL MARKET",
+        "NASDAQ CAPITAL MARKET", "NASDAQ STOCK MARKET",
+    }:
+        return "NASDAQ"
+    if value in {"XNYS", "NEW YORK STOCK EXCHANGE"}:
+        return "NYSE"
+    return value
+
+
+def broker_listing(orderbook_id: str, payload: Any, *, require_root: bool = False) -> BrokerListing:
+    """Bind explicit listing fields to response IDs, never the requested ID or a display name."""
+    if payload is None:
+        return BrokerListing("UNVERIFIED")
+    if type(payload) is not dict or _strict_json_payload_error(payload):
+        return BrokerListing("CONFLICT")
+    scan = _broker_payload_identity_scan(payload)
+    ids = tuple(scan["ids"])
+    if scan["invalid_identity"] or scan["limit_exceeded"]:
+        return BrokerListing("CONFLICT")
+    if any(value != orderbook_id for value in ids):
+        return BrokerListing("CONFLICT", ids)
+    # An alternative security's ID cannot pin its parent. The native book
+    # itself must have a direct ID before its root currency can be trusted.
+    paths = {
+        entry["path"] for entry in scan["identities"]
+        if "alternativesecurity" not in entry["path"] and "alternativesecurities" not in entry["path"]
+    }
+    if not paths or (require_root and () not in paths):
+        return BrokerListing("UNVERIFIED", ids)
+    symbols: set[str] = set()
+    markets: set[str] = set()
+    for branch in ("", "orderbook", "orderBook", "listing", "instrument", "stock"):
+        data = payload.get(branch) if branch else payload
+        if not isinstance(data, dict):
+            continue
+        if branch and () not in paths and not any(path and path[0] == branch.lower() for path in paths):
+            continue
+        for key in ("tickerSymbol", "ticker", "symbol"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                symbol = value.strip().upper()
+                if not re.fullmatch(r"[A-Z0-9][A-Z0-9 .\-/]{0,17}", symbol):
+                    return BrokerListing("CONFLICT", ids)
+                symbols.add(symbol)
+        for key in ("marketPlace", "marketPlaceName", "market"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                markets.add(_listing_market(value.strip().upper()))
+    if len(symbols) > 1 or len(markets) > 1:
+        return BrokerListing("CONFLICT", ids)
+    return BrokerListing("EXACT", ids, next(iter(symbols), ""), next(iter(markets), ""))
+
+
+def broker_listings_conflict(*sources: BrokerListing) -> bool:
+    return (
+        any(row.identity == "CONFLICT" for row in sources)
+        or len({row.symbol for row in sources if row.symbol}) > 1
+        or len({row.market for row in sources if row.market}) > 1
+    )
 
 
 def inferred_currency_from_location(metadata: dict[str, Any] | None) -> str | None:

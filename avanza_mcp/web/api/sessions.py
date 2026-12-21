@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from avanza_mcp import auth as avanza_auth
 from avanza_mcp.core.login import LoginResult, perform_login_headless
-from avanza_mcp.rendering import account_rows_from_overview, default_account, open_order_items
+from avanza_mcp.rendering import account_rows_from_overview, default_account
 from avanza_mcp.web.serializers import sessions_payload
 
 router = APIRouter()
@@ -128,11 +128,13 @@ def _apply_login_result(
                 if isinstance(result.stoplosses, list)
                 else []
             )
-            context.latest_open_order_items = [item for item in open_order_items(result.orders) if isinstance(item, dict)]
             context.auth_valid = True
             context.auth_error = ""
             kernel.live_refresh_auth_blocked_sessions.discard(context.session_id)
             kernel.live_refresh_auth_last_notice_at.pop(context.session_id, None)
+            kernel.update_tenant_session_data_cache(
+                context.session_id, result.overview, result.portfolio, result.stoplosses, result.orders,
+            )
         else:
             context = kernel.register_tenant_session(
                 result.avanza,
@@ -143,13 +145,6 @@ def _apply_login_result(
                 label=label,
             )
         kernel.revoke_session_live_authorizations(context.session_id)
-        kernel.update_tenant_session_data_cache(
-            context.session_id,
-            result.overview,
-            result.portfolio if isinstance(result.portfolio, dict) else None,
-            result.stoplosses,
-            result.orders,
-        )
         if activate or not kernel.active_session_id or kernel.active_session_id == context.session_id:
             kernel.load_active_state_from_tenant(context)
             kernel.position_row_cache = {}

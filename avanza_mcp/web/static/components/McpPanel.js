@@ -146,7 +146,8 @@ export default defineComponent({
           </dd>
           <dt>Proxy command</dt>
           <dd><button class="ghost mono" @click="copy(status.proxy_command, 'Proxy command')">{{ status.proxy_command }} ⧉</button></dd>
-          <dt>Paper mode</dt><dd>{{ status.paper_mode ? "on" : "off" }}</dd>
+          <dt>Paper capability</dt><dd>{{ pending || typeof status.paper_supported !== "boolean" ? "unknown" : status.paper_supported ? "supported" : "unsupported" }}</dd>
+          <dt>Paper mode</dt><dd>{{ pending || typeof status.paper_mode !== "boolean" ? "unknown" : status.paper_mode ? "on" : "off" }}</dd>
         </dl>
         <div class="muted" style="font-size: var(--fs-tiny)">
           Register in an MCP client with the proxy command; it reads .avanza_mcp_session.json automatically.

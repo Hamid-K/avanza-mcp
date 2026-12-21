@@ -10,7 +10,7 @@ from avanza_mcp.venue_state import assess_us_equity_venue_state
 
 
 UTC = timezone.utc
-NASDAQ_CALENDAR = "https://www.nasdaqtrader.com/Trader.aspx?id=Calendar"
+NASDAQ_CALENDAR = "https://www.nasdaq.com/market-activity/stock-market-holiday-schedule"
 NYSE_CALENDAR = "https://www.nyse.com/trade/hours-calendars"
 NASDAQ_HALT_RSS = "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts"
 
@@ -67,6 +67,25 @@ def test_regular_session_with_rss_no_match_remains_fail_closed_even_if_marked_co
     assert "HALT_POSITIVE_TRADING_STATUS_UNPROVEN" not in result["blockers"]
     assert result["as_of_stockholm"].startswith("2026-10-16T18:00:00+02:00")
     assert result["as_of_eastern"].startswith("2026-10-16T12:00:00-04:00")
+
+
+def test_unknown_exchange_is_distinct_from_closed_and_from_missing_account():
+    evidence = _evidence(datetime(2026, 10, 16, 16, tzinfo=UTC))
+    evidence.update(symbol="", market="", calendar_evidence=None, broker_evidence=None, halt_evidence=None)
+    unknown = assess_us_equity_venue_state(**evidence)
+    assert unknown["exchange_session"] == "UNKNOWN"
+    assert {"SYMBOL_UNVERIFIED", "EXCHANGE_SESSION_UNVERIFIED", "BROKER_STATUS_MISSING",
+            "BROKER_SIDE_ELIGIBILITY_UNPROVEN", "HALT_EVIDENCE_MISSING"} <= set(unknown["blockers"])
+    assert "NOT_REGULAR_EXCHANGE_SESSION" not in unknown["blockers"]
+    assert "EXACT_SCOPE_MISSING" not in unknown["blockers"]
+    assert unknown["ready_for_regular_order"] is False
+
+    evidence = _evidence(datetime(2026, 10, 16, 22, tzinfo=UTC))
+    evidence["account_id"] = ""
+    closed = assess_us_equity_venue_state(**evidence)
+    assert "NOT_REGULAR_EXCHANGE_SESSION" in closed["blockers"]
+    assert "EXACT_SCOPE_MISSING" in closed["blockers"]
+    assert closed["ready_for_regular_order"] is False
 
 
 def test_null_quote_status_cannot_be_repaired_by_search_eligibility_or_rss_silence():
@@ -155,8 +174,10 @@ def test_stale_halt_and_broker_evidence_block_independently():
     ("change", "blocker"),
     [
         (lambda data: data.update(calendar_evidence=None), "CALENDAR_EVIDENCE_MISSING"),
-        (lambda data: data["calendar_evidence"].update(source_url="https://nasdaqtrader.com.evil.test/Trader.aspx?id=Calendar"), "CALENDAR_SOURCE_UNVERIFIED"),
-        (lambda data: data["calendar_evidence"].update(source_url="https://user@www.nasdaqtrader.com/Trader.aspx?id=Calendar"), "CALENDAR_SOURCE_UNVERIFIED"),
+        (lambda data: data["calendar_evidence"].update(source_url="https://www.nasdaqtrader.com/Trader.aspx?id=Calendar"), "CALENDAR_SOURCE_UNVERIFIED"),
+        (lambda data: data["calendar_evidence"].update(source_url=NASDAQ_CALENDAR.replace(".com/", ".com.evil.test/")), "CALENDAR_SOURCE_UNVERIFIED"),
+        (lambda data: data["calendar_evidence"].update(source_url=NASDAQ_CALENDAR.replace("www.", "user@www.")), "CALENDAR_SOURCE_UNVERIFIED"),
+        (lambda data: data["calendar_evidence"].update(source_url=NASDAQ_CALENDAR + "?market=other"), "CALENDAR_SOURCE_UNVERIFIED"),
         (lambda data: data["calendar_evidence"].update(session_kind="EARLY_CLOSE"), "CALENDAR_CONTRADICTION"),
         (lambda data: data["calendar_evidence"].update(session_date="2026-10-15"), "CALENDAR_DATE_MISMATCH"),
     ],
@@ -249,21 +270,30 @@ def _official_source(source_id, body, now):
 
 
 def _nasdaq_calendar_html():
-    rows = [(day.strftime("%B %-d, %Y"), "Holiday", "Closed")
-            for day in sorted(venue_state._CLOSED_2026)]
-    rows += [(day.strftime("%B %-d, %Y"), "Early Close - U.S.", "1:00 p.m.")
-             for day in sorted(venue_state._EARLY_CLOSE_2026)]
-    return "<table>" + "".join(
-        f"<tr><td>{day}</td><td>{name}</td><td>{status}</td></tr>"
-        for day, name, status in rows
-    ) + "</table>"
+    header = "<table><thead><tr><th>Holiday</th><th>Date</th><th>Market Status</th></tr></thead>"
+    rows = "".join(
+        f"<tr><td>Holiday</td><td>{day}, 2026</td><td>Closed</td></tr>"
+        for day in ("January 1", "January 19", "February 16", "April 3", "May 25",
+                    "June 19", "July 3", "September 7", "November 26", "December 25")
+    )
+    return (
+        header + "<tbody>" + rows
+        + "<tr><td>Early Close</td><td>November 27, 2026</td><td>1:00 p.m.</td></tr>"
+        + "<tr><td>Early Close</td><td>December 24, 2026</td><td>1:00 p.m.</td></tr></tbody></table>"
+        + header + "<tr><td>Holiday</td><td>January 1, 2027</td><td>Closed</td></tr></table>"
+    )
 
 
 def _nyse_calendar_html():
-    rows = [(day.strftime("%A, %B %-d"), "Holiday") for day in sorted(venue_state._CLOSED_2026)]
+    days = (
+        "Thursday, January 1", "Monday, January 19", "Monday, February 16", "Friday, April 3",
+        "Monday, May 25", "Friday, June 19", "Friday, July 3 (Independence Day observed)",
+        "Monday, September 7", "Thursday, November 26<sup>6</sup>", "Friday, December 25<sup>7</sup>",
+    )
     return (
-        "<table><tr><th>Holiday</th><th>2026</th></tr>"
-        + "".join(f"<tr><td>{name}</td><td>{day}</td></tr>" for day, name in rows)
+        "<table><tr><th><p><span>Holiday</span><sup><span>1</span></sup></p></th>"
+        "<th>2026</th><th>2027</th></tr>"
+        + "".join(f"<tr><th>Holiday</th><td>{day}</td><td>Other year</td></tr>" for day in days)
         + "</table>"
         + "<p>Each market will close early at 1:00 p.m. on Friday, November 27, 2026"
         + " and Thursday, December 24, 2026.</p>"
@@ -399,10 +429,78 @@ def test_nyse_calendar_requires_year_header_and_same_paragraph_early_close(monke
 def test_duplicate_nasdaq_calendar_date_fails_closed(monkeypatch):
     now = datetime(2026, 10, 19, 16, 0, tzinfo=UTC)
     bodies = _official_bodies(now)
-    bodies["NASDAQ_CALENDAR"] += "<table><tr><td>November 27, 2026</td><td>Early Close - U.S.</td><td>1:00 p.m.</td></tr></table>"
+    bodies["NASDAQ_CALENDAR"] = bodies["NASDAQ_CALENDAR"].replace(
+        "</tbody>", "<tr><td>Early Close</td><td>November 27, 2026</td><td>1:00 p.m.</td></tr></tbody>"
+    )
     monkeypatch.setattr(venue_state, "_fetch_official_source",
                         lambda source_id, when: _official_source(source_id, bodies[source_id], when))
     assert venue_state.fetch_official_us_venue_evidence(now=now, symbol="CRWD", market="NASDAQ")["calendar_evidence"] is None
+
+
+@pytest.mark.parametrize("market", ["NASDAQ", "NYSE"])
+@pytest.mark.parametrize("month,day,kind", [
+    (7, 3, "CLOSED"), (11, 27, "EARLY_CLOSE"), (12, 14, "FULL_SESSION"), (12, 24, "EARLY_CLOSE"),
+])
+def test_exchange_holiday_tables_drive_session_but_not_order_readiness(monkeypatch, market, month, day, kind):
+    now = datetime(2026, month, day, 19, 0, tzinfo=UTC)
+    bodies = _official_bodies(now)
+    bodies["NYSE_CALENDAR"] = bodies["NYSE_CALENDAR"].replace(
+        "1:00 p.m. on", "1:00 p.m. (1:15 p.m. for eligible options) on"
+    )
+    monkeypatch.setattr(venue_state, "_fetch_official_source",
+                        lambda source_id, when: _official_source(source_id, bodies[source_id], when))
+    symbol = "CRWD" if market == "NASDAQ" else "BLK"
+    official = venue_state.fetch_official_us_venue_evidence(now=now, symbol=symbol, market=market)
+    result = assess_us_equity_venue_state(
+        now=now, tenant_session_id="tenant", account_id="account", orderbook_id="book",
+        symbol=symbol, market=market, side="BUY", broker_evidence=None,
+        calendar_evidence=official["calendar_evidence"], halt_evidence=official["halt_evidence"],
+    )
+    assert result["calendar_state"] == kind
+    assert result["exchange_session"] == {
+        "FULL_SESSION": "REGULAR", "EARLY_CLOSE": "AFTER_REGULAR", "CLOSED": "CLOSED"
+    }[kind]
+    assert result["ready_for_regular_order"] is False
+    assert {"BROKER_STATUS_MISSING", "HALT_EVIDENCE_MISSING"} <= set(result["blockers"])
+
+
+@pytest.mark.parametrize("market,original,replacement,reason", [
+    ("NASDAQ", "1:00 p.m.", "11:00 p.m.", "STATUS_UNRECOGNIZED"),
+    ("NASDAQ", "Market Status", "Nordic Status", "YEAR_TABLE_UNVERIFIED"),
+    ("NASDAQ", "May 25, 2026", "untrusted error text", "DATE_INVALID"),
+    ("NYSE", "Friday, July 3", "Thursday, July 3", "WEEKDAY_MISMATCH"),
+    ("NYSE", "1:00 p.m.", "11:00 p.m.", "EARLY_CLOSE_UNVERIFIED"),
+    ("NYSE", "<th>2027</th>", "<th>2026</th>", "YEAR_COLUMN_UNVERIFIED"),
+])
+def test_calendar_validation_diagnostic_keeps_fetch_and_parse_separate(
+    monkeypatch, market, original, replacement, reason
+):
+    now = datetime(2026, 12, 14, 17, tzinfo=UTC)
+    bodies = _official_bodies(now)
+    key = f"{market}_CALENDAR"
+    bodies[key] = bodies[key].replace(original, replacement)
+    monkeypatch.setattr(venue_state, "_fetch_official_source",
+                        lambda source_id, when: _official_source(source_id, bodies[source_id], when))
+    result = venue_state.fetch_official_us_venue_evidence(now=now, symbol="CRWD", market=market)
+    assert result["calendar_evidence"] is None
+    diagnostic = next(row for row in result["official_sources"] if row["source_id"] == key)
+    assert diagnostic["error"] is None
+    assert diagnostic["validation_error"] == "OFFICIAL_CALENDAR_" + reason
+
+
+def test_calendar_transport_rejects_redirect_without_disclosing_target(monkeypatch):
+    from urllib.error import HTTPError
+
+    class Opener:
+        def open(self, request, timeout):
+            raise HTTPError(request.full_url, 302, "private redirect detail", {}, None)
+
+    monkeypatch.setattr(venue_state, "_SOURCE_CACHE", {})
+    monkeypatch.setattr(venue_state, "build_opener", lambda *_args: Opener())
+    result = venue_state._fetch_official_source("NASDAQ_CALENDAR", datetime.now(UTC))
+    assert result["error"] == "OFFICIAL_REDIRECT_REJECTED"
+    assert result["body"] is None
+    assert "private redirect detail" not in str(result)
 
 
 def test_halt_match_is_alert_only_even_with_feed_time(monkeypatch):

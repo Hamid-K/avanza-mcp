@@ -873,6 +873,17 @@ def test_dynamic_buyback_records_material_core_without_sell_as_review_required(m
 
     assert validate_dynamic_live_coverage(payload) == []
 
+    uncovered = copy.deepcopy(payload)
+    primary = uncovered["broker_sell_protection"]["accounts"][0]
+    primary["target_coverage_state_counts"] = {"NO_SELL": 1}
+    assert any("deliberate no-stop decision" in e for e in validate_dynamic_live_coverage(uncovered))
+    primary["per_instrument"][0].update(
+        protection_target_antal=1, retained_core_antal=1, strategy_target_coverage_status="UNDERCOVERED",
+    )
+    assert any("target mismatch count" in e for e in validate_dynamic_live_coverage(uncovered))
+    primary["strategy_target_mismatch_position_count"] = 1
+    assert validate_dynamic_live_coverage(uncovered) == []
+
     excluded = copy.deepcopy(payload)
     excluded["rows"][1]["current_protection_classification"] = (
         "NON_STOP_ELIGIBLE"

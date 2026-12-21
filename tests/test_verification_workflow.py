@@ -1,5 +1,6 @@
-"""Exercise verification entry points with synthetic scope and inert commands."""
+"""Exercise verification entry points without reading workstation evidence."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,19 +30,11 @@ PRIVATE_BUYBACK_FUNCTIONS = (
 )
 PRIVATE_PIPELINE = (
     "verify_governance_review_streak.py",
-    "build_buyback_daily_coverage_json.py",
     "verify_buyback_ladder_artifact.py",
-    "build_forward_kpi_coverage_audit.py",
     "verify_forward_kpi_coverage_artifacts.py",
-    "build_transaction_coverage_audit.py",
     "verify_transaction_coverage_artifacts.py",
-    "build_scheduler_coverage_audit.py",
     "verify_scheduler_coverage_artifacts.py",
-    "build_catalyst_coverage_audit.py",
     "verify_catalyst_coverage_artifacts.py",
-    "enrich_instrument_strategy_scope.py",
-    "enrich_portfolio_artifact_scope.py",
-    "enrich_goal_completion_transaction_gate.py",
     "verify_portfolio_scope_artifacts.py",
     "verify_instrument_strategy_master.py",
     "verify_portfolio_control_artifacts.py",
@@ -63,7 +56,8 @@ def private_scope_payload():
 @pytest.fixture
 def workflow_project(tmp_path):
     for name in (
-        "scripts/verify.sh", "scripts/verify_governance.sh", "scripts/governance_scope.py",
+        "scripts/verify.sh", "scripts/verify_governance.sh", "scripts/regenerate_governance.sh",
+        "scripts/governance_scope.py", "scripts/verify_governance_review_streak.py",
         "tests/conftest.py", "governance-scope.example.json", ".githooks/pre-commit", ".githooks/pre-push",
     ):
         target = tmp_path / name
@@ -77,6 +71,10 @@ def workflow_project(tmp_path):
     )
     (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n")
     (tmp_path / "real-scope.json").write_text(json.dumps(private_scope_payload()))
+    release = tmp_path / "output" / "five-role-publication" / "releases" / ("a" * 64)
+    release.mkdir(parents=True)
+    (release / "publication.json").write_text(json.dumps({"release_id": release.name}))
+    (release.parent.parent / "current").symlink_to(Path("releases") / release.name)
     return tmp_path
 
 
@@ -105,8 +103,15 @@ def gate_run(workflow_project):
         with Path(os.environ["FAKE_VERIFY_LOG"]).open("a") as stream:
             stream.write(json.dumps({"args": args, "scope": os.environ.get("AVANZA_GOVERNANCE_SCOPE_FILE"),
                                      "addopts": os.environ.get("PYTEST_ADDOPTS")}) + "\\n")
-        if args == ["-"]:
+        if args == ["-"] or (args and args[0] in json.loads(os.environ["REAL_VERIFY_COMMANDS"])):
             os.execv(sys.executable, [sys.executable, *args])
+        if args and args[0] == os.environ.get("ROTATE_AFTER"):
+            pointer = Path("output/five-role-publication/current")
+            successor = pointer.parent / "releases" / ("b" * 64)
+            successor.mkdir()
+            (successor / "publication.json").write_text(json.dumps({"release_id": successor.name}))
+            pointer.unlink()
+            pointer.symlink_to(Path("releases") / successor.name)
         if args[:2] == ["-m", "pytest"]:
             sys.exit(int(os.environ.get("FAKE_PYTEST_STATUS", "0")))
         if args and args[0] == os.environ.get("FAKE_FAIL_SCRIPT"):
@@ -114,19 +119,23 @@ def gate_run(workflow_project):
     """))
     stub.chmod(0o755)
 
-    def run(script="verify.sh", *, scope="real-scope.json", pytest_status=0, fail_script=None, hook=False):
+    def run(script="verify.sh", *args, scope="real-scope.json", pytest_status=0, fail_script=None,
+            hook=False, real_scripts=(), rotate_after=None):
         log.unlink(missing_ok=True)
         env = isolated_env(project)
         env.update(
             PATH=f"{tools}{os.pathsep}{os.defpath}", FAKE_VERIFY_LOG=str(log),
             FAKE_PYTEST_STATUS=str(pytest_status), PYTEST_ADDOPTS="--private-artifacts -k accidental_filter",
+            REAL_VERIFY_COMMANDS=json.dumps([f"scripts/{name}" for name in real_scripts]),
         )
         if scope is not None:
             env[SCOPE_ENV] = str(project / scope) if scope else ""
         if fail_script:
             env["FAKE_FAIL_SCRIPT"] = f"scripts/{fail_script}"
+        if rotate_after:
+            env["ROTATE_AFTER"] = f"scripts/{rotate_after}"
         target = project / (".githooks" if hook else "scripts") / script
-        result = subprocess.run(["bash", str(target)], cwd=project, env=env, text=True, capture_output=True, timeout=15)
+        result = subprocess.run(["bash", str(target), *args], cwd=project, env=env, text=True, capture_output=True, timeout=15)
         rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result, rows
 
@@ -154,17 +163,21 @@ def test_code_gate_propagates_pytest_failure_without_private_commands(gate_run):
 
 
 @pytest.mark.parametrize("default_scope", [False, True])
-def test_private_gate_preflights_then_runs_private_pytest_and_unchanged_pipeline(workflow_project, gate_run, default_scope):
+def test_private_gate_preflights_then_runs_only_readers_with_one_pin(workflow_project, gate_run, default_scope):
     if default_scope:
         (workflow_project / ".avanza_governance_scope.json").write_text(json.dumps(private_scope_payload()))
     result, rows = gate_run("verify_governance.sh", scope=None if default_scope else "real-scope.json")
     assert result.returncode == 0, result.stdout + result.stderr
     assert rows[0]["args"] == ["-"]
     assert rows[1]["args"] == [
-        "-m", "pytest", "-q", "--private-artifacts", "--browser-tests", "off", "-m", "private_artifact",
+        "-m", "pytest", "-q", "-p", "no:cacheprovider", "--private-artifacts", "--browser-tests", "off", "-m", "private_artifact",
     ]
     assert rows[1]["addopts"] == ""
-    assert [row["args"] for row in rows[2:]] == [[f"scripts/{name}"] for name in PRIVATE_PIPELINE]
+    pin = ["--publication-root", str((workflow_project / "output/five-role-publication").resolve()), "--expected-current-release-id", "a" * 64]
+    pinned_consumers = {"verify_goal_completion_audit.py", "verify_buyback_ladder_artifact.py"}
+    assert [row["args"] for row in rows[2:]] == [
+        [f"scripts/{name}", *(pin if name in pinned_consumers else [])] for name in PRIVATE_PIPELINE
+    ]
     assert all(row["scope"] == rows[0]["scope"] for row in rows)
     assert "no trade authority granted" in result.stdout
 
@@ -179,6 +192,83 @@ def test_private_gate_stops_before_builders_on_failure(gate_run, failure):
     assert len(rows) == (2 if failure == "pytest" else 3)
     assert not any(row["args"][0].startswith("scripts/build_") for row in rows)
     assert "gate OK" not in result.stdout
+
+
+def evidence_hashes(folder):
+    return {
+        str(path.relative_to(folder)): (
+            ("link", os.readlink(path)) if path.is_symlink()
+            else ("bytes", hashlib.sha256(path.read_bytes()).hexdigest())
+        )
+        for path in folder.rglob("*") if path.is_symlink() or path.is_file()
+    }
+
+
+@pytest.mark.parametrize("later_failure", [False, True])
+def test_existing_streak_evidence_is_unchanged_after_structural_pass_or_later_failure(
+    workflow_project, gate_run, later_failure,
+):
+    from tests.test_governance_review_streak import ledger
+
+    evidence = workflow_project / "output"
+    (evidence / "PORTFOLIO_GOVERNANCE_REVIEW_STREAK.json").write_text(json.dumps(ledger(), indent=1) + "\n")
+    before = evidence_hashes(evidence)
+    result, _ = gate_run(
+        "verify_governance.sh", real_scripts=["verify_governance_review_streak.py"],
+        fail_script="verify_goal_completion_audit.py" if later_failure else None,
+    )
+    assert "[governance-streak] PASS:" in result.stdout, result.stderr
+    assert result.returncode == (9 if later_failure else 0)
+    assert evidence_hashes(evidence) == before
+
+
+def test_strict_gate_rejects_empty_streak_without_mutating_ledger(workflow_project, gate_run):
+    from tests.test_governance_review_streak import ledger
+
+    evidence = workflow_project / "output"
+    (evidence / "PORTFOLIO_GOVERNANCE_REVIEW_STREAK.json").write_text(json.dumps(ledger()))
+    before = evidence_hashes(evidence)
+    result, _ = gate_run("verify_governance.sh", "--require-complete", real_scripts=["verify_governance_review_streak.py"])
+    assert result.returncode != 0
+    assert "ten eligible reviews" in result.stdout
+    assert evidence_hashes(evidence) == before
+
+
+def test_strict_gate_requires_both_streak_and_objective(gate_run):
+    result, rows = gate_run("verify_governance.sh", "--require-complete", fail_script="verify_goal_completion_audit.py")
+    assert result.returncode == 9
+    assert [row["args"][0] for row in rows if "--require-complete" in row["args"]] == [
+        "scripts/verify_governance_review_streak.py", "scripts/verify_transaction_coverage_artifacts.py",
+        "scripts/verify_goal_completion_audit.py",
+    ]
+
+
+@pytest.mark.parametrize("target", [None, "releases/" + "c"*64, "../unpublished", "/tmp"])
+def test_private_gate_refuses_missing_dangling_or_escaping_current(workflow_project, gate_run, target):
+    pointer = workflow_project / "output/five-role-publication/current"
+    pointer.unlink()
+    if target:
+        pointer.symlink_to(target)
+    result, rows = gate_run("verify_governance.sh")
+    assert result.returncode != 0
+    assert all(row["args"] == ["-"] for row in rows)
+
+
+def test_current_change_during_final_step_invalidates_wrapper_pass(workflow_project, gate_run):
+    result, rows = gate_run("verify_governance.sh", rotate_after="verify_goal_completion_audit.py")
+    assert rows[-1]["args"][-1] == "a"*64
+    assert result.returncode != 0
+    assert "release changed" in result.stderr
+    assert "gate OK" not in result.stdout
+
+
+def test_regeneration_is_a_separate_pinned_command(gate_run):
+    result, rows = gate_run("regenerate_governance.sh", "--expected-current-release-id", "a"*64)
+    assert result.returncode == 0, result.stderr
+    assert rows[-1]["args"][0] == "scripts/enrich_goal_completion_transaction_gate.py"
+    assert rows[-1]["args"][-2:] == ["--expected-current-release-id", "a"*64]
+    assert any("scripts/build_transaction_coverage_audit.py" in row["args"] for row in rows)
+    assert not any("-m" in row["args"] for row in rows)
 
 
 BAD_SCOPES = (

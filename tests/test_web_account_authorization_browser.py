@@ -53,7 +53,7 @@ MOCK_FETCH = r"""
       const eligible = this.eligible();
       const authorized = eligible.filter(row => this.authorized.includes(row.tenant_session_id + '/' + row.account_id));
       const all = eligible.length > 0 && authorized.length === eligible.length;
-      return clone({running: this.running, read_write: this.readWrite, paper_mode: this.paper,
+      return clone({running: this.running, read_write: this.readWrite, paper_mode: this.paper, paper_supported: true,
         proxy_command: 'python avanza_cli.py mcp', url: '', token: '', authorization_scope: 'ACCOUNT',
         active_session_id: this.active, selected_account_id: account?.id || null,
         selected_account_name: account?.name || '',
@@ -179,6 +179,49 @@ def writes(page, path="/api/mcp/live-trading"):
 def assert_clean(fixture):
     assert not fixture.errors and not fixture.unexpected and not fixture.dialogs
     assert not fixture.page.evaluate("fixtureApi.requests.some(row => row.path === '/api/paper/mode')")
+
+
+def test_order_view_ignores_foreign_frame_and_shows_unavailable_not_empty(authorization_browser):
+    fixture = authorization_browser()
+    page = fixture.page
+    page.evaluate("""async () => {
+      const {createApp} = await import('vue');
+      const {default: panel} = await import('/static/components/OpenOrdersPanel.js');
+      createApp(panel).mount(document.body.appendChild(document.createElement('div')));
+      window.pushOrders = overrides => fixtureWs({type:'orders', payload:{
+        tenant_session_id:'tenant-a', account_id:'account-a-1', available:true,
+        last_success_at:'2030-01-03T08:54:01+00:00', items:[], fund_orders_available:true, fund_orders:[],
+        paper_items:[], ...overrides
+      }});
+      pushOrders({fund_orders:[{instrument_name:'Synthetic fund', side:'BUY', status:'PENDING'}]});
+    }""")
+    page.get_by_text("Synthetic fund", exact=True).wait_for()
+    assert page.get_by_role("button", name="Cancel order for Synthetic fund").count() == 0
+    page.evaluate("pushOrders({account_id:'account-a-2', items:[{Stock:'Other account order'}]})")
+    assert page.get_by_text("Synthetic fund", exact=True).is_visible()
+    assert page.get_by_text("Other account order").count() == 0
+    page.evaluate("pushOrders({available:false, items:null, fund_orders:null, fund_orders_available:false})")
+    page.get_by_text("Live orders unavailable", exact=True).wait_for()
+    assert page.get_by_text("Last successful live order read: 2030-01-03T08:54:01+00:00").is_visible()
+    assert page.get_by_text("No open orders", exact=True).count() == 0
+    assert page.get_by_text("Synthetic fund", exact=True).count() == 0
+    page.evaluate("pushOrders({})")
+    page.get_by_text("No open orders", exact=True).wait_for()
+    assert_clean(fixture)
+
+
+def test_paper_capability_is_not_paper_mode_or_unknown(authorization_browser):
+    fixture = authorization_browser(setup="fixtureApi.paper=false;")
+    page = fixture.page
+    mode = page.locator("dt", has_text="Paper mode").locator("xpath=following-sibling::dd[1]")
+    supported = page.locator("dt", has_text="Paper capability").locator("xpath=following-sibling::dd[1]")
+    assert (mode.inner_text(), supported.inner_text()) == ("off", "supported")
+    page.evaluate("""() => {
+      const payload = fixtureApi.status(); delete payload.paper_mode;
+      fixtureWs({type: 'mcp_status', payload});
+    }""")
+    assert (mode.inner_text(), supported.inner_text()) == ("unknown", "supported")
+    assert_clean(fixture)
 
 
 def test_selected_account_authorize_and_revoke_atomic_paper_mode(authorization_browser):

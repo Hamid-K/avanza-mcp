@@ -47,7 +47,12 @@ def test_transaction_audit_accepts_current_scoped_refresh_but_keeps_raw_gap():
     overlay = json.loads((root / "output/PORTFOLIO_TRANSACTION_LIVE_REFRESH_20260806.json").read_text())
     payload = build_audit(*_source_payloads(), generated_at="2026-08-06T15:20:00+02:00", live_overlay=overlay)
 
-    assert validate(payload) == []
+    assert validate(payload, as_of="2026-08-06T15:20:00+02:00") == []
+    assert any("stale" in error for error in validate(payload, as_of="2026-12-12T12:00:00+01:00"))
+    assert payload["recent_transaction_evidence"]["truncation_risk_reported_by_source"] is False
+    assert payload["recent_transaction_evidence"]["executed_transaction_counts"] == {
+        account["account"]: account["returned_count"] for account in overlay["accounts"]
+    }
     assert payload["status"] == "LIVE_SCOPED_REFRESH_RAW_SOURCE_GAP"
     assert payload["freshness"]["current_live_verified"] is True
     assert payload["same_day_buy_fill_review"]["status"] == "PROVEN_SCOPED_RECONCILIATION"

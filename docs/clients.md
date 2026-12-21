@@ -135,6 +135,39 @@ the restricted profile instead of the standard catalog. Register it under a
 distinct client name if both are needed. Do not let a restricted reviewer
 fall back to the standard profile.
 
+#### Guarded startup in OMP
+
+Prefer native MCP calls on the assigned profile. Trading workers have no
+shell. If the **coordinator** uses OMP's mounted commands, send each example
+as its **own Bash tool call**. Start with compact status:
+
+```bash
+mcp-avanza_review avanza_status -j '{"review_startup":true}'
+```
+
+Check `review_version: 2`, the five review features, mode and grants. Then
+request the session inventory separately:
+
+```bash
+mcp-avanza_review avanza_sessions
+```
+
+Use `avanza_accounts` for the intended tenant before a scoped review.
+Do not repeat the same status on both profiles just to check the bridge.
+For an installation check, compare the mounted catalogs with the
+[profile table](../README.md#mcp-server-registration--run) and stop.
+A missing tool in the mount and a missing feature in compact status are
+different failures: refresh the client for the former; the operator may
+need to reload the UI at a safe break for the latter.
+
+If OMP says `BLOCKED: Use a single mounted MCP command`, nothing in that
+call ran. Remove labels, `print`, newlines, shell chains, pipes and redirects.
+Use the command alone, `--help` or one single-quoted `-j` JSON object.
+Do not disable the guard. A CLI `missing required argument` error also
+precedes the native check. For registry work, [describe the operation and
+validate the proposal](mcp-performance.md#registry-and-campaign-checks)
+rather than trying successive guesses on the standard profile.
+
 ### Codex
 
 ```bash

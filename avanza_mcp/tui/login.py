@@ -8,7 +8,7 @@ from avanza import Avanza
 from avanza_mcp import auth
 from avanza_mcp.core import login as core_login
 from avanza_mcp.config import LOGIN_PROGRESS_FRAMES, LOGIN_PROGRESS_ROTATE_TICKS
-from avanza_mcp.rendering import account_rows_from_overview, default_account, open_order_items
+from avanza_mcp.rendering import account_rows_from_overview, default_account
 from avanza_mcp.utils import clamp
 from textual.widgets import Button, Input, Static
 from typing import Any, Callable
@@ -155,12 +155,12 @@ class LoginMixin:
                 context.selected_account_id = str(default.get("id", "")) if default else None
             context.latest_portfolio_data = portfolio if isinstance(portfolio, dict) else None
             context.latest_stoploss_items = [item for item in stoplosses if isinstance(item, dict)] if isinstance(stoplosses, list) else []
-            context.latest_open_order_items = [item for item in open_order_items(orders) if isinstance(item, dict)]
             context.auth_valid = True
             context.auth_error = ""
             self.revoke_session_live_authorizations(context.session_id)
             self.live_refresh_auth_blocked_sessions.discard(context.session_id)
             self.live_refresh_auth_last_notice_at.pop(context.session_id, None)
+            self.update_tenant_session_data_cache(context.session_id, overview, portfolio, stoplosses, orders)
         else:
             context = self.register_tenant_session(
                 avanza,
@@ -170,13 +170,6 @@ class LoginMixin:
                 orders,
                 label=session_label,
             )
-        self.update_tenant_session_data_cache(
-            context.session_id,
-            overview,
-            portfolio if isinstance(portfolio, dict) else None,
-            stoplosses,
-            orders,
-        )
         self.load_active_state_from_tenant(context)
         self.position_row_cache = {}
         self.query_one("#login-screen").display = False
@@ -197,7 +190,7 @@ class LoginMixin:
         )
         self.apply_accounts_overview(overview, announce=not is_extra)
         self.apply_portfolio_data(portfolio, fetch_quotes=False)
-        self.apply_stoploss_orders_data(stoplosses, orders)
+        self.apply_stoploss_orders_data(stoplosses)
         self.start_live_refresh()
         self.update_session_auth_badge()
 

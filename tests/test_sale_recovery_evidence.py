@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 
 from avanza_mcp.core.snapshots import CoreSnapshotsMixin
-from avanza_mcp.records import summarize_sold_transactions
+from avanza_mcp.records import summarize_sold_transactions, transaction_matches_instrument_filters
 from avanza_mcp.rendering import open_order_mcp_dict, open_order_remaining_volume
 
 
@@ -132,6 +132,13 @@ def test_conflicting_repeat_booking_rejected_and_identical_economics_under_diffe
     assert result['sell_count'] == 2 and result['sold_volume'] == 4
     with pytest.raises(ValueError, match='Conflicting rows'):
         ReadOnlyRecovery([sale, sale | {'volume': 3}]).snapshot()
+
+
+@pytest.mark.parametrize('changes', [{'state': 'CANCELLED'}, {'orderBookId': 'elsewhere'}, {'accountId': 'other'},
+                                     {'account': {'name': 'Main'}}, {'cancelled': True}])
+def test_scoped_transaction_filter_never_matches_ambiguous_execution(changes):
+    assert not transaction_matches_instrument_filters(booking('a1', 'BUY') | changes, account_id='a',
+                                                      orderbook_id='b', account_name='Main', executed_only=True)
 
 
 @pytest.mark.parametrize(('row', 'filled', 'pending'), [

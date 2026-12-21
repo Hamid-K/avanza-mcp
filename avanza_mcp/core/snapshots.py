@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import date
 
 from avanza.constants import TransactionsDetailsType
-from avanza_mcp import avanza_ext, utils
+from avanza_mcp import utils
 from avanza_mcp.asset_chart import build_asset_chart_bundle, tradingview_links
 from avanza_mcp.frozen_holdings_attribution import (
     build_frozen_holdings_attribution,
@@ -38,6 +38,7 @@ from avanza_mcp.external.tradingview_data import (
 from avanza_mcp.market_data import (
     STOCKHOLM_TIMEZONE,
     account_performance_summary_from_payload,
+    broker_listing,
     currency_metadata_evidence,
     demote_stale_currency_metadata,
     display_symbol,
@@ -50,7 +51,6 @@ from avanza_mcp.market_data import (
     market_quote_first_text,
     market_quote_last,
     merged_orderbook_metadata,
-    metadata_from_market_guide_payload,
     normalize_symbol_candidate,
     orderbook_quote_row,
     payload_to_json_safe,
@@ -63,6 +63,7 @@ from avanza_mcp.performance_attribution import build_account_cost_attribution
 from avanza_mcp.records import (
     flattened_search_hits,
     instrument_is_eth_like,
+    instrument_listing_metadata,
     name_matches_filter,
     normalized_search_rows,
     open_order_matches_filters,
@@ -1500,7 +1501,7 @@ class CoreSnapshotsMixin:
         if (
             not refresh
             and self.cached_at_is_fresh(snapshot.open_orders_refreshed_at)
-            and (not require_raw or snapshot.open_orders_payload is not None)
+            and snapshot.open_orders_payload is not None
         ):
             return snapshot.open_orders_payload if require_raw else None, list(snapshot.open_order_items)
         try:
@@ -1509,24 +1510,20 @@ class CoreSnapshotsMixin:
         except Exception:
             # An unavailable read is not evidence of zero exposure, even if a
             # previous response is still inside the monitoring cache window.
-            snapshot.open_orders_refreshed_at = None
-            snapshot.open_orders_payload = None
+            if context is not None:
+                context.invalidate_open_orders()
+            else:
+                for cached in self.account_snapshot_cache.values():
+                    cached.invalidate_open_orders()
+            self.latest_open_order_items = []
+            self.on_state_changed("orders")
             raise
-        if context is not None:
-            self.update_tenant_account_snapshot(context, account_id, open_orders=items)
-            snapshot = context.account_snapshots.get(str(account_id or "").strip(), snapshot)
-            snapshot.open_orders_payload = data
-        else:
-            snapshot.open_order_items = [
-                item for item in items if open_order_matches_filters(item, account_id=account_id or None)
-            ]
-            snapshot.open_orders_payload = data
-            snapshot.open_orders_refreshed_at = datetime.now(timezone.utc)
-            snapshot.orders_refreshed_at = snapshot.open_orders_refreshed_at
-            snapshot.refreshed_at = snapshot.open_orders_refreshed_at
+        snapshot.record_open_orders(data, [
+            item for item in items if open_order_matches_filters(item, account_id=account_id or None)
+        ], datetime.now(timezone.utc))
         if str(account_id or "") == str(self.selected_account_id or ""):
             self.latest_open_order_items = list(snapshot.open_order_items)
-        return data, list(snapshot.open_order_items)
+        return data if require_raw else None, list(snapshot.open_order_items)
 
     def filtered_portfolio_items(
         self,
@@ -1740,6 +1737,9 @@ class CoreSnapshotsMixin:
                     "stock": row["Stock"],
                     "side": row["side"],
                     "volume": row["Volume"],
+                    "ordered_volume": row["ordered_volume"],
+                    "remaining_volume": row["remaining_volume"],
+                    "filled_volume": row["filled_volume"],
                     "price": row["Price"],
                     "valid_until": row["Valid Until"],
                     "status": row["Status"],
@@ -2378,7 +2378,7 @@ class CoreSnapshotsMixin:
         """Audit whether active BUY rows are plausible recovery paths."""
 
         account_id = account_id or self.require_selected_account_id()
-        stoploss_items = self.filtered_stoploss_items(avanza, account_id)
+        stoploss_items = self.filtered_stoploss_items(avanza, account_id, refresh=True)
         buy_rows = [
             self.stoploss_mcp_row(item)
             for item in stoploss_items
@@ -2392,7 +2392,7 @@ class CoreSnapshotsMixin:
                 if str(row.get("orderbook_id") or "").strip()
             }
         )
-        quotes = self.orderbook_quotes_snapshot(orderbook_ids, refresh=True)
+        quotes = self.orderbook_quotes_snapshot(orderbook_ids, refresh=True) if orderbook_ids else {}
         quote_map = {
             str(row.get("orderbook_id") or ""): row.get("last")
             for row in quotes.get("quotes", [])
@@ -2404,15 +2404,33 @@ class CoreSnapshotsMixin:
             max_practical_fixed_distance_percent=max_practical_fixed_distance_percent,
             max_reversal_trigger_percent=max_reversal_trigger_percent,
         )
-        plan_registry = getattr(self, "position_strategy_registry", None)
-        plans_by_orderbook = {
-            str(row.get("orderbook_id") or ""): (
-                plan_registry.lookup(account_id, str(row.get("orderbook_id") or ""))
-                if plan_registry is not None
-                else None
+        # A stored plan can only explain a live order while its position,
+        # protection and stop terms still match. An empty BUY set needs no quotes.
+        plans_by_orderbook = {}
+        if orderbook_ids:
+            evidence = self.position_strategy_live_snapshot(
+                avanza, account_id, orderbook_ids=orderbook_ids, refresh=True,
             )
-            for row in audit["instruments"]
-        }
+            for row in evidence["position_strategy"]["positions"]:
+                book = row["orderbook_id"]
+                plan = row.get("position_strategy")
+                if not plan:
+                    continue
+                matching_stops = [
+                    stop for stop in buy_rows if stop["orderbook_id"] == book
+                ]
+                plans_by_orderbook[book] = {
+                    **(row.get("recorded_live_state") or {}),
+                    **plan,
+                    "live_evidence_current": (
+                        row["position_strategy_status"] == "RECORDED"
+                        and row["position_protection_status"] == "VALID"
+                        and row["active_buy_count"] == len(matching_stops)
+                        and all(stop.get("strategy_metadata_status") == "RECORDED" for stop in matching_stops)
+                        and evidence["stoploss_strategy"]["complete"]
+                        and not evidence["stop_error_count"] and not evidence["order_error_count"]
+                    ),
+                }
         audit = govern_recovery_reachability(
             audit,
             plans_by_orderbook=plans_by_orderbook,
@@ -2732,7 +2750,7 @@ class CoreSnapshotsMixin:
                     allow_remote_lookup=refresh,
                 )
                 row["name"] = row.get("name") or metadata.get("name")
-                row["ticker"] = normalize_symbol_candidate(row.get("ticker") or metadata.get("ticker")) or None
+                row["ticker"] = row.get("ticker") or metadata.get("ticker") or None
                 row["market"] = row.get("market") or metadata.get("market")
                 currency, currency_source, currency_verified = currency_metadata_evidence(metadata)
                 row["currency"] = currency
@@ -2830,15 +2848,6 @@ class CoreSnapshotsMixin:
             or display_symbol(str(match.get("ticker") or match.get("symbol") or ""), str(match.get("name") or "")),
         }
 
-    def _market_guide_metadata_for_orderbook(self, orderbook_id: str) -> dict[str, Any]:
-        try:
-            payload = payload_to_json_safe(avanza_ext.avanza_private_get(self.require_connection(), f"/_api/market-guide/stock/{orderbook_id}", options={}))
-        except Exception:
-            return {}
-        if not isinstance(payload, dict) or not payload:
-            return {}
-        return metadata_from_market_guide_payload(orderbook_id, payload)
-
     def orderbook_metadata_for_quote(
         self,
         orderbook_id: str,
@@ -2861,7 +2870,7 @@ class CoreSnapshotsMixin:
             {"orderbook_id": orderbook_id, "name": self.holding_labels_by_order_book.get(orderbook_id, "")},
         )
         merged = merged_orderbook_metadata(merged, cached)
-        _, _, cached_currency_was_verified = currency_metadata_evidence(merged)
+        cached_unit, cached_source, cached_currency_was_verified = currency_metadata_evidence(merged)
 
         if isinstance(quote_payload, dict):
             explicit_quote_currency = market_quote_first_text(
@@ -2896,53 +2905,49 @@ class CoreSnapshotsMixin:
         stale = checked_at is None or (now - checked_at) > timedelta(seconds=refresh_ttl_seconds)
         remote_attempted = False
         remote_succeeded = False
-        currency_demoted = False
         if allow_remote_lookup and stale:
             remote_attempted = True
-            # Market guide is the authoritative currency source, so consult it
-            # first on cold and stale reads. A complete verified guide record
-            # makes the lower-authority search lookup unnecessary.
-            guide_metadata = self._market_guide_metadata_for_orderbook(orderbook_id)
-            merged = merged_orderbook_metadata(merged, guide_metadata)
-            _, guide_currency_source, guide_currency_verified = currency_metadata_evidence(guide_metadata)
-            authoritative_guide_currency = (
-                guide_currency_verified
-                and guide_currency_source
-                in {"MARKET_GUIDE_LISTING_CURRENCY", "MARKET_GUIDE_EXPLICIT_CURRENCY"}
-            )
+            listing = instrument_listing_metadata(self.require_connection(), orderbook_id, quote_payload)
             required_core_fields = ("name", "ticker", "market", "country_code", "instrument_type", "currency")
-            guide_complete = authoritative_guide_currency and all(guide_metadata.get(key) for key in required_core_fields)
-            search_metadata: dict[str, Any] = {}
-            if not guide_complete:
-                search_metadata = self._search_metadata_for_orderbook(orderbook_id)
-                merged = merged_orderbook_metadata(merged, search_metadata)
-                # Reapply the already-fetched guide metadata after fallback so
-                # its higher-authority fields always win over search results.
-                merged = merged_orderbook_metadata(merged, guide_metadata)
-            remote_metadata = merged_orderbook_metadata(search_metadata, guide_metadata)
-            _, _, currency_revalidated = currency_metadata_evidence(remote_metadata)
-            guide_identity_conflict = any(
-                conflict.get("type") == "ORDERBOOK_ID_MISMATCH"
-                for conflict in guide_metadata.get("currency_conflicts", [])
-                if isinstance(conflict, dict)
-            )
-            if guide_identity_conflict:
-                currency_revalidated = False
-            remote_succeeded = currency_revalidated and all(
-                remote_metadata.get(key) for key in required_core_fields
-            )
-            if not currency_revalidated and cached_currency_was_verified:
-                merged = demote_stale_currency_metadata(
-                    merged,
-                    reason="CURRENT_GUIDE_AND_SEARCH_REVALIDATION_FAILED",
+            if currency_metadata_evidence(listing)[2] and all(listing.get(key) for key in required_core_fields):
+                remote_metadata = listing
+            else:
+                remote_metadata = merged_orderbook_metadata(self._search_metadata_for_orderbook(orderbook_id), listing)
+            currency_revalidated = currency_metadata_evidence(remote_metadata)[2]
+            if any(item.get("type") == "BROKER_LISTING_CONFLICT" for item in cached.get("currency_conflicts", [])):
+                # A search result alone cannot resolve conflicting listing evidence.
+                currency_revalidated = (
+                    currency_revalidated and currency_metadata_evidence(listing)[2]
+                    and bool(listing.get("ticker") and listing.get("market"))
                 )
-                currency_demoted = True
+            if currency_revalidated:
+                # Replace expired evidence as a unit: an older guide or a
+                # resolved mismatch cannot override the fresh broker response.
+                self.orderbook_metadata_by_id.pop(orderbook_id, None)
+                merged["currency_verified"] = False
+                merged.pop("currency_conflicts", None)
+            elif cached_currency_was_verified:
+                self.orderbook_metadata_by_id.pop(orderbook_id, None)
+                merged = demote_stale_currency_metadata(
+                    merged, reason="CURRENT_GUIDE_AND_SEARCH_REVALIDATION_FAILED",
+                )
+            merged = merged_orderbook_metadata(merged, remote_metadata)
+            remote_succeeded = currency_revalidated and all(remote_metadata.get(key) for key in required_core_fields)
+        elif cached_source == "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY" and isinstance(quote_payload, dict):
+            # A new quote can disagree with a still-warm native listing.
+            current = broker_listing(orderbook_id, quote_payload)
+            if (
+                current.identity == "CONFLICT"
+                or (current.symbol and cached.get("ticker") and current.symbol != cached["ticker"])
+                or (current.market and cached.get("market") and current.market != cached["market"])
+                or (explicit_quote_currency and explicit_quote_currency.upper() != cached_unit)
+            ):
+                # Invalidate the stored proof too. A subsequent price-only
+                # quote cannot undo the conflict or renew the success TTL.
+                self.orderbook_metadata_refresh_succeeded[orderbook_id] = False
+                merged = merged_orderbook_metadata(merged, {"currency_conflicts": [{"type": "BROKER_LISTING_CONFLICT"}]})
 
-        # Only an actual stale remote-enrichment attempt starts a TTL. Complete
-        # verified metadata uses the normal TTL; failures get a short retry TTL.
-        # Non-stale reads and partial cache writes do not slide either forward.
-        if currency_demoted:
-            self.orderbook_metadata_by_id.pop(orderbook_id, None)
+        # Only an actual remote-enrichment attempt starts a TTL.
         return self._cache_orderbook_metadata(
             orderbook_id,
             merged,

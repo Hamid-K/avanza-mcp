@@ -8,9 +8,11 @@ flags through to the kernel snapshot methods which own the caching rules.
 from typing import Any
 
 from avanza_mcp.config import PROFIT_METRIC_MODES
-from avanza_mcp.records import position_mcp_dict
+from avanza_mcp.paper import paper_orders
+from avanza_mcp.records import position_mcp_dict, stop_loss_account_id
 from avanza_mcp.rendering import (
     account_display_name,
+    account_id_for_item,
     account_performance_window_summary,
     account_profit_summary_from_avanza,
     amount,
@@ -95,11 +97,7 @@ def portfolio_payload(kernel: Any) -> dict[str, Any]:
             for item in data.get(section, []):
                 if not isinstance(item, dict):
                     continue
-                item_account = str(
-                    item.get("accountId", "")
-                    or (item.get("account") or {}).get("id", "")
-                )
-                if account_id and item_account and item_account != account_id:
+                if not account_id or account_id_for_item(item) != account_id:
                     continue
                 orderbook_id = str(((item.get("instrument") or {}).get("orderbook") or {}).get("id", ""))
                 status = kernel.realtime_status_by_order_book.get(orderbook_id, "") or realtime_status(item) or "unknown"
@@ -116,38 +114,43 @@ def portfolio_payload(kernel: Any) -> dict[str, Any]:
 
 
 def orders_payload(kernel: Any) -> dict[str, Any]:
-    items = [open_order_mcp_dict(item) for item in kernel.latest_open_order_items if isinstance(item, dict)]
-    return {"items": items}
+    view = kernel.selected_order_view()
+    if view["available"]:
+        view["items"] = [open_order_mcp_dict(item) for item in view["items"]]
+    return {**view, "paper_items": _paper_order_rows(kernel, "Order")}
+
+
+def _paper_order_rows(kernel: Any, kind: str) -> list[dict[str, Any]]:
+    account = kernel.selected_account_id
+    if not kernel.active_session_id or not account:
+        return []
+    rows = []
+    for item in paper_orders(kernel.paper_session, account, active_only=True):
+        if item.get("kind") != kind:
+            continue
+        request = item["request"]
+        event = request.get("stop_loss_order_event") or {}
+        trigger = request.get("stop_loss_trigger") or {}
+        rows.append({
+            "mode": "Paper", "account_id": account, "id": item.get("id"), "kind": kind,
+            "stock": item.get("instrument") or request.get("order_book_id"),
+            "side": str(event.get("type") or request.get("order_type") or "").upper(),
+            "volume": event.get("volume", request.get("volume")),
+            "trigger_or_price": trigger.get("value", request.get("price")),
+            "valid_or_created": trigger.get("valid_until") or request.get("valid_until") or item.get("created_at"),
+            "status": item.get("status"),
+        })
+    return rows
 
 
 def stoplosses_payload(kernel: Any) -> dict[str, Any]:
-    live = [
-        kernel.stoploss_mcp_row(item)
-        for item in kernel.latest_stoploss_items
-        if isinstance(item, dict)
-    ]
-    paper_rows: list[dict[str, Any]] = []
-    for item in kernel.paper_session.get("orders", []):
-        if not isinstance(item, dict):
-            continue
-        state = str(item.get("state", "") or item.get("status", "")).lower()
-        if state and state not in {"open", "active", "pending", "created"}:
-            continue
-        request = item.get("request") if isinstance(item.get("request"), dict) else {}
-        paper_rows.append(
-            {
-                "mode": "Paper",
-                "id": str(item.get("id", "")),
-                "kind": str(item.get("kind", "Order")),
-                "stock": str(item.get("instrument", "") or request.get("order_book_id", "")),
-                "side": str(request.get("order_type", "") or request.get("side", "")).upper(),
-                "volume": request.get("volume"),
-                "trigger_or_price": request.get("trigger_value", request.get("price")),
-                "valid_or_created": str(item.get("created_at", "") or request.get("valid_until", "")),
-                "status": str(item.get("state", "") or item.get("status", "") or "open"),
-            }
-        )
-    return {"items": live, "paper_items": paper_rows}
+    account = kernel.selected_account_id
+    context = kernel.active_tenant_session()
+    snapshot = context.account_snapshots.get(account) if context and account else None
+    live = [kernel.stoploss_mcp_row(item) for item in snapshot.stoploss_items
+            if stop_loss_account_id(item) == account] if snapshot else []
+    return {"account_id": account, "tenant_session_id": kernel.active_session_id,
+            "items": live, "paper_items": _paper_order_rows(kernel, "Stop-loss")}
 
 
 def mcp_status_web_payload(kernel: Any) -> dict[str, Any]:
@@ -165,6 +168,7 @@ def mcp_status_web_payload(kernel: Any) -> dict[str, Any]:
             "token": kernel.mcp_token or "",
             "read_write": bool(kernel.mcp_write_enabled),
             "paper_mode": bool(kernel.paper_mode_enabled),
+            "paper_supported": True,
             "proxy_command": "python avanza_cli.py mcp",
             **kernel.live_authorization_status(),
         }

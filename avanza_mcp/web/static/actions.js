@@ -1,7 +1,7 @@
 // REST hydration + commands. WS keeps the store fresh afterwards.
 import { api } from "./api.js";
 import { watch } from "vue";
-import { store, toast, applySessions, bumpContextRevision, captureMcpContext,
+import { store, toast, applySessions, applyOrderView, applyStoplosses, bumpContextRevision, captureMcpContext,
   isMcpContextCurrent, invalidateMcpStatus, applyMcpStatus } from "./store.js";
 
 let mcpStatusRequest = 0;
@@ -82,13 +82,23 @@ export async function hydratePortfolio() {
 }
 
 export async function hydrateOrders() {
-  store.openOrders = (await api.get("/api/orders/open")).items || [];
+  const context = captureMcpContext();
+  const prior = store.orderView;
+  try {
+    const payload = await api.get("/api/orders/open");
+    if (isMcpContextCurrent(context) && store.orderView === prior) applyOrderView(payload);
+  } catch (error) {
+    if (isMcpContextCurrent(context) && store.orderView === prior) {
+      store.orderView = { available: false, last_success_at: prior?.last_success_at };
+    }
+    throw error;
+  }
 }
 
 export async function hydrateStoplosses() {
+  const context = captureMcpContext();
   const payload = await api.get("/api/stoplosses");
-  store.stoplosses = payload.items || [];
-  store.paperStoplosses = payload.paper_items || [];
+  if (isMcpContextCurrent(context)) applyStoplosses(payload);
 }
 
 function boundedLogin(promise, milliseconds) {
@@ -140,7 +150,7 @@ export async function logoutSession(sessionId) {
       await Promise.all([hydratePortfolio(), hydrateOrders(), hydrateStoplosses()]);
     } else {
       store.portfolio = null;
-      store.openOrders = [];
+      store.orderView = null;
       store.stoplosses = [];
     }
     bumpContextRevision();

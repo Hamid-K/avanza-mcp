@@ -1524,6 +1524,46 @@ def test_unverified_fund_scope_or_filter_is_not_zero(orders, filters):
     assert read["fund_orders"] is None and read["fund_order_count"] is None
 
 
+@pytest.mark.parametrize("orders", [
+    {"fundOrders": [{"id": "unattributed"}]},
+    {"accounts": [{"id": "acc-1", "fundOrders": [{"accountId": "acc-2"}]}]},
+])
+def test_unknown_or_conflicting_fund_ownership_invalidates_login_cache(orders):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    broker = SimpleNamespace(get_orders=lambda: orders)
+    session = register_synthetic_tenant(app, broker, accounts=[{"id": "acc-1"}, {"id": "acc-2"}])
+    stamps = [s.open_orders_last_success_at for s in session.account_snapshots.values()]
+    for account in ("acc-1", "acc-2"):
+        with pytest.raises(RuntimeError, match="account identity"):
+            app.open_orders_snapshot(broker, account, refresh=account == "acc-1")
+    assert all(s.open_orders_refreshed_at is None for s in session.account_snapshots.values())
+    assert stamps == [s.open_orders_last_success_at for s in session.account_snapshots.values()]
+
+
+@pytest.mark.parametrize("partial", [
+    {"orders": [], "fundOrders": [], "hasMore": True},
+    {"accounts": [{"id": "acc-1", "orders": [], "fundOrders": [], "nextCursor": "more"}]},
+])
+def test_live_snapshot_failed_refresh_rejects_previous_empty_order_cache(partial):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    broker = SimpleNamespace(
+        get_orders=lambda: {"orders": [], "fundOrders": []}, get_all_stop_losses=lambda: [],
+        get_accounts_positions=lambda: {"withOrderbook": [], "withoutOrderbook": []},
+    )
+    register_synthetic_tenant(app, broker)
+    args = {"account_id": "acc-1", "refresh": True}
+    assert app.execute_mcp_tool("avanza_live_snapshot", args)["open_orders"]["fund_order_count"] == 0
+    broker.get_orders = lambda: partial
+    with pytest.raises(RuntimeError, match="partial"):
+        app.execute_mcp_tool("avanza_live_snapshot", args)
+    with pytest.raises(RuntimeError, match="partial"):
+        app.execute_mcp_tool("avanza_open_orders", {"account_id": "acc-1"})
+
+
 def test_mcp_capabilities_and_live_session_authorization():
     from avanza_mcp.tui.app import AvanzaTradingTui
 
@@ -1557,7 +1597,8 @@ def test_mcp_capabilities_and_live_session_authorization():
     status = app.execute_mcp_tool("avanza_capabilities", {})
     assert status["live_trading_allowed_for_this_session"] is False
     assert status["can_place_live_orders"] is False
-    assert status["mcp_contract_revision"] == "2026-12-02.position-campaign-baseline-v1"
+    assert status["mcp_contract_revision"] == "2026-12-14.scoped-evidence-v1"
+    assert status["paper_supported"] and status["paper_trading_enabled"]
     assert status["contract_features"] == {
         "account_live_authorization": True,
         "tenant_session_scope": True,
@@ -1590,6 +1631,10 @@ def test_mcp_capabilities_and_live_session_authorization():
     app.paper_mode_enabled = False
     status_after = app.execute_mcp_tool("avanza_status", {})
     assert status_after["can_place_live_orders"] is True
+    snapshot = app.execute_mcp_tool("avanza_live_snapshot", {"account_id": "acc-1", "refresh": True})
+    for surface in (status_after, snapshot, snapshot["capabilities"]):
+        assert surface["paper_supported"] is True
+        assert surface["paper_trading_enabled"] is False
     revoked = app.execute_mcp_tool("avanza_live_session_revoke", {})
     assert revoked["live_trading_allowed_for_this_session"] is False
 
@@ -2215,6 +2260,21 @@ def test_mcp_account_read_cache_reuses_large_avanza_lists():
     assert fake.position_calls == 1
     assert fake.stop_calls == 1
     assert fake.order_calls == 1
+
+    # A cached empty order book must not hide a new broker order on refresh.
+    fake.get_orders = lambda: {
+        "orders": [{"id": "new-1", "accountId": "acc-1", "orderBookId": "ob-acn",
+                    "type": "BUY", "status": "ACTIVE", "volume": 2, "price": 31}],
+        "fundOrders": [],
+    }
+    fresh = app.execute_mcp_tool("avanza_ongoing_orders", {"account_id": "acc-1", "refresh": True})
+    assert [row["order_id"] for row in fresh["open_orders"]] == ["new-1"]
+    assert fresh["fund_orders_available"] and fresh["fund_orders"] == []
+    filtered = app.execute_mcp_tool("avanza_instrument_open_orders", {
+        "account_id": "acc-1", "orderbook_id": "ob-acn", "refresh": True,
+    })
+    assert [row["order_id"] for row in filtered["orders"]] == ["new-1"]
+    assert "raw" not in filtered
 
 
 def test_mcp_stoploss_mutation_response_includes_readback_and_batch_dry_run():
@@ -5277,6 +5337,210 @@ def test_mcp_venue_state_exact_tenant_is_diagnostic_without_official_evidence():
         )
 
 
+def _native_listing_client(**fields):
+    class NativeListing:
+        book = {
+            "id": "ob-native", "name": "Example", "marketPlace": "XNYS",
+            "tickerSymbol": "V", "countryCode": "US", "instrumentType": "STOCK",
+            "currency": "USD", **fields,
+        }
+
+        def get_order_book(self, book):
+            assert book == "ob-native"
+            return self.book
+
+        def get_market_data(self, book):
+            return {"quote": {"last": 105, "updated": datetime.now(timezone.utc).isoformat()}}
+
+        def search_for_stock(self, query, limit):
+            return {"stocks": []}
+
+    return NativeListing()
+
+
+@pytest.mark.parametrize(("side", "exchange", "expected"), [
+    ("BUY", "XNYS", "NYSE"),
+    ("SELL", "NASDAQ Global Select Market", "NASDAQ"),
+])
+def test_mcp_venue_native_book_restores_listing_not_tradability(monkeypatch, side, exchange, expected):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 19, 16, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr("avanza_mcp.core.bridge.datetime", Clock)
+    client = _native_listing_client(marketPlace=exchange, orderbookStatus="OPEN", buyable=True, sellable=True)
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, client)
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: {"marketPlaceName": "OTHER"})
+
+    def official(*, now, symbol, market):
+        assert (symbol, market) == ("V", expected)
+        return {
+            "calendar_evidence": {
+                "source_url": ("https://www.nyse.com/trade/hours-calendars" if market == "NYSE"
+                               else "https://www.nasdaq.com/market-activity/stock-market-holiday-schedule"),
+                "session_kind": "FULL_SESSION", "session_date": "2026-10-19", "fetched_at": now.isoformat(),
+            },
+            "listing_evidence": {"state": "EXACT_LISTED", "symbol": symbol, "matched_market": market},
+            "halt_evidence": None, "official_sources": [],
+        }
+
+    monkeypatch.setattr("avanza_mcp.core.bridge.fetch_official_us_venue_evidence", official)
+    result = app.execute_mcp_tool("avanza_venue_state", {
+        "tenant_session_id": session.session_id, "account_id": "acc-1",
+        "orderbook_id": "ob-native", "side": side,
+    })
+    assert (result["symbol"], result["market"]) == ("V", expected)
+    assert result["exchange_session"] == "REGULAR"
+    assert result["listing_evidence"]["state"] == "EXACT_LISTED"
+    assert result["broker_quote_identity"] == result["broker_guide_identity"] == "UNVERIFIED"
+    assert result["broker_orderbook_diagnostic"]["used_for_listing_identity"] is True
+    assert result["broker_orderbook_diagnostic"]["used_for_readiness"] is False
+    assert result["broker_state"] == result["halt_state"] == "UNKNOWN"
+    assert {"BROKER_STATUS_MISSING", "BROKER_SIDE_ELIGIBILITY_UNPROVEN", "HALT_EVIDENCE_MISSING"} <= set(result["blockers"])
+    assert "EXACT_SCOPE_MISSING" not in result["blockers"]
+    assert result["ready_for_regular_order"] is False
+
+
+@pytest.mark.parametrize("book_fields", [
+    {"id": "wrong"},
+    {"orderbook": {"id": "wrong"}},
+    {"tickerSymbol": "OTHER"},
+    {"marketPlace": "NASDAQ"},
+    {"listing": {"tickerSymbol": "OTHER"}},
+])
+def test_mcp_venue_native_book_conflicts_block_resolution_and_currency(monkeypatch, book_fields):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    client = _native_listing_client(**book_fields)
+    app = AvanzaTradingTui()
+    session = register_synthetic_tenant(app, client)
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: {
+        "orderbookId": "ob-native", "tickerSymbol": "V", "marketPlaceName": "NYSE",
+    })
+    result = app.execute_mcp_tool("avanza_venue_state", {
+        "tenant_session_id": session.session_id, "account_id": "acc-1",
+        "orderbook_id": "ob-native", "side": "BUY",
+    })
+    assert result["broker_identity_conflict"] is True
+    assert result["symbol"] == result["market"] == ""
+    assert result["official_sources"] == []
+    assert result["ready_for_regular_order"] is False
+    metadata = app.orderbook_metadata_for_quote("ob-native")
+    _assert_conflicted_currency_rejected_by_live_guard(metadata, "ob-native", "BROKER_LISTING_CONFLICT")
+
+
+@pytest.mark.parametrize("guide", [{}, {"listing": {"currency": "USD"}}])
+def test_exact_orderbook_currency_reaches_both_quote_and_console_guards(monkeypatch, guide):
+    from avanza_mcp.market_data import currency_metadata_evidence
+    from avanza_mcp.records import stoploss_instrument_metadata
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    client = _native_listing_client()
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: guide)
+    app = AvanzaTradingTui()
+    app.avanza = client
+    row = app.orderbook_quotes_snapshot(["ob-native"])["quotes"][0]
+    assert (row["ticker"], row["market"], row["currency"], row["currency_verified"]) == ("V", "NYSE", "USD", True)
+    assert row["currency_orderbook_id"] == "ob-native"
+    assert not any(key.startswith("_currency_evidence") for key in row)
+    for metadata in [app.stoploss_metadata_for_orderbook("ob-native"), stoploss_instrument_metadata(client, "ob-native")]:
+        assert currency_metadata_evidence(metadata) == ("USD", "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY", True)
+
+
+@pytest.mark.parametrize("bad_quote", [
+    {"quote": {"currency": "EUR"}},
+    {"orderbookId": "foreign"},
+    {"orderbookId": "ob-native", "ticker": "OTHER"},
+    {"orderbookId": "ob-native", "marketPlace": "NASDAQ"},
+])
+def test_warm_orderbook_currency_conflict_survives_price_only_quotes(monkeypatch, bad_quote):
+    from avanza_mcp.market_data import currency_metadata_evidence
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    client = _native_listing_client()
+    app = AvanzaTradingTui()
+    app.avanza = client
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: {})
+    price_only = {"quote": {"last": 105}}
+    first = app.orderbook_metadata_for_quote("ob-native", price_only)
+    assert currency_metadata_evidence(first) == ("USD", "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY", True)
+    conflict = app.orderbook_metadata_for_quote("ob-native", bad_quote)
+    _assert_conflicted_currency_rejected_by_live_guard(conflict, "ob-native", "BROKER_LISTING_CONFLICT")
+    third = app.orderbook_metadata_for_quote("ob-native", price_only)
+    _assert_conflicted_currency_rejected_by_live_guard(third, "ob-native", "BROKER_LISTING_CONFLICT")
+
+    # Once the failure TTL elapses, neither a missing book nor a search
+    # hit for the same ID can restore the disputed native proof.
+    client.search_for_stock = lambda *_: {"stocks": [{"id": "ob-native", "currency": "USD"}]}
+    book, client.book = client.book, {}
+    app.orderbook_metadata_checked_at["ob-native"] -= timedelta(seconds=61)
+    failed = app.orderbook_metadata_for_quote("ob-native", price_only)
+    _assert_conflicted_currency_rejected_by_live_guard(failed, "ob-native", "BROKER_LISTING_CONFLICT")
+    client.book = book
+    app.orderbook_metadata_checked_at["ob-native"] -= timedelta(seconds=61)
+    recovered = app.orderbook_metadata_for_quote("ob-native", price_only)
+    assert currency_metadata_evidence(recovered) == ("USD", "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY", True)
+
+
+@pytest.mark.parametrize("book_fields", [
+    {"id": None}, {"id": None, "listing": {"orderbookId": "ob-native"}},
+    {"id": "wrong"}, {"instrument": {"orderbookId": "wrong"}},
+    {"id": True, "orderbookId": "ob-native"}, {"currency": None},
+    {"currency": "invalid"}, {"listing": {"currency": "EUR"}},
+])
+def test_orderbook_currency_rejects_unbound_or_contradictory_evidence(monkeypatch, book_fields):
+    from avanza_mcp.market_data import currency_metadata_evidence
+    from avanza_mcp.records import stoploss_instrument_metadata
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    client = _native_listing_client(**book_fields)
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: {})
+    app = AvanzaTradingTui()
+    app.avanza = client
+    assert currency_metadata_evidence(app.stoploss_metadata_for_orderbook("ob-native"))[2] is False
+    assert currency_metadata_evidence(stoploss_instrument_metadata(client, "ob-native"))[2] is False
+
+
+def test_native_listing_conflict_requires_another_exact_refresh(monkeypatch):
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    client = _native_listing_client()
+    app.avanza = client
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: {})
+    conflict = app.orderbook_metadata_for_quote("ob-native", {"currency": "EUR"})
+    _assert_conflicted_currency_rejected_by_live_guard(conflict, "ob-native", "CURRENCY_CROSS_BRANCH_CONFLICT")
+    assert app.orderbook_metadata_for_quote("ob-native")["currency_verified"] is False
+    app.orderbook_metadata_checked_at["ob-native"] -= timedelta(days=1)
+    actual = app.orderbook_metadata_for_quote("ob-native", {"currency": "USD"})
+    assert actual["currency_verified"] is True
+    assert actual["currency"] == "USD"
+
+
+def test_orderbook_currency_revalidates_stale_guide_and_demotes_on_loss(monkeypatch):
+    from avanza_mcp.market_data import currency_metadata_evidence
+    from avanza_mcp.tui.app import AvanzaTradingTui
+
+    app = AvanzaTradingTui()
+    client = _native_listing_client()
+    app.avanza = client
+    guide = {**client.book, "marketPlaceName": "NYSE", "currency": "EUR"}
+    monkeypatch.setattr("avanza_mcp.avanza_ext.avanza_private_get", lambda *a, **k: guide)
+    initial = app.orderbook_metadata_for_quote("ob-native")
+    assert currency_metadata_evidence(initial) == ("EUR", "MARKET_GUIDE_EXPLICIT_CURRENCY", True)
+    guide.clear()
+    app.orderbook_metadata_checked_at["ob-native"] -= timedelta(days=1)
+    refreshed = app.orderbook_metadata_for_quote("ob-native")
+    assert currency_metadata_evidence(refreshed) == ("USD", "AVANZA_ORDERBOOK_EXPLICIT_CURRENCY", True)
+    client.book.clear()
+    app.orderbook_metadata_checked_at["ob-native"] -= timedelta(days=1)
+    assert not currency_metadata_evidence(app.orderbook_metadata_for_quote("ob-native"))[2]
+
+
 def test_mcp_venue_state_resolves_cold_exact_book_metadata_and_rejects_conflict(monkeypatch):
     from datetime import timezone
 
@@ -5407,7 +5671,13 @@ def test_mcp_venue_orderbook_status_is_sanitized_diagnostic_only(
     assert diagnostic["used_for_readiness"] is False
     assert result["ready_for_regular_order"] is False
     assert "BROKER_SIDE_ELIGIBILITY_UNPROVEN" in result["blockers"]
-    assert "CALENDAR_EVIDENCE_MISSING" in result["blockers"]
+    if expected_identity == "CONFLICT":
+        assert result["broker_identity_conflict"] is True
+        assert result["symbol"] == result["market"] == ""
+        assert {"MARKET_UNVERIFIED", "SYMBOL_UNVERIFIED"} <= set(result["blockers"])
+    else:
+        assert (result["symbol"], result["market"]) == ("TEST", "NASDAQ")
+        assert "CALENDAR_EVIDENCE_MISSING" in result["blockers"]
     assert "HALT_EVIDENCE_MISSING" in result["blockers"]
     assert "buyable" not in diagnostic and "sellable" not in diagnostic
 
@@ -5525,7 +5795,7 @@ def test_mcp_venue_binds_official_calendar_listing_but_rss_no_match_stays_unknow
         assert (symbol, market) == ("CRWD", "NASDAQ")
         return {
             "calendar_evidence": {
-                "source_url": "https://www.nasdaqtrader.com/Trader.aspx?id=Calendar",
+                "source_url": "https://www.nasdaq.com/market-activity/stock-market-holiday-schedule",
                 "fetched_at": now.isoformat(),
                 "session_date": now.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
                 "session_kind": "FULL_SESSION",
@@ -6047,13 +6317,32 @@ def test_mcp_campaign_transition_rechecks_chronology_after_registry_write(monkey
 
 
 @pytest.fixture
-def position_lifecycle(monkeypatch):
+def campaign_clock(monkeypatch, request):
+    """One deterministic clock for fixture events, broker captures and registry writes."""
+    class Clock(datetime):
+        instant = datetime.fromisoformat(getattr(request, "param", "2026-12-11T12:00:00+00:00"))
+
+        @classmethod
+        def now(cls, tz=None):
+            # Distinct captures and fills must remain strictly ordered even in a frozen test.
+            cls.instant += timedelta(microseconds=1)
+            return cls.instant.astimezone(tz) if tz is not None else cls.instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(sys.modules[__name__], "datetime", Clock)
+    for module in ("core.bridge", "core.sessions", "core.snapshots", "position_strategy_registry", "stoploss_strategy_registry"):
+        monkeypatch.setattr(f"avanza_mcp.{module}.datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
+def position_lifecycle(monkeypatch, campaign_clock):
     """Two durable SELLs close a synthetic plan; the broker has no mutation API."""
+    from zoneinfo import ZoneInfo
     from avanza_mcp.tui.app import AvanzaTradingTui
 
+    stockholm = ZoneInfo("Europe/Stockholm")
     now = datetime.now(timezone.utc)
-    review = (now - timedelta(days=4)).isoformat()
-    day = (now - timedelta(days=2)).date().isoformat()
+    day = (now.astimezone(stockholm).date() - timedelta(days=2)).isoformat()
     position = {
         "account": {"id": "acc-1"}, "instrument": {"name": "Synthetic", "orderbook": {"id": "book"}},
         "volume": {"value": 10, "unit": "st"},
@@ -6070,6 +6359,7 @@ def position_lifecycle(monkeypatch):
     } for item in sells]
     broker = SimpleNamespace(
         positions=[position], stops=[], orders={"orders": [], "fundOrders": []}, tx={"transactions": raw},
+        timezone=stockholm,
     )
     broker.get_accounts_positions = lambda: {"withOrderbook": broker.positions, "withoutOrderbook": []}
     broker.get_all_stop_losses = lambda: broker.stops
@@ -6077,16 +6367,21 @@ def position_lifecycle(monkeypatch):
     broker.filter_overrides = {}
 
     def native_history(**query):
+        start, end = query["transactions_from"], query["transactions_to"] or datetime.now(stockholm).date()
+        # tradeDate is a broker calendar date, not the UTC day of the instant.
+        dated = [(date.fromisoformat((r.get("tradeDate") or r["date"])[:10]), r) for r in broker.tx["transactions"]]
+        matching = [r for trade_day, r in dated if start <= trade_day <= end]
         return {
-            "transactionsAfterFiltering": len(broker.tx["transactions"]), "firstTransactionDate": day,
+            "transactionsAfterFiltering": len(matching),
+            "firstTransactionDate": min((d.isoformat() for d, _ in dated), default=None),
             "transactionsFilter": {
                 "accountIds": None, "isin": None, "includeClosedAccounts": False, "includeCancelled": False,
                 "transactionTypes": ["UNKNOWN", "SELL", "BUY", "DIVIDEND", "WITHDRAW", "DEPOSIT"],
-                "dateRange": {"from": query["transactions_from"].isoformat(),
-                              "to": (query["transactions_to"] or date.today()).isoformat()},
+                "dateRange": {"from": start.isoformat(), "to": end.isoformat()},
                 **broker.filter_overrides,
             },
-            **broker.tx,
+            **broker.tx,  # Negative tests can explicitly contradict the filtered count.
+            "transactions": matching[:query["max_elements"]],
         }
 
     broker.get_transactions_details = native_history
@@ -6106,7 +6401,7 @@ def position_lifecycle(monkeypatch):
     register = "avanza_position_strategy_register_batch"
     app.mcp_write_enabled = True
     with monkeypatch.context() as dated_review:
-        dated_review.setattr("avanza_mcp.position_strategy_registry._utc_timestamp", lambda: review)
+        dated_review.setattr(campaign_clock, "instant", now - timedelta(days=4))
         app.execute_mcp_tool(register, {**scope, "items": [plan], "confirm": True})
     return app, broker, scope, plan, sells
 
@@ -6119,7 +6414,7 @@ def position_lifecycle(monkeypatch):
     ("stale_native_price", None), ("conflicting_shape", "singular ID/date"),
     ("overlapping_evidence", "every exact sale source"),
 ])
-def test_campaign_transition_split_sell_sources(position_lifecycle, monkeypatch, scenario, message):
+def test_campaign_transition_split_sell_sources(position_lifecycle, campaign_clock, monkeypatch, scenario, message):
     from copy import deepcopy
     from zoneinfo import ZoneInfo
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry, position_strategy_live_fingerprint
@@ -6133,16 +6428,12 @@ def test_campaign_transition_split_sell_sources(position_lifecycle, monkeypatch,
     broker.positions[0]["volume"]["value"] = 24
     broker.stops = [{"id": "slice", "status": "ACTIVE", "account": {"id": "acc-1"},
                      "orderbook": {"id": "book", "name": "Synthetic"}, "order": {"type": "SELL", "volume": 6}}]
-    app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
-        "stop_loss_id": "slice", "order_book_id": "book", "side": "SELL", "volume": 6,
-        "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Reviewed synthetic slice."}]})
-    class BaselineClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return prior_time.astimezone(tz)
-
     with monkeypatch.context() as dated:
-        dated.setattr("avanza_mcp.position_strategy_registry.datetime", BaselineClock)
+        if prior_time != now:
+            dated.setattr(campaign_clock, "instant", prior_time)
+        app.execute_mcp_tool("avanza_stoploss_strategy_register_batch", {**scope, "confirm": True, "items": [{
+            "stop_loss_id": "slice", "order_book_id": "book", "side": "SELL", "volume": 6,
+            "strategy_intent": "TACTICAL_HARVEST", "strategy_reason": "Reviewed synthetic slice."}]})
         app.execute_mcp_tool(register, {**scope, "confirm": True, "items": [{
             **plan, "holding": 24, "active_sell_volume": 6, "active_sell_count": 1,
             "protection_classification": "CALIBRATED_STOP_PROFIT_LADDER", "protection_target_antal": 6, "retained_core_antal": 18,
@@ -6238,7 +6529,7 @@ def test_campaign_transition_split_sell_sources(position_lifecycle, monkeypatch,
     assert registry.path.read_bytes() == before
     if scenario == "later_day":
         # A second otherwise valid group cannot reuse the six units of allowance.
-        next_time = datetime.now(timezone.utc).isoformat()
+        next_time = datetime.now(broker.timezone).isoformat()
         next_parts = []
         for i, row in enumerate(native):
             sid = f"subsequent-{i}"
@@ -6295,26 +6586,17 @@ def test_campaign_buy_refresh_rejects_nonunique_stockholm_clock(clock):
 @pytest.mark.parametrize("event", ["one_buy", "two_buys", "sell", "offsetting", "mismatch", "over_allowance", "truncated", "compact_date_sell",
                                    "anchor_buy", "anchor_multiple", "anchor_partial", "anchor_mixed", "anchor_sell",
                                    "anchor_timed_mix", "anchor_truncated", "anchor_plus_later"])
-def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, event, monkeypatch):
+def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, event, campaign_clock):
     from copy import deepcopy
     from zoneinfo import ZoneInfo
     from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
 
     app, broker, scope, plan, _ = position_lifecycle
-    clock = datetime
     stockholm = ZoneInfo("Europe/Stockholm")
+    review_at = campaign_clock.instant
     if event == "anchor_plus_later":
         # A broker-verified baseline on an earlier day, followed by a later review.
-        class ReviewClock(datetime):
-            instant = datetime.now(timezone.utc) - timedelta(days=2)
-
-            @classmethod
-            def now(cls, tz=None):
-                return cls.instant.astimezone(tz)
-
-        clock = ReviewClock
-        monkeypatch.setattr("avanza_mcp.position_strategy_registry.datetime", clock)
-        monkeypatch.setattr("avanza_mcp.core.bridge.datetime", clock)
+        campaign_clock.instant -= timedelta(days=2)
     registry = app.position_strategy_registry
     register = "avanza_position_strategy_register_batch"
     broker.positions[0]["volume"]["value"] = 5
@@ -6334,7 +6616,7 @@ def test_campaign_buy_refresh_keeps_original_sale_limits(position_lifecycle, eve
     app.execute_mcp_tool(baseline, {**req, "expected_fingerprint": token, "confirm": True})
     prior = registry.lookup("acc-1", "book")
     if event == "anchor_plus_later":
-        clock.instant = datetime.now(timezone.utc)
+        campaign_clock.instant = review_at
     broker.stops.pop()
     buy = deepcopy(broker.tx["transactions"][0])
     native_local_time = datetime.now(ZoneInfo("Europe/Stockholm")).replace(tzinfo=None).isoformat()
@@ -6639,22 +6921,17 @@ def test_mcp_reconcile_pending_withdraw_risk_cost(mixed_pending_case, intraday):
 
 
 @pytest.fixture
-def frozen_campaign_case(position_lifecycle, monkeypatch):
+def frozen_campaign_case(position_lifecycle, campaign_clock, monkeypatch):
     from copy import deepcopy
 
     app, broker, scope, plan, _ = position_lifecycle
-    now = datetime.now(timezone.utc)
-
-    class BaselineClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return (now - timedelta(days=3)).astimezone(tz)
+    now = datetime.now(broker.timezone)
 
     base = "avanza_position_campaign_baseline_register"
     approval = {**scope, "items": [{"orderbook_id": "book", "frozen_core_floor_pct": 0.5,
                                     "approval_source_id": "original-review"}]}
     with monkeypatch.context() as dated:
-        dated.setattr("avanza_mcp.position_strategy_registry.datetime", BaselineClock)
+        dated.setattr(campaign_clock, "instant", now.astimezone(timezone.utc) - timedelta(days=3))
         token = app.execute_mcp_tool(base, approval)["fingerprint"]
         app.execute_mcp_tool(base, {**approval, "confirm": True, "expected_fingerprint": token})
     prior = app.position_strategy_registry.lookup("acc-1", "book")
@@ -7058,9 +7335,55 @@ def test_mcp_reconcile_frozen_campaign_same_volume_stop_replacement(frozen_campa
 def _later_campaign_fill(broker, sid, qty):
     from copy import deepcopy
     row = deepcopy(broker.tx["transactions"][0])
-    row.update(transactionId=sid, type="SELL" if qty < 0 else "BUY", tradeDate=datetime.now(timezone.utc).isoformat())
+    row.update(transactionId=sid, type="SELL" if qty < 0 else "BUY", tradeDate=datetime.now(broker.timezone).isoformat())
     row["volume"]["value"], row["amount"]["value"] = qty, -10 * qty
     broker.tx["transactions"].append(row)
+
+
+@pytest.mark.parametrize(("campaign_clock", "broker_day"), [
+    ("2026-02-11T22:59:00+00:00", date(2026, 2, 11)),
+    ("2026-02-11T23:01:00+00:00", date(2026, 2, 12)),
+    ("2026-07-14T21:59:00+00:00", date(2026, 7, 14)),
+    ("2026-07-14T22:01:00+00:00", date(2026, 7, 15)),
+], indirect=["campaign_clock"], ids=["CET-before", "CET-after", "CEST-before", "CEST-after"])
+def test_campaign_replay_uses_inclusive_stockholm_window(frozen_campaign_case, broker_day):
+    app, broker, args, prior = frozen_campaign_case
+    start = broker_day - timedelta(days=3)
+    _later_campaign_fill(broker, "on-baseline-day", 1)
+    baseline = datetime.fromisoformat(prior["campaign"]["baseline_at"]).astimezone(broker.timezone)
+    broker.tx["transactions"][-1]["tradeDate"] = (baseline + timedelta(seconds=1)).isoformat()
+    _later_campaign_fill(broker, "on-current-day", 1)
+    broker.positions[0]["volume"]["value"] += 2
+    for extra_day in (start - timedelta(days=1), broker_day + timedelta(days=1)):
+        broker.tx["transactions"].append({
+            **broker.tx["transactions"][0], "transactionId": f"outside-{extra_day}", "tradeDate": extra_day.isoformat(),
+        })
+    ids = ["on-baseline-day", *args["execution_ids"], "on-current-day"]
+    result = app.execute_mcp_tool("avanza_position_strategy_reconcile_campaign", {**args, "execution_ids": ids})
+    proof = result["verified_proof"]
+    assert proof["native_chronology"]["date_range"] == {"from": start.isoformat(), "to": broker_day.isoformat()}
+    assert [row["transaction_id"] for row in proof["fills"]] == ids
+    assert date.fromisoformat(proof["fills"][-1]["executed_at"][:10]) == broker_day
+
+
+def test_campaign_replay_rejects_broker_row_outside_acknowledged_window(frozen_campaign_case):
+    app, broker, args, _ = frozen_campaign_case
+    original = broker.get_transactions_details
+
+    def misfiltered_history(**query):
+        response = original(**query)
+        stale_day = query["transactions_from"] - timedelta(days=1)
+        response["transactions"].append({
+            **response["transactions"][0], "transactionId": "unexpected-old-fill", "tradeDate": stale_day.isoformat(),
+        })
+        response["transactionsAfterFiltering"] += 1  # Count agrees; the row still violates the echoed filter.
+        return response
+
+    broker.get_transactions_details = misfiltered_history
+    before = app.position_strategy_registry.path.read_bytes()
+    with pytest.raises(ValueError, match="execution outside the complete native window"):
+        app.execute_mcp_tool("avanza_position_strategy_reconcile_campaign", args)
+    assert app.position_strategy_registry.path.read_bytes() == before
 
 
 @pytest.mark.parametrize(("status", "conflict"), [("ERROR", "currency"), ("FAILED", "validity")])
@@ -7089,6 +7412,7 @@ def test_campaign_audit_reports_malformed_failed_stop(frozen_campaign_case, posi
     assert not audit["complete"] and not audit["governance_complete"]
 
 
+@pytest.mark.parametrize("campaign_clock", ["2026-12-11T23:51:00+00:00"], indirect=True)
 @pytest.mark.parametrize("event", ["skipped_pair", "preserve_stops", "validity_alias", "currency_alias", "cash_reuse"])
 def test_campaign_reconciliation_ordinary_review_continuity(frozen_campaign_case, position_lifecycle, event):
     app, broker, args, _ = frozen_campaign_case
@@ -7215,6 +7539,7 @@ def test_campaign_reconciliation_metadata_review_does_not_skip_round_trip(frozen
     assert [s["source_antal"] for s in second["position_strategy"]["campaign_history"]] == [3, 1]
 
 
+@pytest.mark.parametrize("campaign_clock", ["2026-12-11T23:51:00+00:00"], indirect=True)
 @pytest.mark.parametrize("case", ["unchanged", "currency", "validity"])
 def test_campaign_sell_transition_preserves_surviving_terms(frozen_campaign_case, position_lifecycle, case):
     from avanza_mcp.position_strategy_registry import position_strategy_live_fingerprint
@@ -7366,6 +7691,22 @@ def test_campaign_reconciliation_legacy_open_buy_migration(frozen_campaign_case,
     if case == "native_share_volume":
         assert receipt["current_orders"][0]["currency"] == "SEK"
     assert saved["protection_classification"] == "REPAIR_REQUIRED"
+    if case == "valid":
+        def audit():
+            return app.execute_mcp_tool("avanza_position_strategy_audit", {**scope, "orderbook_ids": ["book"]})["position_strategy"]
+
+        unchanged = audit()
+        assert unchanged["positions"][0]["position_strategy_status"] == "RECORDED"
+        assert unchanged["positions"][0]["position_strategy_mismatches"] == []
+        assert unchanged["open_order_drift_count"] == 0
+        for field, replacement in (("orderId", "replacement-buy"), ("price", 42),
+                                   ("validUntil", (date.fromisoformat(order["validUntil"]) + timedelta(days=1)).isoformat())):
+            broker.orders["orders"] = [{**order, field: replacement}]
+            changed = audit()
+            assert changed["positions"][0]["position_strategy_status"] == "STALE_MISMATCH", field
+            assert changed["positions"][0]["position_strategy_mismatches"] == ["open_order_rows"], field
+            assert changed["open_order_drift_count"] == 1, field
+        assert app.position_strategy_registry.lookup("acc-1", "book") == saved
 
 
 @pytest.mark.parametrize("when", ["before_sale", "after_sale_before_record", "after_record"])

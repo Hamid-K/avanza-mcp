@@ -1533,7 +1533,7 @@ MCP_TOOLS = [
                 **MCP_COMPACT_FILTER_PROPERTIES,
                 "account_id": {"type": "string"},
                 "orderbook_id": {"type": ["string", "integer"]},
-                "include_raw": {"type": "boolean", "default": True},
+                "include_raw": {"type": "boolean", "default": False},
             },
             "required": ["account_id", "orderbook_id"],
             "additionalProperties": False,
@@ -1581,6 +1581,7 @@ MCP_TOOLS = [
         "name": "avanza_venue_state",
         "description": (
             "Read-only exact-account U.S. venue evidence for one orderbook. "
+            "Exact broker listing fields identify the exchange, not account or side eligibility. "
             "Fetches bounded official 2026 calendar, exact listing-directory, "
             "and Nasdaq initiated-today halt RSS diagnostics separately from "
             "authenticated broker instrument status. RSS no-match cannot "

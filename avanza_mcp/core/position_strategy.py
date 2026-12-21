@@ -12,6 +12,7 @@ from avanza_mcp import config
 from avanza_mcp.native_identity import native_account_id, native_book_id, native_id
 from avanza_mcp.position_strategy_registry import PositionStrategyRegistry
 from avanza_mcp.records import stop_loss_mcp_dict
+from avanza_mcp.rendering import open_order_remaining_volume
 from avanza_mcp.stoploss_strategy_registry import StopLossStrategyRegistry, stoploss_strategy_fingerprint
 from avanza_mcp.utils import nested_value
 
@@ -278,8 +279,11 @@ class CorePositionStrategyMixin:
             if stop:
                 if str(row.get("status") or "").upper() != "ACTIVE" or row.get("error") or row.get("errors"):
                     raise ValueError("Failed or unresolved native stop status.")
-            elif _native_order_status(row) not in _WORKING_ORDER_STATUSES:
-                raise ValueError("Failed or unresolved native order status.")
+            else:
+                status = _native_order_status(row)
+                partial = bucket in _REGULAR_BUCKETS and status in {"PARTIAL", "PARTIALLY_FILLED"}
+                if not partial and status not in _WORKING_ORDER_STATUSES:
+                    raise ValueError("Failed or unresolved native order status.")
             if bucket in _FUND_BUCKETS:
                 if book in books:
                     raise ValueError("A fund order remains for the reviewed book.")
@@ -299,7 +303,9 @@ class CorePositionStrategyMixin:
                 return
             if native_terms is not None:
                 native_terms.append(evidence_digest([bucket, row]))
-            volume = native_quantity(nested_value(row, "order", "volume") if stop else row.get("volume"))
+            volume = native_quantity(nested_value(row, "order", "volume")) if stop else open_order_remaining_volume(row)
+            if volume is None:
+                raise ValueError("Regular order needs unambiguous remaining volume in native share units.")
             if volume <= 0 or stop and row.get("volume") is not None and native_quantity(row["volume"]) != volume:
                 raise ValueError("Unresolved or contradictory native stop/order Antal.")
             key = f"{'active' if stop else 'open'}_{sides.pop().lower()}"

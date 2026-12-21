@@ -5,7 +5,8 @@ This project is intentionally small and explicit.
 ## Surfaces
 
 - `avanza_cli.py` is the single user-facing entry point: a thin shim over the `avanza_mcp` package. It provides scriptable console subcommands, the Textual terminal UI via `python avanza_cli.py tui`, and the Web UI via `python avanza_cli.py web` (the two UIs are mutually exclusive per checkout, enforced by `.avanza_ui.lock`).
-- `python avanza_cli.py mcp` is a provider-neutral stdio MCP proxy. It does not authenticate to Avanza itself; it forwards MCP tool calls to the localhost bridge started by the authenticated TUI or Web UI. Codex, Claude Code, and Gemini CLI use this same process and tool catalog.
+- `python avanza_cli.py mcp` is a provider-neutral stdio MCP proxy. It forwards calls to the authenticated UI's localhost bridge. `--review-only` restricts the catalog and checks requests without creating a separate login.
+- `python avanza_cli.py review` is an offline report command. It consumes pinned evidence and can produce a private handoff for fresh validation through MCP. It cannot refresh broker data or authorize a trade.
 
 ## Package layout
 
@@ -26,6 +27,7 @@ The implementation lives in the `avanza_mcp` package:
 - `rendering.py`, `records.py`, `market_data.py`, `paper.py`, `avanza_ext.py` — row builders and previews, payload normalization, quote/metadata/performance helpers, the paper-trading engine, private-API pokes and fee estimation
 - `external/` — outbound integrations: generic HTTP (`http.py`), TradingView session and data (`tradingview_session.py`, `tradingview_data.py`), Zacks, and SEC/FRED/FMP/Polygon feeds (`feeds.py`)
 - `mcp/` — the MCP tool catalog (`catalog.py`), the localhost HTTP bridge and session storage (`server.py`), and the stdio proxy (`proxy.py`)
+- `core/portfolio_review.py` and `review_*.py` — fresh scoped capture, comparison, registry checks, policy and lifecycle validation, packet assembly and local reports. See the [review workflow](mcp-performance.md#deterministic-review-workflow) for the online/offline boundary.
 - `tui/` — layout widgets plus the trading app (`app.py`), split across mixins: MCP snapshots, MCP bridge/dispatch, login, tenant sessions, trading actions, and data refresh
 - `cli.py` — subcommands, argument parser, and `main()`
 
@@ -84,11 +86,11 @@ Credentials are entered at runtime. Password and TOTP fields are masked and must
 
 ## Trading Safety
 
-The [strategy-review contract](strategy-governance.md) is adopted in agent
-instructions, not a new kernel feature. Its four-axis economic state, campaign
-floors, typed continuation, semantic freshness and lifecycle requirements have
-an explicit implementation backlog. Current structural audits remain required
-but must not be presented as enforcing these additional policy checks.
+The [strategy-review contract](strategy-governance.md) includes both
+implemented checks and policy obligations. Campaign audits compare held
+and projected inventory with the frozen floor and check cumulative gross
+sales. Structural checks alone cannot prove economic restoration, a current
+investment decision or a complete order history.
 
 Position-protection contract revision
 `2026-09-12.position-protection-v2` adds closed, expiring no-stop decision
@@ -116,6 +118,17 @@ Read operations may run after login. Mutating operations must remain explicit:
 Future order placement features should follow the same pattern.
 
 ### MCP Authorization Boundary
+
+The status and snapshot contracts expose the effective mode as
+`paper_trading_enabled` and capability as `paper_supported`. Neither signals
+an authorized account. Normalized orders are account-scoped; the original
+provider envelope is available only as an explicit diagnostic. A failed
+read must not turn a prior working order into evidence of an empty book.
+
+The UI order cache belongs to one tenant and account. A failed background
+read invalidates the affected view without replacing another tenant's rows.
+Local paper orders and stops are separate from live orders. Direct CLI
+orders do not use the UI's paper ledger.
 
 The kernel owns account-scoped live grants shared by the TUI, Web UI and MCP
 dispatcher. Selected-account enable/disable changes only the target pair.

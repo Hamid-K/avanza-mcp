@@ -14,14 +14,15 @@ from avanza import Avanza
 
 from avanza_mcp.config import AUTH_ERROR_LOG_THROTTLE_SECONDS, SESSION_ACCENT_COLORS
 from avanza_mcp.models import AccountDataSnapshot, AvanzaTenantSession
-from avanza_mcp.records import open_order_matches_filters, stop_loss_account_id, stop_loss_matches_filters
+from avanza_mcp.records import stop_loss_account_id, stop_loss_matches_filters
 from avanza_mcp.rendering import (
     account_display_name,
     account_id_for_item,
     account_rows_from_overview,
     default_account,
+    fund_order_items,
     open_order_account_id,
-    open_order_items,
+    validated_open_order_items,
 )
 from avanza_mcp.utils import http_status_code_from_exception, is_unauthorized_http_error
 
@@ -109,7 +110,6 @@ class CoreSessionsMixin:
         *,
         portfolio_data: dict[str, Any] | None = None,
         stoploss_items: list[dict[str, Any]] | None = None,
-        open_orders: list[dict[str, Any]] | None = None,
         refreshed_at: datetime | None = None,
     ) -> AccountDataSnapshot:
         token = str(account_id or "").strip()
@@ -127,12 +127,6 @@ class CoreSessionsMixin:
             ]
             snapshot.stoploss_refreshed_at = now
             snapshot.orders_refreshed_at = now
-        if open_orders is not None:
-            snapshot.open_order_items = [
-                item for item in open_orders if open_order_matches_filters(item, account_id=token)
-            ]
-            snapshot.open_orders_refreshed_at = now
-            snapshot.orders_refreshed_at = now
         snapshot.refreshed_at = now
         snapshot.auth_valid = True
         snapshot.auth_error = ""
@@ -145,9 +139,10 @@ class CoreSessionsMixin:
         portfolio_data: dict[str, Any] | None,
         stoplosses: Any,
         orders: Any,
+        source: Any = None,
     ) -> None:
         context = self.tenant_sessions.get(str(session_id or "").strip())
-        if context is None:
+        if context is None or (source is not None and context.avanza is not source):
             return
         if isinstance(overview, dict):
             accounts = account_rows_from_overview(overview)
@@ -162,18 +157,27 @@ class CoreSessionsMixin:
                     self.accounts = list(context.accounts)
                     self.selected_account_id = context.selected_account_id
         stoploss_items = [item for item in stoplosses if isinstance(item, dict)] if isinstance(stoplosses, list) else []
-        open_orders = [item for item in open_order_items(orders) if isinstance(item, dict)]
+        try:
+            open_orders = validated_open_order_items(orders)
+        except RuntimeError as exc:
+            self.debug_log(f"Open-order read unavailable: {exc}")
+            open_orders = None
         refreshed_at = datetime.now(timezone.utc)
-        account_ids = self.account_ids_for_payload(context, portfolio_data, stoploss_items, open_orders)
+        account_ids = self.account_ids_for_payload(context, portfolio_data, stoploss_items, open_orders or [])
+        if open_orders is None:
+            context.invalidate_open_orders()
         for account_id in account_ids:
-            self.update_tenant_account_snapshot(
+            snapshot = self.update_tenant_account_snapshot(
                 context,
                 account_id,
                 portfolio_data=portfolio_data if isinstance(portfolio_data, dict) else None,
                 stoploss_items=stoploss_items,
-                open_orders=open_orders,
                 refreshed_at=refreshed_at,
             )
+            if open_orders is not None:
+                snapshot.record_open_orders(orders, [
+                    row for row in open_orders if open_order_account_id(row) == account_id
+                ], refreshed_at)
         selected = str(context.selected_account_id or "").strip()
         if selected:
             snapshot = context.account_snapshots.get(selected)
@@ -182,12 +186,33 @@ class CoreSessionsMixin:
                     context.latest_portfolio_data = snapshot.portfolio_data
                 context.latest_stoploss_items = list(snapshot.stoploss_items)
                 context.latest_open_order_items = list(snapshot.open_order_items)
+        if isinstance(orders, Exception) and is_unauthorized_http_error(orders):
+            if self.mark_tenant_session_auth_expired_if_confirmed(context.session_id, orders):
+                return
         context.auth_valid = True
         context.auth_error = ""
         self.live_refresh_auth_blocked_sessions.discard(context.session_id)
         self.live_refresh_auth_last_notice_at.pop(context.session_id, None)
         self.refresh_session_select_options()
         self.update_session_auth_badge()
+
+    def selected_order_view(self) -> dict[str, Any]:
+        """Cache-only view. A failed/never-read source has no actionable display rows."""
+        context = self.active_tenant_session()
+        account_id = self.selected_account_id
+        snapshot = context.account_snapshots.get(account_id) if context and account_id else None
+        available = bool(context and context.auth_valid and snapshot and snapshot.open_orders_refreshed_at
+                         and snapshot.open_orders_payload is not None)
+        last_success = snapshot.open_orders_last_success_at if snapshot else None
+        funds = fund_order_items(snapshot.open_orders_payload, account_id=account_id) if available else None
+        return {
+            "account_id": account_id, "tenant_session_id": self.active_session_id,
+            "available": available, "last_success_at": last_success.isoformat() if last_success else None,
+            "items": ([row for row in snapshot.open_order_items if open_order_account_id(row) == account_id]
+                      if available else None),
+            "fund_orders_available": funds is not None, "fund_orders": funds,
+            "fund_order_count": len(funds) if funds is not None else None,
+        }
 
     def update_active_selected_account_snapshot(self, context: AvanzaTenantSession) -> None:
         selected = str(context.selected_account_id or "").strip()
@@ -197,8 +222,6 @@ class CoreSessionsMixin:
             context,
             selected,
             portfolio_data=context.latest_portfolio_data if isinstance(context.latest_portfolio_data, dict) else None,
-            stoploss_items=list(context.latest_stoploss_items),
-            open_orders=list(context.latest_open_order_items),
         )
         if not isinstance(snapshot.portfolio_data, dict) and isinstance(context.latest_portfolio_data, dict):
             snapshot.portfolio_data = context.latest_portfolio_data
@@ -211,7 +234,10 @@ class CoreSessionsMixin:
         context.selected_account_id = self.selected_account_id
         context.latest_portfolio_data = self.latest_portfolio_data
         context.latest_stoploss_items = list(self.latest_stoploss_items)
-        context.latest_open_order_items = list(self.latest_open_order_items)
+        # A context switch is not a broker read. Never copy a different
+        # account's display rows into this account or renew their freshness.
+        snapshot = context.account_snapshots.get(str(self.selected_account_id or ""))
+        context.latest_open_order_items = list(snapshot.open_order_items) if snapshot else []
         context.holding_volumes_by_order_book = dict(self.holding_volumes_by_order_book)
         context.holding_labels_by_order_book = dict(self.holding_labels_by_order_book)
         context.order_search_labels_by_order_book = dict(self.order_search_labels_by_order_book)
@@ -230,7 +256,7 @@ class CoreSessionsMixin:
         )
         self.latest_stoploss_items = list(snapshot.stoploss_items if snapshot is not None else context.latest_stoploss_items)
         self.latest_open_order_items = list(
-            snapshot.open_order_items if snapshot is not None else context.latest_open_order_items
+            snapshot.open_order_items if snapshot is not None else []
         )
         self.holding_volumes_by_order_book = dict(context.holding_volumes_by_order_book)
         self.holding_labels_by_order_book = dict(context.holding_labels_by_order_book)
@@ -286,7 +312,6 @@ class CoreSessionsMixin:
             selected_account_id=str(default_account(accounts).get("id", "")) if default_account(accounts) else None,
             latest_portfolio_data=portfolio if isinstance(portfolio, dict) else None,
             latest_stoploss_items=[item for item in stoplosses if isinstance(item, dict)] if isinstance(stoplosses, list) else [],
-            latest_open_order_items=[item for item in open_order_items(orders) if isinstance(item, dict)],
         )
         self.tenant_sessions[session_id] = context
         self.revoke_session_live_authorizations(session_id)

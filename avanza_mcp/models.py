@@ -19,8 +19,20 @@ class AccountDataSnapshot:
     orders_refreshed_at: datetime | None = None
     stoploss_refreshed_at: datetime | None = None
     open_orders_refreshed_at: datetime | None = None
+    open_orders_last_success_at: datetime | None = None
     auth_valid: bool = True
     auth_error: str = ""
+
+    def record_open_orders(self, payload: Any, items: list[dict[str, Any]], read_at: datetime) -> None:
+        self.open_orders_payload = payload
+        self.open_order_items = items
+        self.open_orders_last_success_at = self.open_orders_refreshed_at = read_at
+        self.orders_refreshed_at = self.refreshed_at = read_at
+
+    def invalidate_open_orders(self) -> None:
+        self.open_orders_refreshed_at = None
+        self.open_orders_payload = None
+        self.open_order_items = []
 
 
 @dataclass
@@ -40,3 +52,8 @@ class AvanzaTenantSession:
     order_search_labels_by_order_book: dict[str, str] = field(default_factory=dict)
     auth_valid: bool = True
     auth_error: str = ""
+
+    def invalidate_open_orders(self) -> None:
+        for snapshot in self.account_snapshots.values():
+            snapshot.invalidate_open_orders()
+        self.latest_open_order_items = []

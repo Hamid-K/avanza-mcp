@@ -27,7 +27,7 @@ def parse_active_rows(text: str) -> tuple[str, list[dict[str, Any]]]:
     start = text.index("## Active Schedule")
     end = text.index("## Completed Archive")
     active = text[start:end]
-    last_updated_match = re.search(r"Last updated:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2} CEST)", text)
+    last_updated_match = re.search(r"^Last updated:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2} CES?T)\b", text, re.MULTILINE)
     last_updated = last_updated_match.group(1) if last_updated_match else "UNSPECIFIED"
     rows: list[dict[str, Any]] = []
     for line in active.splitlines():

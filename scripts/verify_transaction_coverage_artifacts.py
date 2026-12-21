@@ -1,155 +1,178 @@
 #!/usr/bin/env python3
-"""Verify transaction coverage is exact in scope and fail-closed when stale."""
+"""Verify historical transaction coverage and reject stale or unsubstantiated live claims."""
 
 from __future__ import annotations
 
 import argparse
-import json
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+
+if __package__:
+    from . import build_transaction_coverage_audit as tx
+else:
+    import build_transaction_coverage_audit as tx
+
+DEFAULT_AUDIT = tx.OUTPUT
+_READ_CONFIGURED_SOURCE = object()
 
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_AUDIT = ROOT / "output" / "PORTFOLIO_TRANSACTION_COVERAGE_AUDIT_20260806.json"
-EXPECTED_SCOPE = [
-    {"tenant_session_id": "personal", "account_id": "5227886"},
-    {"tenant_session_id": "darkcell", "account_id": "7616265"},
-]
-EXPECTED_ACCOUNT_ROWS = {
-    ("personal", "5227886"): 43,
-    ("darkcell", "7616265"): 64,
-}
-EXPECTED_EXITS = {
-    ("personal", "5227886", "PLTR"): 18,
-    ("darkcell", "7616265", "PLTR"): 26,
-    ("darkcell", "7616265", "W"): 34,
-    ("darkcell", "7616265", "SHOP"): 8,
-    ("darkcell", "7616265", "NEM"): 26,
-}
+def same_evidence(actual, expected) -> bool:
+    """JSON structural equality, without treating false/true as integer counts."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(same_evidence(actual[k], v) for k, v in expected.items())
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(same_evidence(a, b) for a, b in zip(actual, expected))
+    return actual == expected
 
 
-def _read(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+def validate(payload: dict, *, clean: dict | None = None, history: dict | None = None, t1: dict | None = None,
+             live_overlay=_READ_CONFIGURED_SOURCE, scope: tx.GovernanceScope | None = None, as_of: str | None = None,
+             require_current: bool = False) -> list[str]:
+    scope = scope or tx.get_governance_scope()
+    labels = tx.scope_labels(scope)
+    expected_scope = list(labels.values())
+    recent = tx.obj(payload.get("recent_transaction_evidence"))
+    has_overlay = recent.get("source_artifact") == f"output/{tx.LIVE_OVERLAY.name}"
+    try:
+        clean = tx.read_json(tx.CLEAN) if clean is None else clean
+        history = tx.read_json(tx.HISTORY) if history is None else history
+        t1 = tx.read_json(tx.T1) if t1 is None else t1
+        if has_overlay and live_overlay is _READ_CONFIGURED_SOURCE:
+            live_overlay = tx.read_json(tx.LIVE_OVERLAY)
+        if has_overlay and not isinstance(live_overlay, dict):
+            return ["referenced live transaction evidence unavailable"]
+    except (OSError, ValueError) as exc:
+        return [f"transaction reference evidence unavailable: {exc}"]
+    inventories, exits, errors = tx.references(clean, t1, scope)
+    validation, freshness = tx.obj(payload.get("validation")), tx.obj(payload.get("freshness"))
+    current = payload.get("status") == tx.LIVE
+    if require_current and not current:
+        errors.append("historical transaction evidence cannot clear the current refresh gate")
+    if payload.get("artifact") != "PORTFOLIO_TRANSACTION_COVERAGE_AUDIT" or payload.get("status") not in (tx.LIVE, tx.HISTORICAL):
+        errors.append("unrecognized transaction coverage artifact or incomplete source reconciliation")
+    if payload.get("scope") != expected_scope or validation.get("exact_account_scope") != expected_scope:
+        errors.append("transaction coverage does not match exact configured scope")
+    if any(tx.obj(payload.get("authority")).get(k) is not False for k in tx.AUTHORITY_FIELDS):
+        errors.append("transaction coverage requires unambiguous read-only authority")
+    if (freshness.get("current_live_verified") is not current
+            or freshness.get("requires_new_scoped_live_refresh_before_action") is not (not current)
+            or validation.get("requires_new_scoped_live_refresh_before_action") is not (not current)):
+        errors.append("transaction refresh gate does not match status")
 
+    at = tx.instant(as_of) if as_of is not None else datetime.now(tx.ZONE)
+    generated = tx.instant(payload.get("generated_at"))
+    history_stamp = tx.instant(history.get("generated_at"))
+    stamped = tx.instant(t1.get("as_of"))
+    if not at or not generated or not history_stamp or not stamped or not history_stamp <= stamped <= generated <= at:
+        errors.append("transaction audit generation or history timestamp missing or future")
+    period = tx.period_dates(history.get("source_period"))
+    if (not period or not history_stamp or period[1] > history_stamp.date()
+            or freshness.get("historical_period") != history.get("source_period")
+            or history.get("source_period") != tx.obj(clean.get("historical_transaction_reconciliation")).get("period")
+            or freshness.get("historical_summary_as_of") != history.get("generated_at")):
+        errors.append("historical window or as-of does not match the source")
 
-def validate(payload: dict[str, Any]) -> list[str]:
-    errors: list[str] = []
-    if payload.get("artifact") != "PORTFOLIO_TRANSACTION_COVERAGE_AUDIT":
-        errors.append("transaction coverage artifact id is missing")
-    if payload.get("scope") != EXPECTED_SCOPE:
-        errors.append("transaction coverage scope is not exactly personal/5227886 plus darkcell/7616265")
-    authority = payload.get("authority", {})
-    for field in ("broker_mutation", "registry_mutation", "paper_mutation", "trade_authority"):
-        if authority.get(field) is not False:
-            errors.append(f"transaction coverage authority {field} must remain false")
-    if payload.get("status") not in {
-        "HISTORICAL_SUMMARY_RECONCILED_RECENT_LIVE_READBACK_REQUIRED",
-        "LIVE_SCOPED_REFRESH_RAW_SOURCE_GAP",
-    }:
-        errors.append("transaction coverage status is not a recognized fail-closed state")
+    summaries = tx.obj(payload.get("historical_account_summary"))
+    accounts = tx.obj(history.get("accounts"))
+    historical_rows = tx.objects(payload.get("historical_account_position_rows"))
+    if set(accounts) != set(labels) or set(summaries) != set(labels) or len(historical_rows) != sum(map(len, inventories.values())):
+        errors.append("historical transaction account or position coverage mismatch")
+    expected_counts = {label: len(books) for label, books in inventories.items()}
+    for label, s in labels.items():
+        account, summary = tx.obj(accounts.get(label)), tx.obj(summaries.get(label))
+        source_rows = tx.objects(account.get("rows"))
+        rows = [r for r in historical_rows if tx.pair(r) == tx.pair(s) and r.get("account_label") == label]
+        if (tx.pair(summary) != tx.pair(s) or tx.contradicts(account, s) or not tx.count(account.get("current_position_rows"))
+                or account["current_position_rows"] != expected_counts[label]
+                or not same_evidence(summary.get("current_position_rows"), expected_counts[label])
+                or not same_evidence(summary.get("position_rows_with_transaction_summary"), expected_counts[label])
+                or any(not same_evidence(summary.get(k), account.get(k)) for k in account.keys() - {"rows"})
+                or len(rows) != expected_counts[label] or len(source_rows) != expected_counts[label]):
+            errors.append(f"historical {label} source count mismatch")
+        by_book = {r["orderbook_id"]: r for r in source_rows if isinstance(r.get("orderbook_id"), str)}
+        seen = set()
+        for row in rows:
+            book = row.get("orderbook_id")
+            if not isinstance(book, str) or book in seen or book not in inventories[label] or book not in by_book:
+                errors.append(f"duplicate, unknown or missing historical book for {label}")
+                continue
+            seen.add(book)
+            if (row.get("instrument") != inventories[label][book] or by_book[book].get("account") != label
+                    or tx.contradicts(by_book[book], s)
+                    or not row.get("raw") or not row.get("exact_text_dedup_floor")
+                    or any(not same_evidence(row.get(k), by_book[book].get(k)) for k in
+                           ("instrument", "raw", "exact_text_dedup_floor", "duplicate_rows_removed"))):
+                errors.append(f"historical {label} transaction row does not match dated source")
+    total = sum(expected_counts.values())
+    if (not same_evidence(tx.obj(history.get("validation")).get("account_position_rows"), total)
+            or not same_evidence(tx.obj(clean.get("validation")).get("history_account_position_rows_reconciled"), total)
+            or not same_evidence(validation.get("historical_account_rows"), expected_counts)
+            or any(not same_evidence(validation.get(k), total) for k in
+                   ("historical_account_position_rows", "historical_expected_account_position_rows"))
+            or not same_evidence(validation.get("history_unmatched_rows"), 0)
+            or not same_evidence(tx.obj(clean.get("validation")).get("history_unmatched_rows"), 0)):
+        errors.append("historical coverage validation does not reconcile to the source")
+    historical_source = tx.obj(payload.get("historical_source"))
+    if (historical_source.get("raw_values_retained") is not True
+            or tx.obj(clean.get("historical_transaction_reconciliation")).get("raw_values_retained") is not True
+            or not historical_source.get("identity_caveat")
+            or historical_source["identity_caveat"] != (history.get("identity_caveat")
+                or tx.obj(clean.get("historical_transaction_reconciliation")).get("identity_caveat"))
+            or historical_source.get("raw_rows_available") is not False or validation.get("source_raw_rows_available") is not False):
+        errors.append("historical raw-source gap, retained values or transaction identity caveat missing")
 
-    freshness = payload.get("freshness", {})
-    current_live = payload.get("status") == "LIVE_SCOPED_REFRESH_RAW_SOURCE_GAP"
-    if freshness.get("current_live_verified") is not current_live:
-        errors.append("transaction freshness does not match its status")
-    if freshness.get("requires_new_scoped_live_refresh_before_action") is not (not current_live):
-        errors.append("transaction refresh gate does not match its status")
-
-    summary = payload.get("historical_account_summary", {})
-    for label, scope in (("Personal", EXPECTED_SCOPE[0]), ("DarkCell", EXPECTED_SCOPE[1])):
-        row = summary.get(label, {})
-        if row.get("tenant_session_id") != scope["tenant_session_id"] or row.get("account_id") != scope["account_id"]:
-            errors.append(f"historical {label} summary lacks exact tenant/account scope")
-        expected = EXPECTED_ACCOUNT_ROWS[(scope["tenant_session_id"], scope["account_id"])]
-        if row.get("current_position_rows") != expected:
-            errors.append(f"historical {label} current-position count is not {expected}")
-        if row.get("position_rows_with_transaction_summary") != expected:
-            errors.append(f"historical {label} transaction-summary coverage is not {expected}")
-
-    scoped_rows = payload.get("historical_account_position_rows", [])
-    if len(scoped_rows) != 107:
-        errors.append("historical transaction summary must cover exactly 107 account-position rows")
-    counts: dict[tuple[str, str], int] = {}
-    for row in scoped_rows:
-        key = (str(row.get("tenant_session_id")), str(row.get("account_id")))
-        counts[key] = counts.get(key, 0) + 1
-        for field in ("instrument", "orderbook_id", "raw", "exact_text_dedup_floor"):
-            if row.get(field) in (None, ""):
-                errors.append(f"historical transaction row missing {field}")
-    if counts != EXPECTED_ACCOUNT_ROWS:
-        errors.append(f"historical transaction scope counts are not {EXPECTED_ACCOUNT_ROWS}: {counts}")
-
-    historical_source = payload.get("historical_source", {})
-    if not historical_source.get("raw_values_retained"):
-        errors.append("historical raw and conservative values are not both retained")
-    if not historical_source.get("identity_caveat"):
-        errors.append("transaction identity caveat is missing")
-    if historical_source.get("raw_rows_available") is not False:
-        errors.append("current audit must explicitly record that raw source availability is unverified")
-
-    exits = payload.get("recent_transaction_evidence", {}).get("manual_exit_rows", [])
-    actual_exits = {
-        (row.get("tenant_session_id"), row.get("account_id"), row.get("ticker")): row.get("quantity")
-        for row in exits
-        if row.get("parse_status") != "UNPARSED"
-    }
-    if actual_exits != EXPECTED_EXITS:
-        errors.append(f"manual-exit coverage mismatch: {actual_exits}")
-    if len(exits) != 5:
-        errors.append("recent manual-exit overlay must contain exactly five parsed rows")
-
-    same_day = payload.get("same_day_buy_fill_review", {})
-    if current_live:
-        if same_day.get("status") != "PROVEN_SCOPED_RECONCILIATION":
-            errors.append("current same-day BUY-fill review must be proven from scoped reads")
-        rows = same_day.get("same_day_buy_fill_rows")
-        if not isinstance(rows, list) or len(rows) != 5:
-            errors.append("current same-day BUY-fill review must cover five manual exits")
-        elif any(row.get("same_day_related_buy_rows") != 0 for row in rows):
-            errors.append("current same-day BUY-fill review contains a related BUY")
-        if same_day.get("requires_new_scoped_live_transaction_read") is not False:
-            errors.append("current same-day BUY-fill review must not retain a refresh gate")
-    else:
-        if same_day.get("status") != "NOT_PROVABLE_FROM_STAMPED_SUMMARY":
-            errors.append("same-day BUY-fill review must remain explicitly unproven")
-        if same_day.get("same_day_buy_fill_rows") is not None:
-            errors.append("same-day BUY-fill rows must not be invented from a summary artifact")
-        if same_day.get("requires_new_scoped_live_transaction_read") is not True:
-            errors.append("same-day BUY-fill review must require a new scoped transaction read")
-
-    validation = payload.get("validation", {})
-    if validation.get("historical_account_position_rows") != 107:
-        errors.append("validation does not report 107 historical account-position rows")
-    if validation.get("history_unmatched_rows") != 0:
-        errors.append("historical unmatched-row count is not zero")
-    if validation.get("requires_new_scoped_live_refresh_before_action") is not (not current_live):
-        errors.append("validation live-refresh gate does not match current evidence")
-
-    blockers = {str(row.get("id")) for row in payload.get("completion_blockers", [])}
-    expected_blockers = ("TX1",) if current_live else ("TX1", "TX2", "TX3")
-    for blocker in expected_blockers:
-        if blocker not in blockers:
-            errors.append(f"transaction completion blocker {blocker} is missing")
-    for blocker in ("TX2", "TX3") if current_live else ():
-        if blocker in blockers:
-            errors.append(f"transaction completion blocker {blocker} should be closed after live refresh")
+    if (not same_evidence(recent.get("manual_exit_rows"), exits)
+            or not same_evidence(validation.get("recent_manual_exit_rows"), len(exits))
+            or recent.get("manual_exits_as_of") != t1.get("as_of")):
+        errors.append("manual-exit coverage mismatch with dated evidence")
+    overlay = live_overlay if has_overlay else None
+    source = tx.recent_source(overlay, t1, scope)
+    if any(not same_evidence(recent.get(k), v) or k not in recent for k, v in source.items()):
+        errors.append("transaction counts, truncation or source windows do not match referenced evidence")
+    if (freshness.get("recent_overlay_as_of") != source["as_of"]
+            or not same_evidence(freshness.get("live_window"), tx.obj(overlay).get("window"))):
+        errors.append("transaction window or as-of contradicts its source")
+    same_day = tx.obj(payload.get("same_day_buy_fill_review"))
+    if current:
+        errors.extend(tx.live_evidence(tx.obj(overlay), scope, exits, history.get("source_period"),
+                                       t1.get("as_of"), payload.get("generated_at")))
+        if not generated or not at or generated.date() != at.date():
+            errors.append("stale transaction artifact cannot clear today's refresh gate")
+        if (same_day.get("status") != tx.PROVEN or not same_evidence(same_day.get("same_day_buy_fill_rows"),
+                                                                    tx.obj(overlay).get("manual_exit_date_checks"))
+                or same_day.get("requires_new_scoped_live_transaction_read") is not False
+                or validation.get("same_day_buy_fill_attribution") != tx.PROVEN):
+            errors.append("current same-day BUY-fill review must match exact source evidence")
+    elif (same_day.get("status") != tx.UNPROVEN or same_day.get("same_day_buy_fill_rows") is not None
+          or same_day.get("requires_new_scoped_live_transaction_read") is not True
+          or validation.get("same_day_buy_fill_attribution") != "REQUIRES_NEW_SCOPED_LIVE_REFRESH"):
+        errors.append("same-day BUY-fill review must remain explicitly unproven")
+    blockers = [r.get("id") for r in tx.objects(payload.get("completion_blockers"))]
+    if not all(isinstance(k, str) for k in blockers) or Counter(blockers) != Counter(["TX1"] if current else ["TX1", "TX2", "TX3"]):
+        errors.append("transaction completion blockers do not match source and freshness gaps")
     return errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", type=Path, default=DEFAULT_AUDIT)
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Require current scoped transaction coverage (raw-source verification remains separate).")
     args = parser.parse_args()
-    path = args.audit if args.audit.is_absolute() else ROOT / args.audit
-    if not path.exists():
-        print(f"[transaction-coverage] missing: {path}")
+    path = args.audit if args.audit.is_absolute() else tx.ROOT / args.audit
+    try:
+        errors = validate(tx.read_json(path), require_current=args.require_complete)
+    except (OSError, ValueError) as exc:
+        print(f"[transaction-coverage] unavailable: {exc}")
         return 2
-    errors = validate(_read(path))
+    for error in errors:
+        print(f"[transaction-coverage] FAIL: {error}")
     if errors:
-        for error in errors:
-            print(f"[transaction-coverage] FAIL: {error}")
         return 1
-    print("[transaction-coverage] PASS: exact historical scope is reconciled and recent/live gaps remain fail-closed")
+    print("[transaction-coverage] PASS: exact scoped evidence and dated refresh gates verified")
     return 0
 
 

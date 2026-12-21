@@ -18,6 +18,7 @@ total session tokens, model output or the bill.
 | Review core · `366dd18` | Combined startup and account reconciliation. Compare per-instrument fingerprints and validate exact proposal revisions. | Keep blockers visible. Missing receipts need fresh evidence; a change list is not a full audit. |
 | Evidence · `366dd18` | Check recorded price stages, bookings, mandate scope, deadlines and order lifecycle against dated sources. | Owners must resolve ambiguous mandates. The model still owns judgment, not the calculator. |
 | Reports and usage · `366dd18` | Render six private artifacts from one record; flag duplicate observations and stop optional work when usage is unknown or over budget. | Complete mandatory reviews, independent checks and readbacks even when optional work stops. |
+| Review v2 · `6d2ebc9` | Screen summaries, check registry proposals and generate pinned handoffs. The OMP guard enforces the advisor request limit. | Inspect blockers, retain full evidence and verify the current verdict independently. A limit is not approval. |
 
 The first profile at `8586d8d` exposed **19 of 92 tools**. In the same
 revision, its serialized definitions were 16,174 bytes versus 78,536 for
@@ -151,6 +152,19 @@ This does not recreate the old transport. The two-revision comparison above
 also needs the earlier serializer and catalog, and excludes duplicate startup
 from the original repeat.
 
+### Review v2 summary size
+
+In the v2 integration run, the same two 50-instrument fixtures produced
+**59,449 tokens for full first screens versus 4,016 for summaries** (93.24%
+less). This compares the two `fresh.txt` files with the two `summary.txt`
+files from the command above, using `gemini4`. Both include compact startup.
+Neither includes catalog discovery or repeat screens. Do not combine this
+percentage with the earlier 86.38% result.
+
+Summaries retain the book IDs and per-book blockers, not the underlying
+rows or a full-capture receipt. The source reads still run. Use a summary
+to direct further checks, not as the input to a packet or full audit.
+
 ### Measuring a whole review
 
 No matched post-change trading session was available for these milestones.
@@ -241,15 +255,53 @@ and nested constraints for one operation, send for example:
 }
 ```
 
-Alternatively send `registry_actions` instead of `describe`. Each action
-has exactly `id`, `tool`, `arguments`. Repeat the two exact scope IDs in
-`arguments`. Up to 20 actions and 20 distinct books, one change per book:
+`SCHEMA` describes the contract; it does not replay a campaign. Check
+`schema.required`, `schema.constraints`, `schema.disallowed` and
+`schema.guidance` before requesting validation. For a tool availability or
+schema check, stop here.
+
+To validate an evidenced proposal, call **`avanza_review_registry` again**
+with `registry_actions` instead of `describe`. Each action has exactly `id`,
+`tool`, `arguments`. Repeat the two exact scope IDs in `arguments`. Up to
+20 actions and 20 distinct books, one change per book:
 
 | Supported operation | Input specific to the operation |
 |---|---|
 | `avanza_position_strategy_register_batch` | `items` with `order_book_id`, instrument, live quantities and counts, classification, evidence and reviewed plan fields |
 | `avanza_position_strategy_reconcile_campaign` | `orderbook_id`, every new `execution_ids` entry, `protection_reason`, `next_gate` |
 | `avanza_position_campaign_baseline_register` | `items` with `orderbook_id`, `frozen_core_floor_pct`, `approval_source_id`, optional `pending_review_fingerprint` |
+
+For example, these **synthetic arguments** describe a frozen campaign
+with one new booked execution. The nested tool name selects the check;
+do not call that tool directly for a read-only review.
+
+```json
+{
+  "tenant_session_id": "demo-tenant",
+  "account_id": "demo-account",
+  "registry_actions": [{
+    "id": "replay-1",
+    "tool": "avanza_position_strategy_reconcile_campaign",
+    "arguments": {
+      "tenant_session_id": "demo-tenant",
+      "account_id": "demo-account",
+      "orderbook_id": "demo-book",
+      "execution_ids": ["demo-fill"],
+      "protection_reason": "The booked fill changed the reviewed holding.",
+      "next_gate": "Recheck the remaining holding against both stop sides after the fill."
+    }
+  }]
+}
+```
+
+Use every new booked BUY and SELL execution ID. `[]` is valid only for
+verified exposure-only drift, not unknown history. `protection_reason`
+explains the discrepancy; `next_gate` is the actual next review condition.
+If either is unknown, request evidence instead of supplying filler.
+A missing `next_gate` stops argument validation **before** replay. It says
+nothing about chronology. Even `VALIDATED` only verifies this proposal
+against the observed state; it neither records a repair nor clears a
+protection requirement.
 
 Never include `confirm`, `prune_stale`, `session_id` or `expected_fingerprint`.
 These are checks against live facts, not a way to invoke a write. Retain the

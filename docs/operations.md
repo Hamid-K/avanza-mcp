@@ -34,11 +34,11 @@ clients. Full registration and switching steps are in `docs/clients.md`.
 
 ## Trading Assistant Context
 
-For explicitly assigned trading-assistant sessions, read the local-only context files before analysis:
-
-- `INSTRUCTIONS/INSTRUCTIONS.md` for standing safety, account-switching, stop-loss, re-entry, and earnings pre-positioning rules.
-- `INSTRUCTIONS/MEMORY.md` for timestamped lessons, mistakes, strategy updates, and checklist changes.
-- `INSTRUCTIONS/WARMUP.md` for a clean-session prompt that summarizes the expected workflow.
+For explicitly assigned trading-assistant sessions, follow the
+[private context index](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#review-context-index)
+before analysis, including current mandates and the active schedule.
+`INSTRUCTIONS/WARMUP.md` is a startup prompt, not a substitute for that
+context. In OMP use [guarded startup](clients.md#guarded-startup-in-omp).
 
 The `INSTRUCTIONS/` folder is kept visible in git, but its private contents are ignored. `INSTRUCTIONS/MEMORY.md` is historical context only. It must not be used as current account state. Always verify Avanza MCP health, selected account, live holdings, open orders, active stop-losses, and transactions before drawing account-specific conclusions.
 
@@ -79,6 +79,13 @@ python avanza_cli.py tui
 
 After login, the TUI hides the credential screen and loads the trading workspace. Use the account selector in the top bar to switch accounts. The position and stop-loss/open-order tables are filtered to the selected account and refresh live every 5 seconds. Use `Reload TUI` in the top control bar to hard-restart the app process with the same CLI arguments so local code changes are reloaded without manual quit/relaunch.
 Use `Login extra account` to add additional authenticated Avanza sessions. Switch sessions from the session selector; account list and table data follow the active session. Inactive sessions refresh their cached positions, stop-losses, and open orders in the background, so the visible TUI should not flicker through other accounts just to keep them fresh.
+
+An unavailable order view is not an empty book. On Web `GET /api/orders/open`,
+`available: false` means `items: null`. `last_success_at` is historical or
+null if no read succeeded. Only `available: true` with `items: []` reports
+no regular orders for that account. Check `fund_orders_available` separately.
+Switching logins does not turn a failed refresh into a successful one.
+
 The top-left app label includes the running version (`Avanza vX.Y.Z`) so the active build is always visible during trading sessions.
 The bottom status bar includes an automatic GitHub release check; if your build is outdated it flashes an update warning. Set `AVANZA_UPDATE_CHECK_ENABLED=0` to disable, or `AVANZA_GITHUB_REPO=owner/repo` to change the repository source.
 
@@ -381,6 +388,19 @@ These toggles govern MCP mutations only. Manual UI live placement retains
 typed `PLACE` and its existing review flow; the account-grant toggle does not
 replace or govern that path.
 
+Status, capabilities and live snapshots distinguish support (`paper_supported`)
+from the actual mode (`paper_trading_enabled`). The ambiguous `paper_trading`
+field is no longer used on these surfaces. An account grant is separate
+from both. A reviewed runner must preflight, revoke and verify the same
+tenant/account pair for every attempted action, including unsuccessful ones.
+
+`refresh: true` on ongoing orders and live snapshots rereads the account
+collections. A missing fund collection is unavailable, not an empty list.
+Regular orders expose `ordered_volume`, `filled_volume` and `remaining_volume`;
+unknown is not zero. Raw order envelopes are login-wide diagnostics only:
+opt in explicitly with `include_raw`, and never count the envelope as the
+selected account's normalized inventory.
+
 ### Available MCP tools
 
 | Tool | Purpose |
@@ -399,7 +419,7 @@ replace or govern that path.
 | `avanza_account_performance` | Read Avanza account performance/development for the selected or supplied account_id over a chosen period. |
 | `avanza_instrument_chart` | Read authenticated daily or intraday Avanza OHLC history for one order book; read-only analysis input. |
 | `avanza_instrument_chart_bundle` | Read-only asset-preview bundle: native Avanza OHLC, available dated events, coverage/warnings, TradingView symbol/chart URLs, and opt-in exact-account execution/dividend markers and absolute stop levels. |
-| `avanza_account_cost_attribution` | Replay cash-flow-adjusted account return with posted commission and modeled FX removed; read-only and fail-closed on truncated history. |
+| `avanza_account_cost_attribution` | Replay scoped trades using native execution IDs. Only verified SEK amounts enter cost scenarios; unconverted turnover and missing commissions remain explicit. |
 | `avanza_frozen_holdings_attribution` | Reconstruct a frozen starting-holdings path from authenticated daily prices and account history; read-only and fail-closed on missing identity, prices, cash events, or truncated history. |
 | `tv_scrape_symbol_analytics` | Fetch TradingView symbol analytics and technical recommendation barometers from public scanner data. |
 | `tv_scrape_symbol_full` | Fetch rich TradingView symbol payload (scanner analytics + technical labels + symbol profile metadata) in LLM-friendly JSON. |
@@ -436,12 +456,12 @@ replace or govern that path.
 | `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |
 | `avanza_position_strategy_reconcile_pending` | Reconcile a stale position or an existing pending plan against native fills and current stops. Record an uncovered residual as pending, or an exactly covered post-sale residual as calibrated. Confirm with the preview fingerprint; private metadata only. |
 | `avanza_position_strategy_complete_pending` | Record an independently verified stop-only repair for one mixed-history pending position. Does not place or authorize any order or certify the account. |
-| `avanza_position_strategy_reconcile_campaign` | Bind stale frozen-campaign exposure to booked executions and both sides of the active stop registry. Always records `REPAIR_REQUIRED`, never broker or governance completion. |
+| `avanza_position_strategy_reconcile_campaign` | Standard profile: preview or record frozen-campaign reconciliation. A confirmed record remains `REPAIR_REQUIRED`. For read-only replay use [the registry check](mcp-performance.md#registry-and-campaign-checks), not this tool. |
 | `avanza_position_strategy_retire` | Preview or archive one exact closed-book plan and preserve its complete preimage and history. Requires independent final SELL and zero-exposure evidence. Private metadata only. |
 | `avanza_position_campaign_baseline_register` | Initialize immutable campaign limits from a fresh holding, or use `pending_review_fingerprint` to replay the original pre-sale holding and charge subsequent gross sales. Confirm atomically against fresh evidence. |
 | `avanza_open_orders` | List live open/pending regular orders, optionally filtered by instrument, side, or status. |
 | `avanza_open_orders_raw` | Debug tool for normalized open orders plus optional raw Avanza order payload. |
-| `avanza_ongoing_orders` | List ongoing orders for the selected account: live stop-losses + live open orders, with optional paper active orders. |
+| `avanza_ongoing_orders` | List scoped stops, regular and fund orders, plus optional paper orders. Check `fund_orders_available` before treating a zero as evidence. |
 | `avanza_transactions` | List executed orders/history with optional account/date/type/instrument filters; `include_raw` opt-in preserves the unnormalized broker payload for read-only evidence. |
 | `avanza_live_snapshot` | Select a nonempty `sections` list to skip unrelated work. Omitted sections do not certify empty collections. |
 | `avanza_position` | Read one account position by orderbook ID. |
@@ -450,7 +470,7 @@ replace or govern that path.
 | `avanza_instrument_transactions` | Read transactions for one instrument/account. |
 | `avanza_instrument_state` | Read one instrument's quote, position, stops, orders, transactions, and mechanical full-holding diagnostic. |
 | `avanza_protection_gaps` | Audit exact strategy SELL targets, failed SELL stops, and overcoverage without inferring a full-core exit. |
-| `avanza_sold_today_buyback_state` | Summarize same-day sold instruments using fail-closed recovery attribution; same-day BUY fills offset sales, while pre-existing/generic BUY stops and unattributed regular BUY orders remain conditional exposure rather than assumed repair. |
+| `avanza_sold_today_buyback_state` | Report individual sales and observed same-day BUYs. A matching ticker or date does not allocate a fill. Attributed BUY stops reserve coverage but never restore units. |
 | `avanza_recovery_reachability` | Audit active BUY rows for practical fixed-price distance, secondary/deep residuals, reversal-trigger width, and recovery coverage, then separately reconcile explicit governed exceptions without granting trade authority. |
 | `avanza_recent_fills_needing_protection` | Review recent BUY fills; report a SELL gap only against an explicit percentage or exact strategy target. |
 | `avanza_verify_no_raw_failed_orders` | Compact post-mutation check for failed/rejected open orders. |
@@ -567,6 +587,22 @@ Missing, stale, or contradictory plans,
 cleanup remain blocked. Neither result is placement, edit, or cancellation
 authority.
 
+### Sales, commissions and incomplete evidence
+
+Use `sale_lots` and `same_day_buy_fills` to check chronology and exact execution
+identities. `same_day_buy_fill_volume` is observational. The daily tool cannot
+prove a durable allocation from a ticker, date or matching size alone.
+`missing_buyback_volume` is unreserved planning volume; `economically_unrestored_volume`
+does not credit pending orders. Unknown outstanding BUYs require another
+read. Preserve partially filled, cancelled and missing-parent histories.
+
+Cost replay counts distinct broker IDs even when display text matches. One
+repeated ID counts once; conflicting identities block the replay. Only a
+confirmed SEK amount enters SEK turnover. Check `unresolved_turnover_by_native_currency`,
+`total_turnover_sek`, `total_commission_sek` and the missing-fee counts before
+using a cost scenario. A fee rate is not a currency conversion. Repeated
+observations of a chart day do not repeat its posted charges.
+
 ### Typed position-protection evidence
 
 Contract revision `2026-09-12.position-protection-v2` records three exact
@@ -620,6 +656,15 @@ persisted while the account audit remains blocked. Never place an order on
 the strength of pending metadata.
 
 #### Frozen campaign reconciliation
+
+The campaign baseline and `campaign_compliance` are separate results.
+Review present holdings, projected holdings after independent regular and
+conditional SELLs, and lifetime gross sale consumption. Rebuys do not restore
+allowance. `target_coverage_state_counts` distinguishes absent protection
+from incomplete targets. An unchanged total cannot prove that the same
+reviewed regular order is still outstanding. Changing its ID, price or
+validity requires a new review. Never use these findings to infer a trade.
+
 
 Preview `avanza_position_strategy_reconcile_campaign` with `tenant_session_id`,
 `account_id`, `orderbook_id`, `execution_ids` (every **new** booked BUY or SELL
@@ -998,16 +1043,29 @@ unresolved halt evidence, stale source time or contradictory fields remain
 `UNKNOWN` and keep readiness false; record the reason and next check. The
 encoded 2026 exchange calendar also needs current official source evidence;
 an unsupported year fails closed. This tool provides review evidence only. It
-fetches allowlisted official 2026 calendar pages and both Nasdaq Trader symbol
+checks the 2026 holiday and early-close schedules against the official
+[Nasdaq](https://www.nasdaq.com/market-activity/stock-market-holiday-schedule)
+and [NYSE](https://www.nyse.com/trade/hours-calendars) pages. In the calendar
+entry under `official_sources`, `error` reports a retrieval failure and
+`validation_error` reports a downloaded schedule that could not be verified.
+Redirects are rejected. The tool also checks both Nasdaq Trader symbol
 directories, recording exact listing identity and source digests. The Nasdaq
 halt RSS covers halts initiated today and cannot exclude an older active halt;
 `HALT_EVIDENCE_MISSING` therefore remains a blocker even when the RSS has no
 matching item. A missing
 broker `trading_status` or unproved side eligibility is an additional
-independent blocker. The bridge resolves exact-book symbol and market through
-the authenticated market guide on a cold cache; a returned orderbook identity
-conflict remains unverified. Missing market identity and a non-U.S. market are
-reported separately from an unsupported calendar year. The tool
+independent blocker. The bridge checks the quote, market guide and native
+order book for the requested ID. Only matching responses supply ticker and
+exchange; conflicting IDs or listings prevent the lookup. The order book's
+`used_for_listing_identity` flag does not make its unscoped trading status
+valid for an account or side. `EXCHANGE_SESSION_UNVERIFIED` means the session
+is unknown, not that the market is closed. `BROKER_STATUS_MISSING` and
+`BROKER_SIDE_ELIGIBILITY_UNPROVEN` can apply independently.
+When the guide cannot verify the currency, quotes and monetary stop checks
+can use the explicit currency of the matching native order book. Inferred
+currencies and contradictory evidence still cannot verify monetary units.
+Missing market identity and a non-U.S. market are reported separately
+from an unsupported calendar year. The tool
 does not select extended hours, preflight an order, grant live authorization,
 or change broker state. A live ticket still needs the current exact execution
 session and all separate account, fee, capacity, strategy, authorization and

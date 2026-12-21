@@ -12,6 +12,14 @@ from scripts.verify_governance_review_streak import (
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
 
 
+def test_scheduler_supports_both_stockholm_seasons():
+    from scripts.build_scheduler_coverage_audit import parse_active_rows
+
+    for day in ("2026-12-14 10:23 CET", "2026-10-19 20:03 CEST"):
+        stamp, _ = parse_active_rows(f"Last updated: {day}\n## Active Schedule\n## Completed Archive\n")
+        assert stamp == day
+
+
 def ledger() -> dict:
     return {
         "artifact": "PORTFOLIO_GOVERNANCE_REVIEW_STREAK",
@@ -183,6 +191,22 @@ def test_material_zero_sell_rows_must_be_absent_review_required_and_ineligible()
     payload["reviews"] = [row]
 
     assert validate(payload) == []
+
+    block = personal["broker_sell_protection"]
+    book = block["per_instrument"][0]
+    book.update(protection_target_antal=2, retained_core_antal=10, strategy_target_coverage_status="UNDERCOVERED")
+    before = canonical_review_sha256(row)
+    assert validate(payload) == []  # immutable, already ineligible August receipt
+    assert canonical_review_sha256(row) == before and not row["eligible"]
+    block["target_coverage_state_counts"] = {"NO_SELL": 1}
+    assert any("mismatch count" in error for error in validate(payload))
+    block["strategy_target_mismatch_position_count"] = 1
+    assert validate(payload) == []
+    book.update(protection_target_antal=None, retained_core_antal=None, strategy_target_coverage_status="NOT_APPLICABLE")
+    block["strategy_target_mismatch_position_count"] = 0
+    assert any("deliberate no-stop decision" in error for error in validate(payload))
+    book["strategy_target_coverage_status"] = "MISSING"
+    block["strategy_target_mismatch_position_count"] = 1
 
     personal["broker_sell_protection"]["coverage_status"] = (
         "BROKER_SELL_PROTECTION_PRESENT"

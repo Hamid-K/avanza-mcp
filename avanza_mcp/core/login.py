@@ -59,7 +59,9 @@ def perform_login_headless(
     )
     try:
         orders = avanza.get_orders()
-    except Exception:
-        orders = []
+    except Exception as exc:
+        # Keep portfolio/login usable; order consumers distinguish a failed read
+        # (including an authorization error) from a successful empty collection.
+        orders = exc
 
     return LoginResult(avanza=avanza, overview=overview, portfolio=portfolio, stoplosses=stoplosses, orders=orders)

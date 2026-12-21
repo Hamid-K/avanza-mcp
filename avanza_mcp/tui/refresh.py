@@ -29,7 +29,6 @@ from avanza_mcp.rendering import (
     market_clock_text,
     matches_account,
     open_order_activity_row,
-    open_order_items,
     position_order_book_id,
     position_state_row,
     position_state_row_with_quote,
@@ -164,7 +163,7 @@ class RefreshMixin:
         self.write_log(f"Loaded {count} portfolio row(s){suffix}.")
         self.sync_active_state_to_tenant()
 
-    def apply_stoploss_orders_data(self, stoplosses: Any, orders: Any) -> None:
+    def apply_stoploss_orders_data(self, stoplosses: Any) -> None:
         table = self.query_one("#stoploss-table", DataTable)
         selected_row_key = selected_table_row_key(table)
         table.clear()
@@ -184,25 +183,43 @@ class RefreshMixin:
         else:
             self.write_log(f"[yellow]Unexpected stop-loss response type:[/yellow] {type(stoplosses).__name__}")
 
-        order_items = open_order_items(orders)
-        order_count = 0
-        self.latest_open_order_items = []
-        for item in order_items:
-            if isinstance(item, dict):
-                if not matches_account(item, self.selected_account_id):
+        view = self.selected_order_view()
+        last_success = view["last_success_at"] or "never"
+        self.latest_open_order_items = view["items"] or []
+        table.border_subtitle = f"Last successful live order read: {last_success}"
+        if not view["available"]:
+            table.add_row("Live", "Unavailable", f"Last successful read: {last_success}", "", "", "", "", "")
+        for index, item in enumerate(self.latest_open_order_items):
+            row_key = f"order-{item.get('id', '') or item.get('orderId', '') or index}"
+            table.add_row(*open_order_activity_row(item), key=row_key)
+            self.cancel_targets_by_row_key[row_key] = self.live_cancel_target("Order", item)
+        for fund in view["fund_orders"] or []:
+            table.add_row("Fund", fund["status"] or "Unknown", fund["instrument_name"] or "Unknown",
+                          fund["side"] or "Unknown", "" if fund["volume"] is None else str(fund["volume"]), "", "", "")
+        if view["available"] and not view["fund_orders_available"]:
+            table.add_row("Fund", "Unavailable", "Fund order collection not verified", "", "", "", "", "")
+        if self.selected_account_id:
+            for paper in paper_orders(self.paper_session, self.selected_account_id, active_only=True):
+                if paper.get("kind") != "Order":
                     continue
-                self.latest_open_order_items.append(item)
-                row_key = f"order-{item.get('id', '') or item.get('orderId', '') or order_count}"
-                table.add_row(*open_order_activity_row(item), key=row_key)
-                self.cancel_targets_by_row_key[row_key] = self.live_cancel_target("Order", item)
-                order_count += 1
+                row = active_paper_order_row(paper)
+                row_key = f"order-paper-{paper['id']}"
+                table.add_row("Paper order", row[7], row[2], row[3], row[4], row[5], row[6], row[8], key=row_key)
+                self.cancel_targets_by_row_key[row_key] = self.paper_cancel_target(paper)
 
         self.reapply_table_sort(table)
         restore_table_row_selection(table, selected_row_key)
         self.update_active_trades_table()
         suffix = f" for account {self.selected_account_id}" if self.selected_account_id else ""
-        self.write_log(f"Loaded {len(self.latest_stoploss_items)} active stop-loss order(s) and {order_count} ongoing open order(s){suffix}.")
+        count = len(self.latest_open_order_items) if view["available"] else "unavailable"
+        self.write_log(f"Active stop-losses: {len(self.latest_stoploss_items)}; regular orders: {count}{suffix}. "
+                       f"Last successful order read: {last_success}.")
         self.sync_active_state_to_tenant()
+
+    def mark_order_refresh_unavailable(self, session_id: str | None, source: Any) -> None:
+        super().mark_order_refresh_unavailable(session_id, source)
+        if session_id == self.active_session_id and source is self.avanza and self.workspace_widgets_ready():
+            self.apply_stoploss_orders_data(self.latest_stoploss_items)
 
     def apply_cached_account_snapshot(self, account_id: str) -> bool:
         context = self.active_tenant_session()
@@ -216,7 +233,7 @@ class RefreshMixin:
             self.position_row_cache = {}
             self.apply_portfolio_data(snapshot.portfolio_data, fetch_quotes=False, allow_status_lookup=False)
             applied = True
-        self.apply_stoploss_orders_data(snapshot.stoploss_items, snapshot.open_order_items)
+        self.apply_stoploss_orders_data(snapshot.stoploss_items)
         return applied
 
     def update_selected_account_summary(self, portfolio_data: dict[str, Any] | None = None) -> None:
@@ -322,11 +339,18 @@ class RefreshMixin:
     def _refresh_stoplosses_impl(self) -> None:
         avanza = self.require_connection()
         try:
+            stops = avanza.get_all_stop_losses()
+        except Exception:
+            self.mark_order_refresh_unavailable(self.active_session_id, avanza)
+            raise
+        try:
             orders = avanza.get_orders()
         except Exception as exc:
             self.write_log(f"[yellow]Could not load open orders:[/yellow] {exc}")
-            orders = []
-        self.apply_stoploss_orders_data(avanza.get_all_stop_losses(), orders)
+            orders = exc
+        if self.active_session_id:
+            self.update_tenant_session_data_cache(self.active_session_id, None, None, stops, orders)
+        self.apply_stoploss_orders_data(stops)
 
     def refresh_stoplosses(self) -> None:
         self.run_profiled("refresh_stoplosses", self._refresh_stoplosses_impl)
@@ -567,17 +591,17 @@ class RefreshMixin:
         orders: Any,
         elapsed: float,
         session_id: str | None,
+        source: Any = None,
     ) -> None:
         if self.mcp_scope_depth > 0:
             self.live_refresh_deferred_by_mcp_scope = True
             self._finish_live_refresh_cycle()
             return
-        if session_id and self.active_session_id and session_id != self.active_session_id:
+        if session_id != self.active_session_id or (source is not None and source is not self.avanza):
             self._finish_live_refresh_cycle()
             return
         if session_id:
             self.update_tenant_session_data_cache(session_id, None, data, stoplosses, orders)
-        self.mark_tenant_session_auth_ok(session_id)
         self.apply_portfolio_data(
             data,
             fetch_quotes=True,
@@ -585,7 +609,7 @@ class RefreshMixin:
             realtime_statuses=realtime_statuses,
             allow_status_lookup=False,
         )
-        self.apply_stoploss_orders_data(stoplosses, orders)
+        self.apply_stoploss_orders_data(stoplosses)
         if self.debug_mode:
             self.debug_log(f"refresh_selected_account_live(background): {elapsed:.3f}s")
         self._finish_live_refresh_cycle()

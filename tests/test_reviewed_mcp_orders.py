@@ -90,6 +90,8 @@ class FakeBridge:
         if tool == "avanza_status":
             result = {"mcp_contract_revision": "demo-contract", "available_tools": sorted(runner.TOOLS),
                       "sessions": [{"session_id": "demo-tenant", "auth_valid": True}],
+                      "active_session_id": args["tenant_session_id"], "selected_account_id": self.current["account_id"],
+                      "authorization_scope": "ACCOUNT", "live_trading_allowed_for_account": self.authorized,
                       "read_write": True, "live_trading_allowed_for_this_session": self.authorized}
         elif tool == "avanza_accounts":
             result = [{"ID": "demo-account", "Buying Power": "2000.0 SEK"}]
@@ -101,7 +103,7 @@ class FakeBridge:
             if self.fail_revoke:
                 raise OSError("Offline")
             self.authorized = False
-            result = {"ok": True}
+            result = {"ok": True, **args, "authorization_scope": "ACCOUNT", "live_trading_allowed_for_this_session": False}
         elif tool in runner.TOOLS:
             if not args["confirm"]:
                 return {"ok": True, "result": native_preview(tool, args)}
@@ -866,6 +868,82 @@ def test_tenant_authorization_and_cleanup_are_independent(tmp_path, second_autho
     assert len(mutations(second)) == int(second_authorized)
     if second_authorized:
         assert not first.authorized and not second.authorized
+
+
+@pytest.mark.parametrize("failure", [
+    None, "revoke_offline", "wrong_revoke_scope", "wrong_off_account", "wrong_off_tenant",
+    "wrong_preflight_account", "wrong_preflight_tenant", "target_not_authorized",
+    "missing_account_permission", "submission_timeout", "wrong_post_order_account", "still_authorized",
+])
+def test_one_login_keeps_account_grants_and_evidence_separate(tmp_path, failure):
+    tenant, selected = "demo-tenant", "ui-selection"
+    targets = ["book-account-a", "book-account-b"]
+    accounts = {key: FakeBridge() for key in [selected, *targets]}
+    manifest = plan()
+    template, = manifest["actions"]
+    manifest["actions"] = []
+    for key, bridge in accounts.items():
+        bridge.current["account_id"] = key
+        if key in targets:
+            action = copy.deepcopy(template)
+            action["id"] = key
+            action["arguments"]["account_id"] = key
+            manifest["actions"].append(action)
+
+    first = accounts[targets[0]]
+    first.fail_revoke = failure == "revoke_offline"
+    first.fail_after_submission = failure == "submission_timeout"
+    first.authorized = failure != "target_not_authorized"
+
+    def routed(tool, args):
+        assert args["tenant_session_id"] == tenant
+        if tool == "avanza_accounts":
+            return {"ok": True, "result": [{"ID": key, "Buying Power": "2000.0 SEK"} for key in accounts]}
+        # A tenant-only request uses the UI-selected account, not the manifest target.
+        bridge = accounts[args.get("account_id", selected)]
+        payload = bridge(tool, args)
+        result = payload["result"]
+        if tool == "avanza_status":
+            result["sessions"][0]["selected_account_id"] = selected
+            if bridge is first:
+                if failure == "wrong_preflight_account" or (failure == "wrong_off_account" and not first.authorized):
+                    result["selected_account_id"] = selected
+                if failure == "wrong_preflight_tenant" or (failure == "wrong_off_tenant" and not first.authorized):
+                    result["active_session_id"] = "other-tenant"
+                if failure == "missing_account_permission":
+                    del result["live_trading_allowed_for_account"]
+                if failure == "still_authorized" and not first.authorized:
+                    result["live_trading_allowed_for_account"] = True
+        if bridge is first and tool == "avanza_instrument_state" and failure == "wrong_post_order_account" and mutations(first):
+            result["account_id"] = selected
+        if bridge is first and tool == "avanza_live_session_revoke" and failure == "wrong_revoke_scope":
+            result["account_id"] = selected
+        return payload
+
+    code, _, _ = execute(tmp_path, routed, manifest, live=True)
+    assert code == (0 if failure is None else 1)
+    assert accounts[selected].authorized and not accounts[selected].calls
+    rows = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert all(r["tenant_session_id"] == tenant and r["account_id"] in targets for r in rows)
+    if failure in {"wrong_preflight_account", "wrong_preflight_tenant", "target_not_authorized", "missing_account_permission"}:
+        assert [(r["event"], r["account_id"]) for r in rows] == [("STOPPED", targets[0])]
+        assert not any(mutations(b) for b in accounts.values())
+        assert not any(t == "avanza_live_session_revoke" for b in accounts.values() for t, _ in b.calls)
+        return
+    uncertain_submission = failure in {"submission_timeout", "wrong_post_order_account"}
+    attempted = targets[:1] if uncertain_submission else targets
+    assert [r["account_id"] for r in rows if r["event"] == "SUBMITTING"] == attempted
+    for target in targets:
+        assert len(mutations(accounts[target])) == int(target in attempted)
+        revokes = [a for t, a in accounts[target].calls if t == "avanza_live_session_revoke"]
+        assert revokes == ([{"tenant_session_id": tenant, "account_id": target}] if target in attempted else [])
+    failed_cleanup = failure in {"revoke_offline", "wrong_revoke_scope", "wrong_off_account", "wrong_off_tenant", "still_authorized"}
+    assert [r["account_id"] for r in rows if r["event"] == "AUTHORIZATION_OFF_UNVERIFIED"] == (targets[:1] if failed_cleanup else [])
+    assert [r["account_id"] for r in rows if r["event"] == "AUTHORIZATION_OFF"] == (targets[1:] if failed_cleanup else attempted)
+    if uncertain_submission:
+        assert not any(r["event"] == "VERIFIED" for r in rows)
+        assert [r["account_id"] for r in rows if r["event"] == "STOPPED"] == targets[:1]
+        assert accounts[targets[1]].authorized
 
 
 def test_review_details_are_opt_in(tmp_path):

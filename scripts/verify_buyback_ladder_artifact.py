@@ -211,18 +211,11 @@ BROKER_SELL_REVIEW_STATUSES = {
     "PROTECTION_REVIEW_REQUIRED",
     "NOT_ASSESSED",
 }
-STRATEGY_TARGET_COVERAGE_STATUSES = {
-    "MATCHED",
-    "UNDERCOVERED",
-    "OVERCOVERED",
-    "MISSING",
-    "NOT_APPLICABLE",
-}
 STRATEGY_TARGET_MISMATCH_STATUSES = {
-    "UNDERCOVERED",
-    "OVERCOVERED",
-    "MISSING",
+    "UNDERCOVERED", "OVERCOVERED", "MISSING", "ROW_MISMATCH",
+    "INVALID", "OVERCOMMITTED", "REVIEW_REQUIRED",
 }
+STRATEGY_TARGET_COVERAGE_STATUSES = STRATEGY_TARGET_MISMATCH_STATUSES | {"MATCHED", "NOT_APPLICABLE"}
 NO_STOP_EVIDENCE_STATUSES = {
     "CURRENT",
     "MISSING",
@@ -4449,6 +4442,7 @@ def validate_five_role_governance_publication(
     errors.extend(_validate_absent_source_retirements(graph))
     errors.extend(_validate_five_role_semantic_projections(graph, roles, receipt))
     errors.extend(_validate_five_role_semantic_rows(graph, roles, receipt))
+    validate_pinned_sell_assessment(roles["dynamic"], errors)
     errors.extend(_validate_schema_two_path_lineage(graph, roles["path"]))
     return errors
 
@@ -8425,22 +8419,34 @@ def _validate_dynamic_broker_sell_protection(
                 label=row_label,
                 errors=errors,
             )
+            _require(
+                target_status in STRATEGY_TARGET_COVERAGE_STATUSES,
+                f"{row_label}.strategy_target_coverage_status is missing or invalid",
+                errors,
+            )
             if _nonnegative_integer(row_active_sell_count) and row_active_sell_count > 0:
-                _require(
-                    target_status in STRATEGY_TARGET_COVERAGE_STATUSES,
-                    f"{row_label}.strategy_target_coverage_status is missing or invalid",
-                    errors,
-                )
                 _require(
                     target_status != "NOT_APPLICABLE",
                     f"{row_label} active SELL row cannot have NOT_APPLICABLE strategy target coverage",
                     errors,
                 )
-            if (
-                _nonnegative_integer(row_active_sell_count)
-                and row_active_sell_count > 0
-                and target_status != "MATCHED"
+            elif _nonnegative_number(protection_target_antal) and protection_target_antal > 0:
+                _require(
+                    target_status in STRATEGY_TARGET_MISMATCH_STATUSES,
+                    f"{row_label} positive target without a SELL must count as a mismatch",
+                    errors,
+                )
+            elif target_status == "NOT_APPLICABLE" and (
+                "target_coverage_state_counts" in account
+                or reference_time is None or reference_time.date() >= date(2026, 12, 14)
             ):
+                _require(
+                    instrument_row.get("no_stop_exception_evidence_status") == "CURRENT"
+                    and instrument_row.get("no_stop_exception_protection_choice") == "DELIBERATELY_UNPROTECTED_CORE",
+                    f"{row_label} NOT_APPLICABLE requires a current deliberate no-stop decision",
+                    errors,
+                )
+            if target_status in STRATEGY_TARGET_MISMATCH_STATUSES:
                 derived_target_mismatches += 1
             if (
                 _nonnegative_number(protection_target_antal)
@@ -8662,6 +8668,47 @@ def _validate_dynamic_broker_sell_protection(
                 errors,
             )
     return state
+
+
+def validate_pinned_sell_assessment(
+    dynamic: dict[str, Any], errors: list[str], *, require_clean: bool = False
+) -> None:
+    """A pinned recovery projection is not itself a SELL-coverage assessment."""
+    governance = dynamic.get("live_governance")
+    blocks = [
+        container["broker_sell_protection"] for container in (dynamic, governance)
+        if isinstance(container, dict) and "broker_sell_protection" in container
+    ]
+    if not blocks:
+        if require_clean:
+            errors.append("pinned broker SELL protection is NOT_ASSESSED")
+        return
+    if not isinstance(blocks[0], dict) or any(block != blocks[0] for block in blocks):
+        errors.append("pinned broker SELL protection is malformed or contradictory")
+        return
+    rows = dynamic.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        errors.append("pinned broker SELL protection has no checkable position rows")
+        return
+    state = _validate_dynamic_broker_sell_protection(dynamic, rows, schema_version=10, errors=errors)
+    accounts = state.get("accounts")
+    if state["assessment_status"] != "ASSESSED":
+        if require_clean:
+            errors.append("pinned broker SELL protection is NOT_ASSESSED")
+        if accounts and any(
+            row.get("coverage_status", "NOT_ASSESSED") != "NOT_ASSESSED"
+            or row.get("review_status", "NOT_ASSESSED") != "NOT_ASSESSED"
+            or row.get("assessment_status", "NOT_ASSESSED") != "NOT_ASSESSED"
+            for row in accounts
+        ):
+            errors.append("unassessed pinned broker SELL block claims account coverage")
+        return
+    if not isinstance(accounts, list) or len(accounts) != len(EXPECTED_DYNAMIC_SCOPES):
+        errors.append("pinned broker SELL protection requires one assessment per exact account")
+    if not rows or any(not _nonnegative_number(row.get("live_holding")) for row in rows):
+        errors.append("pinned broker SELL assessment cannot infer a flat position from missing holdings")
+    if require_clean and any(row.get("review_status") != "CURRENT" for row in accounts or []):
+        errors.append("pinned broker SELL protection retains an outstanding account review")
 
 
 def describe_dynamic_broker_sell_protection(payload: dict[str, Any]) -> str:
@@ -9709,6 +9756,24 @@ def validate_candidate_live_overlay() -> list[str]:
     return errors
 
 
+def require_current_release(root: Path, release_id: str) -> None:
+    """Check identity/liveness without ever selecting data from a new target."""
+    releases = root / "releases"
+    directory = releases / release_id
+    receipt = directory / "publication.json"
+    pointer = root / "current"
+    if (
+        not _is_sha256(release_id)
+        or not pointer.is_symlink()
+        or pointer.readlink() != Path("releases") / release_id
+        or releases.is_symlink()
+        or directory.is_symlink()
+        or receipt.is_symlink()
+        or not receipt.is_file()
+    ):
+        raise ValueError("five-role current pointer changed after readback or release is missing")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, default=PLAN_PATH)
@@ -9749,8 +9814,8 @@ def main() -> int:
             else ROOT / args.publication_root
         )
         expected_release_id = args.expected_current_release_id
-        if expected_release_id == "ABSENT":
-            expected_release_id = None
+        if expected_release_id is not None and not _is_sha256(expected_release_id):
+            parser.error("--expected-current-release-id must be a published release SHA-256")
         try:
             try:
                 from scripts.enrich_r17_economic_classification import (
@@ -9768,7 +9833,8 @@ def main() -> int:
                 expected_release_id=expected_release_id,
             )
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
-            errors.append(f"five-role pinned publication read failed: {exc}")
+            print(f"[buyback] FAIL: five-role pinned publication read failed: {exc}")
+            return 1
         else:
             errors.extend(
                 validate_five_role_governance_publication(
@@ -9951,6 +10017,11 @@ def main() -> int:
                 )
             )
             full_dynamic_rows = len(full_dynamic_payload.get("rows", []))
+    if pinned_publication is not None:
+        try:
+            require_current_release(publication_root, pinned_publication["release_id"])
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
     if errors:
         for error in errors:
             print(f"[buyback] FAIL: {error}")

@@ -191,10 +191,104 @@ def test_asset_chart_is_authenticated(client):
 
 
 def test_orders_and_stoplosses_empty(with_session):
-    assert with_session.get("/api/orders/open").json() == {"items": []}
+    orders = with_session.get("/api/orders/open").json()
+    assert orders["available"] is True and orders["items"] == [] and orders["last_success_at"]
+    assert orders["fund_orders_available"] is False and orders["fund_order_count"] is None
     payload = with_session.get("/api/stoplosses").json()
     assert payload["items"] == []
     assert payload["paper_items"] == []
+
+
+def test_never_successful_login_order_read_is_unavailable_not_empty(authed, monkeypatch):
+    class OrdersOffline(FakeAvanza):
+        def get_orders(self):
+            raise OSError("Synthetic read unavailable")
+
+    monkeypatch.setattr("avanza_mcp.core.login.Avanza", OrdersOffline)
+    login = authed.post("/api/sessions", json={"mode": "credentials", "username": "u", "password": "p"})
+    assert login.status_code == 200
+    view = authed.get("/api/orders/open").json()
+    assert view["available"] is False
+    assert view["items"] is view["fund_order_count"] is view["last_success_at"] is None
+
+
+def test_order_read_failure_survives_session_switch_without_false_empty(with_session, runtime, monkeypatch):
+    kernel = runtime.kernel
+    context = kernel.active_tenant_session()
+    before = with_session.get("/api/orders/open").json()
+
+    def offline():
+        raise OSError("offline")
+
+    monkeypatch.setattr(context.avanza, "get_orders", offline)
+    monkeypatch.setattr(kernel, "prefetch_quote_and_status_by_order_book", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(kernel, "safe_call_from_thread", lambda callback, *args: (callback(*args), True)[1])
+    kernel._refresh_selected_account_live_worker()
+    other = kernel.register_tenant_session(FakeAvanza(), {"accounts": [{"id": "other"}]},
+                                          {"withOrderbook": []}, [], [], label="Other")
+    with kernel.temporary_tenant_scope(other.session_id):
+        assert kernel.selected_order_view()["available"] is True
+    failed = with_session.get("/api/orders/open").json()
+    assert failed["items"] is None and failed["fund_orders"] is None
+    assert failed["available"] is False and failed["last_success_at"] == before["last_success_at"]
+    with pytest.raises(OSError, match="offline"):
+        kernel.open_orders_snapshot(context.avanza, "acc-1")
+    monkeypatch.setattr(context.avanza, "get_orders", lambda: {"orders": [], "fundOrders": []})
+    kernel._refresh_selected_account_live_worker()
+    recovered = with_session.get("/api/orders/open").json()
+    assert recovered["available"] is True and recovered["items"] == recovered["fund_orders"] == []
+    assert recovered["last_success_at"] > before["last_success_at"]
+
+
+def test_background_order_failure_does_not_change_live_account_view(with_session, runtime, monkeypatch):
+    kernel = runtime.kernel
+    visible = with_session.get("/api/orders/open").json()
+
+    class BackgroundBroker(FakeAvanza):
+        def get_overview(self):
+            return {"accounts": [{"id": "background"}]}
+
+        def get_accounts_positions(self):
+            return {"withOrderbook": []}
+
+        def get_orders(self):
+            raise OSError("Background read unavailable")
+
+    broker = BackgroundBroker()
+    context = kernel.register_tenant_session(broker, broker.get_overview(), broker.get_accounts_positions(),
+                                             [], {"orders": [], "fundOrders": []}, label="Background")
+    snapshot = context.account_snapshots["background"]
+    success = snapshot.open_orders_last_success_at
+    monkeypatch.setattr(kernel, "safe_call_from_thread", lambda callback, *args: (callback(*args), True)[1])
+    kernel._background_session_heartbeat_worker()
+    assert with_session.get("/api/orders/open").json() == visible
+    with kernel.temporary_tenant_scope(context.session_id):
+        view = kernel.selected_order_view()
+        assert view["available"] is False and view["items"] is None
+        assert view["last_success_at"] == success.isoformat()
+
+
+def test_order_panels_select_exact_account_and_separate_paper_kinds(with_session, runtime):
+    kernel = runtime.kernel
+    context = kernel.active_tenant_session()
+    stops = [{"account": {"id": a}, "id": f"stop-{a}", "status": "ACTIVE"} for a in ("acc-1", "acc-2")]
+    orders = {"accounts": [
+        {"id": a, "orders": [{"id": "shared-id", "status": "PENDING", "name": f"stock-{a}"}],
+         "fundOrders": [{"name": "Fund A", "orderId": "fund-a"}] if a == "acc-1" else []}
+        for a in ("acc-1", "acc-2")]}
+    kernel._apply_live_refresh_payload({"withOrderbook": []}, {}, {}, stops, orders, 0, context.session_id)
+    kernel.paper_session["orders"] = [
+        {"id": f"{a}-{kind}-{status}", "kind": kind, "status": status, "request": {"account_id": a}}
+        for a in ("acc-1", "acc-2") for kind in ("Order", "Stop-loss") for status in ("ACTIVE", "CANCELLED")]
+    for account in ("acc-1", "acc-2"):
+        kernel.select_account(account)
+        regular = with_session.get("/api/orders/open").json()
+        conditional = with_session.get("/api/stoplosses").json()
+        assert [(r["order_id"], r["Stock"]) for r in regular["items"]] == [("shared-id", f"stock-{account}")]
+        assert regular["fund_order_count"] == (1 if account == "acc-1" else 0)
+        assert [r["stop_loss_id"] for r in conditional["items"]] == [f"stop-{account}"]
+        assert [r["id"] for r in regular["paper_items"]] == [f"{account}-Order-ACTIVE"]
+        assert [r["id"] for r in conditional["paper_items"]] == [f"{account}-Stop-loss-ACTIVE"]
 
 
 def test_second_session_and_activate(with_session, runtime, monkeypatch):
@@ -449,6 +543,8 @@ def test_paper_mode_toggle(with_session, runtime):
     response = with_session.post("/api/paper/mode", json={"enabled": False, "acknowledge": True})
     assert response.status_code == 200
     assert runtime.kernel.paper_mode_enabled is False
+    status = with_session.get("/api/mcp/status").json()
+    assert status["paper_mode"] is False and status["paper_supported"] is True
     with_session.post("/api/paper/mode", json={"enabled": True})
     assert runtime.kernel.paper_mode_enabled is True
 

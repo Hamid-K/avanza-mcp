@@ -10,9 +10,12 @@ from avanza.constants import TransactionsDetailsType
 
 from avanza_mcp import avanza_ext, utils
 from avanza_mcp.market_data import (
+    broker_listing,
+    broker_listings_conflict,
     broker_payload_json_error,
     broker_payload_orderbook_ids,
     broker_verified_currency_metadata,
+    currency_metadata_evidence,
     display_symbol,
     infer_currency_from_metadata,
     iso_from_any_timestamp,
@@ -89,6 +92,71 @@ def _invalid_payload_record(
         **failure,
     }
 
+
+def read_broker_orderbook(avanza: Any, orderbook_id: str) -> dict[str, Any]:
+    """Fetch native listing details without attaching the requested ID to the reply."""
+    get_book = getattr(avanza, "get_order_book", None)
+    if get_book is None:
+        return {}
+    try:
+        payload = payload_to_json_safe(get_book(orderbook_id))
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    return payload if type(payload) is dict else {}
+
+
+def read_market_guide(avanza: Any, orderbook_id: str) -> Any:
+    try:
+        return avanza_ext.avanza_private_get(avanza, f"/_api/market-guide/stock/{orderbook_id}", options={})
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def instrument_listing_metadata(avanza: Any, orderbook_id: str, quote_payload: Any) -> dict[str, Any]:
+    """Prefer verified guide units; a missing guide may be filled by the exact native book."""
+    guide_payload = read_market_guide(avanza, orderbook_id)
+    failure = _invalid_payload_currency_metadata(guide_payload, "MARKET_GUIDE_EXPLICIT_CURRENCY")
+    if failure:
+        return failure
+    guide = metadata_from_market_guide_payload(orderbook_id, guide_payload) if guide_payload else {}
+    guide_listing = broker_listing(orderbook_id, guide_payload)
+    quote_listing = broker_listing(orderbook_id, quote_payload)
+    data = {} if currency_metadata_evidence(guide)[2] else read_broker_orderbook(avanza, orderbook_id)
+    book = broker_listing(orderbook_id, data, require_root=True)
+    if broker_listings_conflict(book, guide_listing, quote_listing):
+        return merged_orderbook_metadata(guide, {"currency_conflicts": [{"type": "BROKER_LISTING_CONFLICT"}]})
+    if book.identity != "EXACT":
+        return guide
+
+    unit = data.get("currency")
+    currency = broker_verified_currency_metadata(
+        currency=unit,
+        source="AVANZA_ORDERBOOK_EXPLICIT_CURRENCY",
+        orderbook_id=orderbook_id,
+        raw_payload=data,
+        observed_orderbook_ids=book.ids,
+        currency_path=(),
+    )
+    if currency["currency_verified"]:
+        quote = quote_payload or {}
+        units = (nested_value(quote, "quote", "currency"), quote.get("currency"), guide.get("currency"))
+        if any(code and str(code).strip().upper() != currency["currency"] for code in units):
+            currency["currency_conflicts"] = [{"type": "CURRENCY_CROSS_BRANCH_CONFLICT"}]
+        elif not guide_listing.ids:
+            # Do not backfill an unbound guide's ID. Use the book on its own.
+            guide = {}
+    metadata = {
+        "orderbook_id": orderbook_id,
+        "ticker": book.symbol,
+        "market": book.market,
+        "name": data.get("name"),
+        "country_code": data.get("countryCode"),
+        "instrument_type": data.get("instrumentType"),
+        **currency,
+    }
+    return merged_orderbook_metadata(guide, metadata)
+
+
 def stoploss_instrument_metadata(
     avanza: Any,
     order_book_id: str,
@@ -149,31 +217,9 @@ def stoploss_instrument_metadata(
             },
         )
 
-    guide_metadata: dict[str, Any] = {}
-    try:
-        guide_payload = avanza_ext.avanza_private_get(
-            avanza,
-            f"/_api/market-guide/stock/{order_book_id}",
-            options={},
-        )
-        guide_failure = _invalid_payload_currency_metadata(
-            guide_payload,
-            "MARKET_GUIDE_EXPLICIT_CURRENCY",
-        )
-        if guide_failure is not None:
-            guide_metadata = {"orderbook_id": order_book_id, **guide_failure}
-            metadata = merged_orderbook_metadata(metadata, guide_metadata)
-        elif type(guide_payload) is dict and guide_payload:
-            guide_metadata = metadata_from_market_guide_payload(order_book_id, guide_payload)
-            metadata = merged_orderbook_metadata(metadata, guide_metadata)
-    except Exception:
-        guide_metadata = {}
-
+    listing = instrument_listing_metadata(avanza, order_book_id, market_payload)
     required_core_fields = ("name", "ticker", "market", "country_code", "instrument_type", "currency")
-    guide_complete = bool(guide_metadata.get("currency_verified") is True) and all(
-        guide_metadata.get(key) for key in required_core_fields
-    )
-    if not guide_complete:
+    if not currency_metadata_evidence(listing)[2] or not all(listing.get(key) for key in required_core_fields):
         try:
             hits = flattened_search_hits(avanza.search_for_stock(order_book_id, 15))
             rows = normalized_search_rows(hits, query=order_book_id)
@@ -212,17 +258,7 @@ def stoploss_instrument_metadata(
                 )
         except Exception:
             pass
-    if guide_metadata:
-        metadata = merged_orderbook_metadata(metadata, guide_metadata)
-        if any(
-            conflict.get("type") == "ORDERBOOK_ID_MISMATCH"
-            for conflict in guide_metadata.get("currency_conflicts", [])
-            if isinstance(conflict, dict)
-        ):
-            metadata.pop("_currency_evidence_token", None)
-            metadata.pop("_currency_evidence_payload_sha256", None)
-            metadata["currency_verified"] = False
-    return merged_orderbook_metadata(metadata, {})
+    return merged_orderbook_metadata(metadata, listing)
 
 
 def to_plain_dict(value: Any) -> dict[str, Any]:
@@ -655,16 +691,10 @@ def transactions_items(payload: Any) -> tuple[list[dict[str, Any]], str | None]:
 
 
 def transaction_account_id(item: dict[str, Any]) -> str:
-    account = item.get("account")
-    account_data = account if isinstance(account, dict) else {}
-    return str(
-        account_data.get("id")
-        or account_data.get("accountId")
-        or item.get("accountId")
-        or item.get("account_id")
-        or item.get("accountNumber")
-        or ""
-    )
+    try:
+        return native_account_id(item, item.get("accountNumber"))
+    except ValueError:
+        return ""
 
 
 def transaction_account_name(item: dict[str, Any]) -> str:
@@ -682,17 +712,22 @@ def transaction_matches_filters(
     executed_only: bool,
     account_name: str | None = None,
 ) -> bool:
-    if account_id:
-        item_account_id = transaction_account_id(item)
-        if item_account_id and item_account_id != account_id:
+    side = str(item.get("type") or "").upper()
+    if account_id and transaction_account_id(item) != account_id:
+        # Legacy cash/activity display can carry only an account name. This
+        # exception is never execution evidence and cannot override native IDs.
+        if (executed_only or side in {"BUY", "SELL"} or not account_name
+                or any(item.get(k) is not None for k in ("accountId", "account_id", "accountNumber"))
+                or any(nested_value(item, "account", k) not in ("", None)
+                       for k in ("id", "accountId", "account_id"))
+                or compact_filter_text(transaction_account_name(item)) != compact_filter_text(account_name)):
             return False
-        item_account_name = transaction_account_name(item)
-        if not item_account_id and item_account_name and account_name:
-            if compact_filter_text(item_account_name) != compact_filter_text(account_name):
-                return False
     if not executed_only:
         return True
-    return str(item.get("type", "")).upper() in {"BUY", "SELL"}
+    states = _transaction_states(item)
+    return (side in {"BUY", "SELL"} and all(item.get(k) in ("", None, side) for k in ("side", "transactionType"))
+            and not any(key in item and item[key] is not False for key in ("cancelled", "canceled"))
+            and item.get("cancelDate") in (None, "") and len(states) <= 1 and states <= _BOOKED_TRANSACTION_STATES)
 
 
 def transaction_history_row(item: dict[str, Any]) -> tuple[Any, ...]:
@@ -827,13 +862,10 @@ def stop_loss_trigger_percent(item: dict[str, Any]) -> float | None:
 
 
 def transaction_order_book_id(item: dict[str, Any]) -> str:
-    return str(
-        nested_value(item, "orderbook", "id")
-        or item.get("orderBookId")
-        or item.get("order_book_id")
-        or nested_value(item, "instrument", "orderbook", "id")
-        or ""
-    )
+    try:
+        return native_book_id(item, required=False)
+    except ValueError:
+        return ""
 
 
 def transaction_stock_name(item: dict[str, Any]) -> str:
@@ -1038,7 +1070,11 @@ def transaction_matches_instrument_filters(
 ) -> bool:
     if not transaction_matches_filters(item, account_id, executed_only, account_name=account_name):
         return False
-    if orderbook_id and transaction_order_book_id(item) != str(orderbook_id):
+    try:
+        book = native_book_id(item, required=False)
+    except ValueError:
+        return False
+    if orderbook_id and book != str(orderbook_id):
         return False
     if not name_matches_filter(transaction_stock_name(item), instrument_name):
         return False

@@ -216,6 +216,48 @@ def audit(kernel, *, account=ACCOUNT, context=None, **options):
     return kernel.execute_mcp_tool(TOOL, arguments)
 
 
+def test_reachability_refresh_does_not_explain_changed_exposure(kernel, monkeypatch):
+    broker = SyntheticBroker([position()], [stop(side="BUY", volume=2)])
+    context = attach(kernel, broker)
+    seed_metadata(kernel, broker, context)
+    monkeypatch.setattr(kernel, "orderbook_quotes_snapshot",
+                        lambda ids, **kw: {"quotes": [{"orderbook_id": b, "last": 100} for b in ids]})
+    tool = "avanza_recovery_reachability"
+    scope = {"account_id": ACCOUNT}
+    before = kernel.execute_mcp_tool(tool, scope)
+    assert before["governance_complete"]
+    broker.portfolio["withOrderbook"][0]["volume"]["value"] = 9
+    changed = kernel.execute_mcp_tool(tool, scope)
+    assert changed["complete"] and not changed["governance_complete"]
+    assert "POSITION_PLAN_LIVE_EVIDENCE_STALE" in changed["instruments"][0]["unresolved_governance_issues"]
+    broker.stops.clear()
+    empty = kernel.execute_mcp_tool(tool, scope)
+    assert empty["instruments"] == [] and empty["active_buy_count"] == 0
+
+
+@pytest.mark.parametrize("source", ["held", "stop", "side"])
+def test_audit_cannot_infer_zero_from_missing_quantity_or_side(kernel, source):
+    broker, _ = prepared(kernel)
+    if source == "held":
+        del broker.portfolio["withOrderbook"][0]["volume"]
+    elif source == "stop":
+        broker.stops[0]["order"]["volume"] = 0
+    else:
+        del broker.stops[0]["order"]["type"]
+    with pytest.raises(ValueError, match="quantity|side"):
+        audit(kernel)
+
+
+def test_partial_regular_sell_uses_only_outstanding_shares(kernel):
+    broker = SyntheticBroker([position(volume=6)], orders=[
+        {**order(side="SELL", volume=10, status="PARTIALLY_FILLED"), "filledVolume": 4}
+    ])
+    attach(kernel, broker)
+    exact = kernel.exact_position_exposure(broker, ACCOUNT, {"1001"})
+    assert exact["1001"]["open_sell_volume"] == 6
+    assert canonical_rows(audit(kernel))["1001"]["open_sell_volume"] == 6
+
+
 def canonical_rows(result):
     return {row["orderbook_id"]: row for row in result["position_strategy"]["positions"]}
 
@@ -372,6 +414,35 @@ def test_full_fresh_audit_preserves_account_checkpoint_and_findings(kernel, comp
     assert kernel.mcp_write_enabled is False
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_target_counter_distinguishes_missing_decisions_no_sell_and_partial_coverage(kernel, compact):
+    books = ("1011", "1012", "1013", "1014", "1015")
+    broker = SyntheticBroker([position(book) for book in books],
+                             [stop(book, volume=2) for book in books[:4]])
+    context = attach(kernel, broker)
+    seed_metadata(kernel, broker, context)
+    # Book 1015 has a current explicit no-stop decision. Book 1016 has no
+    # decision at all. Neither should be fabricated into a target of zero.
+    broker.portfolio["withOrderbook"].append(position("1016"))
+    broker.stops.pop(0)
+    broker.stops[0]["order"]["volume"] = 1
+    broker.stops[1]["order"]["volume"] = 3
+
+    result = audit(kernel, context=context, compact=compact)
+    summary = result["position_strategy"]
+    rows = canonical_rows(result)
+    expected = {"1011": "NO_ACTIVE_SELL", "1012": "UNDERCOVERED", "1013": "OVERCOVERED",
+                "1014": "MATCHED", "1015": "NOT_APPLICABLE", "1016": "MISSING"}
+    assert {book: r["broker_sell_protection"]["target_coverage_state"] for book, r in rows.items()} == expected
+    assert rows["1011"]["broker_sell_protection"]["protection_target_antal"] == 2
+    assert rows["1016"]["broker_sell_protection"]["protection_target_antal"] is None
+    assert summary["broker_sell_protection"]["target_coverage_state_counts"] == dict.fromkeys(expected.values(), 1)
+    assert summary["strategy_target_coverage_mismatch_orderbook_ids"] == ["1011", "1012", "1013", "1016"]
+    assert summary["broker_sell_protection"]["strategy_target_mismatch_position_count"] == 4
+    assert rows["1013"]["campaign_compliance"]["status"] == "LIMIT_BREACH"
+    assert not summary["campaign_review_complete"] and not result["governance_review_eligible"]
+
+
 def test_focused_audit_excludes_unrelated_exposure_and_closed_plans(kernel):
     broker, context = prepared(kernel, books=("1001", "1002", "1003"))
     broker.portfolio["withOrderbook"] = broker.portfolio["withOrderbook"][:2]
@@ -384,6 +455,9 @@ def test_focused_audit_excludes_unrelated_exposure_and_closed_plans(kernel):
     selected = audit(kernel, context=context, orderbook_id=1001)
     assert full["complete"] is False
     assert full["position_strategy"]["stale_plan_orderbook_ids"] == ["1003"]
+    assert full["order_error_count"] == 1
+    assert full["order_errors"][0]["remaining_volume"] is None
+    assert canonical_rows(full)["1002"]["open_buy_volume"] == 3
     assert_monitor_only(selected, scope="INSTRUMENT", requested=["1001"])
     assert selected["scoped_complete"] is selected["scoped_governance_complete"] is True
     assert set(canonical_rows(selected)) == {"1001"}

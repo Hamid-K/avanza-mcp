@@ -12,7 +12,6 @@ from typing import Any
 
 from avanza_mcp import update_check
 from avanza_mcp.config import APP_VERSION, AUTH_ERROR_LOG_THROTTLE_SECONDS
-from avanza_mcp.rendering import open_order_items
 from avanza_mcp.update_check import is_version_outdated
 from avanza_mcp.utils import is_unauthorized_http_error
 
@@ -63,9 +62,10 @@ class CoreRefreshMixin:
             self._finish_live_refresh_cycle()
             return
 
+        context = self.tenant_sessions.get(active_session_id)
+        avanza = context.avanza if context else self.avanza
         try:
-            avanza = self.require_connection()
-            selected_account_id = self.selected_account_id
+            selected_account_id = context.selected_account_id if context else self.selected_account_id
             data = avanza.get_accounts_positions()
             if not isinstance(data, dict):
                 raise RuntimeError(f"Unexpected portfolio response type: {type(data).__name__}")
@@ -77,8 +77,8 @@ class CoreRefreshMixin:
             stoplosses = avanza.get_all_stop_losses()
             try:
                 orders = avanza.get_orders()
-            except Exception:
-                orders = []
+            except Exception as exc:
+                orders = exc
             elapsed = time.perf_counter() - started
             if not self.safe_call_from_thread(
                 self._apply_live_refresh_payload,
@@ -89,14 +89,25 @@ class CoreRefreshMixin:
                 orders,
                 elapsed,
                 active_session_id,
+                avanza,
             ):
                 self._finish_live_refresh_cycle()
         except Exception as exc:
+            self.safe_call_from_thread(self.mark_order_refresh_unavailable, active_session_id, avanza)
             if is_unauthorized_http_error(exc):
                 self.safe_call_from_thread(self.mark_tenant_session_auth_expired_if_confirmed, active_session_id, exc)
             else:
                 self.safe_call_from_thread(self.write_log, f"[red]Live refresh failed:[/red] {exc}")
             self._finish_live_refresh_cycle()
+
+    def mark_order_refresh_unavailable(self, session_id: str | None, source: Any) -> None:
+        context = self.tenant_sessions.get(session_id)
+        if context is None or context.avanza is not source:
+            return
+        context.invalidate_open_orders()
+        if session_id == self.active_session_id:
+            self.latest_open_order_items = []
+            self.on_state_changed("orders")
 
     def _finish_live_refresh_cycle(self) -> None:
         with self.live_refresh_lock:
@@ -116,18 +127,20 @@ class CoreRefreshMixin:
                 if session_id == active_session_id:
                     continue
                 try:
-                    overview = context.avanza.get_overview()
-                    portfolio = context.avanza.get_accounts_positions()
-                    stoplosses = context.avanza.get_all_stop_losses()
+                    avanza = context.avanza
+                    overview = avanza.get_overview()
+                    portfolio = avanza.get_accounts_positions()
+                    stoplosses = avanza.get_all_stop_losses()
                     try:
-                        orders = context.avanza.get_orders()
+                        orders = avanza.get_orders()
                     except Exception as exc:
                         self.safe_call_from_thread(
                             self.debug_log,
                             f"background_session_refresh({session_id}) orders fetch failed: {exc}",
                         )
-                        orders = []
+                        orders = exc
                 except Exception as exc:
+                    self.safe_call_from_thread(self.mark_order_refresh_unavailable, session_id, avanza)
                     if is_unauthorized_http_error(exc):
                         self.safe_call_from_thread(self.mark_tenant_session_auth_expired_if_confirmed, session_id, exc)
                     else:
@@ -144,7 +157,10 @@ class CoreRefreshMixin:
                         portfolio,
                         stoplosses,
                         orders,
+                        avanza,
                     )
+                else:
+                    self.safe_call_from_thread(self.mark_order_refresh_unavailable, session_id, avanza)
         finally:
             with self.background_session_heartbeat_lock:
                 self.background_session_heartbeat_inflight = False
@@ -222,21 +238,23 @@ class CoreRefreshMixin:
         orders: Any,
         elapsed: float,
         session_id: str | None,
+        source: Any = None,
     ) -> None:
         """Headless default: update caches and notify; widget hosts override to render."""
         if self.mcp_scope_depth > 0:
             self.live_refresh_deferred_by_mcp_scope = True
             self._finish_live_refresh_cycle()
             return
-        if session_id and self.active_session_id and session_id != self.active_session_id:
+        if session_id != self.active_session_id or (source is not None and source is not self.avanza):
             self._finish_live_refresh_cycle()
             return
         if session_id:
             self.update_tenant_session_data_cache(session_id, None, data, stoplosses, orders)
-        self.mark_tenant_session_auth_ok(session_id)
         self.latest_portfolio_data = data if isinstance(data, dict) else None
-        self.latest_stoploss_items = [item for item in stoplosses if isinstance(item, dict)] if isinstance(stoplosses, list) else []
-        self.latest_open_order_items = [item for item in open_order_items(orders) if isinstance(item, dict)]
+        context = self.active_tenant_session()
+        snapshot = context.account_snapshots.get(self.selected_account_id) if context else None
+        self.latest_stoploss_items = list(snapshot.stoploss_items) if snapshot else []
+        self.latest_open_order_items = list(snapshot.open_order_items) if snapshot else []
         if self.debug_mode:
             self.debug_log(f"refresh_selected_account_live(background): {elapsed:.3f}s")
         self.on_state_changed("portfolio")

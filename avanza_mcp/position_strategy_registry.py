@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from avanza_mcp.rendering import open_order_remaining_volume
 from avanza_mcp.stoploss_strategy_registry import stoploss_strategy_fingerprint
 from avanza_mcp.utils import scalar_number
 
@@ -102,6 +104,8 @@ _OPEN_ORDER_EXPOSURE_FIELDS = {
     "open_buy_count",
     "open_sell_count",
 }
+# Row attestations detect a changed order, but are not numeric fingerprint fields.
+_OPEN_ORDER_DRIFT_FIELDS = _OPEN_ORDER_EXPOSURE_FIELDS | {"open_order_rows"}
 _POSITION_AUDIT_EXCEPTION_ALLOWED_FIELDS = {"holding"}
 _POSITION_AUDIT_EXCEPTION_KINDS = {
     "USER_CONTROLLED_ALLOCATION",
@@ -110,13 +114,17 @@ _POSITION_AUDIT_EXCEPTION_KINDS = {
 _TERMINAL_ORDER_STATUSES = {
     "CANCELLED",
     "CANCELED",
+    "COMPLETED",
     "DELETED",
+    "ERROR",
+    "EXECUTED",
     "EXPIRED",
     "FAILED",
     "FAULTY",
     "FELAKTIG",
     "FILLED",
     "REJECTED",
+    "SETTLED",
 }
 _REQUIRED_PLAN_TEXT_FIELDS = (
     "instrument",
@@ -719,6 +727,10 @@ def _broker_sell_protection_evaluation(row: dict[str, Any], *, now: datetime | N
         target is None or retained is None
     ):
         target_coverage_status = "MISSING"
+    elif (classification == "CALIBRATED_STOP_PROFIT_LADDER"
+          and active_sell_volume <= target
+          and _normalized_number(active_sell_volume + fingerprint["open_sell_volume"]) > target):
+        target_coverage_status = "OVERCOMMITTED"
     elif classification == "CALIBRATED_STOP_PROFIT_LADDER" and (
         active_sell_volume < _normalized_number(target)
     ):
@@ -732,6 +744,10 @@ def _broker_sell_protection_evaluation(row: dict[str, Any], *, now: datetime | N
             "ROW_MISMATCH" if "active_sell_rows" in row.get("position_strategy_mismatches", [])
             else "MATCHED"
         )
+    elif material_stop_eligible and not (
+        evidence_status == "CURRENT" and protection_choice == "DELIBERATELY_UNPROTECTED_CORE"
+    ):
+        target_coverage_status = "MISSING"
     else:
         target_coverage_status = "NOT_APPLICABLE"
 
@@ -752,6 +768,10 @@ def _broker_sell_protection_evaluation(row: dict[str, Any], *, now: datetime | N
         "broker_sell_protected": bool(material_stop_eligible and has_active_sell),
         "broker_sell_fully_protected": fully_protected,
         "strategy_target_coverage_status": target_coverage_status,
+        "target_coverage_state": (
+            "NO_ACTIVE_SELL" if target_coverage_status == "UNDERCOVERED" and not has_active_sell
+            else target_coverage_status
+        ),
         "strategy_target_coverage_complete": (
             target_coverage_status in {"MATCHED", "NOT_APPLICABLE"}
         ),
@@ -840,8 +860,13 @@ def _row_side(row: dict[str, Any]) -> str:
     return _normalized_token(row.get("side") or row.get("Side"))
 
 
-def _row_volume(row: dict[str, Any]) -> float:
-    return _normalized_number(row.get("volume", row.get("Volume")))
+def _exposure_sum(previous: float, quantity: Decimal) -> float:
+    """Do not round away outstanding shares in the aggregate fingerprint."""
+    total = Decimal(str(previous)) + quantity
+    value = round(float(total), 8)
+    if Decimal(str(value)) != total:
+        raise ValueError("Unrepresentable live exposure quantity.")
+    return value
 
 
 def _row_stop_loss_id(row: dict[str, Any]) -> str:
@@ -859,7 +884,7 @@ def _is_active_stop(row: dict[str, Any]) -> bool:
 
 
 def _is_active_open_order(row: dict[str, Any]) -> bool:
-    status = _normalized_token(row.get("status") or row.get("Status"))
+    status = _normalized_token(row.get("status") or row.get("Status") or row.get("state"))
     return status not in _TERMINAL_ORDER_STATUSES
 
 
@@ -901,27 +926,22 @@ def _validated_existing_campaign(value: Any) -> dict[str, Any] | None:
     missing = [field for field in _CAMPAIGN_REQUIRED_FIELDS if field not in value]
     if missing:
         raise ValueError("Existing campaign is incomplete: " + ", ".join(missing))
-    if not str(value["campaign_id"] or "").strip() or not str(
-        value["approval_source_id"] or ""
-    ).strip():
+    if not all(isinstance(value[key], str) and value[key].strip() for key in ("campaign_id", "approval_source_id")):
         raise ValueError("Existing campaign needs stable identity and approval source.")
     numbers: dict[str, Decimal] = {}
     for field in _CAMPAIGN_REQUIRED_FIELDS[1:5]:
         raw = value[field]
-        parsed = scalar_number(raw)
-        if isinstance(raw, bool) or parsed is None or not math.isfinite(parsed) or parsed < 0:
-            raise ValueError(f"Existing campaign {field} must be nonnegative Antal.")
-        numbers[field] = Decimal(str(parsed))
+        numbers[field] = _quantity(raw, f"Existing campaign {field}")
     baseline = numbers["approved_baseline_antal"]
     floor = numbers["frozen_core_floor_antal"]
     allowance = numbers["cumulative_sale_allowance_antal"]
     consumed = numbers["sale_consumed_before_history_antal"]
     if baseline <= 0 or floor > baseline or allowance > baseline - floor or consumed > allowance:
         raise ValueError("Existing campaign baseline, floor, or sale allowance conflicts.")
-    return deepcopy(value)
+    return value
 
 
-def _campaign_consumed(campaign: dict, history: list) -> Decimal:
+def _campaign_consumed(campaign: dict, history: list | None) -> Decimal:
     """Charge only sales after this immutable baseline; legacy campaigns start at row zero."""
     offset = campaign.get("baseline_history_offset", 0)
     if not isinstance(history, list) or type(offset) is not int or not 0 <= offset <= len(history):
@@ -931,11 +951,24 @@ def _campaign_consumed(campaign: dict, history: list) -> Decimal:
     ):
         raise ValueError("Campaign history preceding the baseline has changed.")
     consumed = Decimal(str(campaign["sale_consumed_before_history_antal"]))
-    for i in range(offset, len(history)):
-        row = history[i]
+    seen = set()
+    for i, row in enumerate(history):
         if not isinstance(row, dict):
             raise ValueError("Invalid campaign sale history.")
-        consumed += _quantity(row.get("source_antal"), "campaign history sale")
+        ids = _sale_source_ids(row)
+        if (not all(ids) or not seen.isdisjoint(ids)
+            or "source_transactions" not in row and (
+                row.get("source_transaction_id") != ids[0] or ids[0].lower().startswith("intra-day-")
+            )):
+            raise ValueError("Missing, ambiguous or repeated campaign sale source.")
+        seen.update(ids)
+        if i >= offset:
+            sold = _quantity(row.get("source_antal"), "campaign history sale")
+            if not sold or ("source_transactions" in row and sold != sum(
+                _quantity(fill.get("source_antal"), "booked sale") for fill in row["source_transactions"]
+            )):
+                raise ValueError("Inconsistent booked campaign sale quantity.")
+            consumed += sold
     return consumed
 
 
@@ -1073,21 +1106,54 @@ def _baseline_terms(scope, prior, live, item, baseline_at, baseline_day, last_ar
     return _validated_existing_campaign(campaign), float(consumed)
 
 
-def _campaign_audit_status(entry: dict[str, Any]) -> str:
-    """Derive campaign evidence for legacy v1 rows without changing the registry."""
-
+def _campaign_audit(entry: dict, live: dict) -> dict:
+    """Compare live exposure with the frozen floor and recorded gross sale history."""
     campaign = entry.get("campaign")
-    if campaign is not None:
-        try:
-            _validated_existing_campaign(campaign)
-            if _campaign_consumed(campaign, entry.get("campaign_history", [])) > Decimal(str(campaign["cumulative_sale_allowance_antal"])):
-                return "BASELINE_UNSET"
-        except ValueError:
-            return "BASELINE_UNSET"
-        return "CURRENT"
-    if entry.get("campaign_history") or entry.get("mixed_reconciliation_history"):
-        return "BASELINE_UNSET"
-    return "NOT_TRACKED"
+    if campaign is None:
+        baseline = "BASELINE_UNSET" if entry.get("campaign_history") or entry.get("mixed_reconciliation_history") else "NOT_TRACKED"
+        return {"baseline_status": baseline, "status": baseline}
+    try:
+        _validated_existing_campaign(campaign)
+    except ValueError:
+        return {"baseline_status": "INVALID", "status": "UNVERIFIED", "issues": ["INVALID_BASELINE"]}
+
+    floor = _quantity(campaign["frozen_core_floor_antal"], "frozen floor")
+    allowance = _quantity(campaign["cumulative_sale_allowance_antal"], "sale allowance")
+    held = _quantity(live["holding"], "live holding")
+    pending = _quantity(live["active_sell_volume"], "active SELL") + _quantity(live["open_sell_volume"], "regular SELL")
+    issues = []
+    if held < floor:
+        issues.append("HELD_BELOW_FROZEN_FLOOR")
+    if pending and held - pending < floor:
+        issues.append("PENDING_SELL_BREACHES_FROZEN_FLOOR")
+    limit_breach = bool(issues)
+    if entry.get("holding") != live["holding"]:
+        issues.append("INVENTORY_CHANGE_UNVERIFIED")
+    try:
+        consumed = _campaign_consumed(campaign, entry.get("campaign_history"))
+    except ValueError:
+        consumed = None
+        issues.append("SALE_HISTORY_UNVERIFIED")
+    else:
+        if consumed > allowance:
+            issues.append("GROSS_SALES_EXCEED_ALLOWANCE")
+            limit_breach = True
+        if pending and consumed + pending > allowance:
+            issues.append("PENDING_SELL_EXCEEDS_REMAINING_ALLOWANCE")
+            limit_breach = True
+
+    return {
+        "baseline_status": "RECORDED",
+        "status": "LIMIT_BREACH" if limit_breach else "UNVERIFIED" if issues else "CURRENT",
+        "issues": issues,
+        "held_antal": float(held),
+        "frozen_core_floor_antal": float(floor),
+        "pending_sell_antal": float(pending),
+        "held_after_all_sells_antal": float(held - pending),
+        "cumulative_sale_allowance_antal": float(allowance),
+        "recorded_gross_sales_antal": float(consumed) if consumed is not None else None,
+        "allowance_after_all_sells_antal": float(allowance - consumed - pending) if consumed is not None else None,
+    }
 
 
 def _review_tip(entry: dict) -> dict | None:
@@ -1737,9 +1803,7 @@ def build_position_strategy_live_states(
         if _row_account_id(position) not in {"", account_token}:
             continue
         state = ensure(_row_orderbook_id(position), _row_stock(position))
-        state["holding"] = _normalized_number(
-            state["holding"] + _normalized_number(position.get("volume"))
-        )
+        state["holding"] = _exposure_sum(state["holding"], _quantity(position.get("volume"), "holding"))
 
     for stoploss in stoplosses:
         if _row_account_id(stoploss) not in {"", account_token}:
@@ -1748,17 +1812,18 @@ def build_position_strategy_live_states(
             continue
         side = _row_side(stoploss)
         if side not in {"BUY", "SELL"}:
-            continue
+            raise ValueError("Active stop has no unambiguous side.")
+        quantity = _quantity(stoploss.get("volume", stoploss.get("Volume")), "active stop volume")
+        if not quantity:
+            raise ValueError("Active stop needs a positive volume.")
         state = ensure(_row_orderbook_id(stoploss), _row_stock(stoploss))
         volume_key = "active_buy_volume" if side == "BUY" else "active_sell_volume"
         count_key = "active_buy_count" if side == "BUY" else "active_sell_count"
-        state[volume_key] = _normalized_number(
-            state[volume_key] + _row_volume(stoploss)
-        )
+        state[volume_key] = _exposure_sum(state[volume_key], quantity)
         state[count_key] += 1
         exact = state["orderbook_id"] in stop_fingerprint_books
         if side == "SELL" or exact:
-            row = {"stop_loss_id": _row_stop_loss_id(stoploss) or None, "antal": _row_volume(stoploss)}
+            row = {"stop_loss_id": _row_stop_loss_id(stoploss) or None, "antal": float(quantity)}
             if exact:
                 fp = row["broker_fingerprint"] = stoploss_strategy_fingerprint(stoploss)
                 row["native_row_sha256"] = _digest({"status": "ACTIVE", **fp, "currency": stoploss.get("currency"),
@@ -1768,16 +1833,33 @@ def build_position_strategy_live_states(
     for order in open_orders:
         if _row_account_id(order) not in {"", account_token}:
             continue
+        if "remaining_volume" in order:
+            raw = order["remaining_volume"]
+        else:
+            native = order
+            if "Volume" in order or "Status" in order:
+                native = {**order, "volume": order.get("volume", order.get("Volume")),
+                          "status": order.get("status", order.get("Status"))}
+            raw = open_order_remaining_volume(native)
+        remaining = _quantity(raw, "regular order remaining volume")
         if not _is_active_open_order(order):
+            if remaining:
+                raise ValueError("Terminal regular order has unresolved outstanding volume.")
             continue
+        if not remaining:
+            raise ValueError("Non-terminal regular order has no outstanding volume.")
         side = _row_side(order)
         if side not in {"BUY", "SELL"}:
-            continue
+            raise ValueError("Working regular order has no unambiguous side.")
         state = ensure(_row_orderbook_id(order), _row_stock(order))
         volume_key = "open_buy_volume" if side == "BUY" else "open_sell_volume"
         count_key = "open_buy_count" if side == "BUY" else "open_sell_count"
-        state[volume_key] = _normalized_number(state[volume_key] + _row_volume(order))
+        state[volume_key] = _exposure_sum(state[volume_key], remaining)
         state[count_key] += 1
+        if _native_digest(order.get("native_row_sha256")):
+            state.setdefault("open_order_rows", []).append({
+                "order_id": order.get("order_id"), "native_row_sha256": order["native_row_sha256"],
+            })
 
     for state in states.values():
         state["active_sell_rows"].sort(
@@ -3446,6 +3528,17 @@ class PositionStrategyRegistry:
         ]
         history = entry.get("mixed_reconciliation_history")
         tip = _review_tip(entry)
+        if tip and tip.get("current_orders"):
+            expected = [(r["order_id"], r["native_row_sha256"]) for r in tip["current_orders"]]
+            actual = live_state.get("open_order_rows", [])
+            if (not isinstance(actual, list) or not all(isinstance(r, dict) for r in actual)
+                or Counter((r.get("order_id"), r.get("native_row_sha256")) for r in actual) != Counter(expected)):
+                mismatches.append("open_order_rows")
+        elif (fingerprint["open_buy_count"] or fingerprint["open_sell_count"]) and any(
+            step["proof"].get("current_orders") for step in entry.get("exposure_review_history", ())
+        ):
+            # A later aggregate-only review cannot silently replace an attestation.
+            mismatches.append("open_order_rows")
         if tip and "current_buy_stops" in tip:
             for key, field in (("current_stops", "active_sell_rows"), ("current_buy_stops", "active_buy_rows")):
                 expected = {r["stop_loss_id"]: r["native_row_sha256"] for r in tip[key]}
@@ -3512,7 +3605,8 @@ class PositionStrategyRegistry:
                 },
             }
         )
-        enriched["position_strategy"]["campaign_status"] = _campaign_audit_status(entry)
+        compliance = enriched["campaign_compliance"] = _campaign_audit(entry, fingerprint)
+        enriched["position_strategy"]["campaign_status"] = compliance["status"]
         exception = entry.get("audit_exception")
         mismatch_fields = set(mismatches)
         allowed_fields = (
@@ -3650,7 +3744,7 @@ class PositionStrategyRegistry:
         open_order_drift = [
             row
             for row in mismatches
-            if _OPEN_ORDER_EXPOSURE_FIELDS.intersection(
+            if _OPEN_ORDER_DRIFT_FIELDS.intersection(
                 row.get("position_strategy_mismatches", [])
             )
         ]
@@ -3708,10 +3802,20 @@ class PositionStrategyRegistry:
             for row in enriched
             if (row.get("campaign_history_count", 0) > 0
                 or row.get("mixed_reconciliation_count", 0) > 0
-                or row in active_sell_positions)
-            and (row.get("position_strategy") or {}).get("campaign_status")
-            != "CURRENT"
+                or row.get("active_sell_count", 0) or row.get("open_sell_count", 0)
+                or any((row.get("position_strategy") or {}).get(key) is not None
+                       for key in ("campaign", "protection_target_antal", "pending_protection")))
+            and row.get("campaign_compliance", {}).get("baseline_status") != "RECORDED"
         ]
+        campaign_violations = [
+            row["orderbook_id"] for row in enriched
+            if row.get("campaign_compliance", {}).get("status") in {"LIMIT_BREACH", "UNVERIFIED"}
+        ]
+        unobserved_campaigns = [book for book in stale_ids if planned[book].get("campaign") is not None]
+        campaign_review_complete = bool(
+            registry_available
+            and not (campaign_baseline_unset or campaign_violations or unobserved_campaigns or not_found_ids)
+        )
         protection_classification_complete = registry_available and not (
             protection_missing
             or protection_invalid
@@ -3763,17 +3867,19 @@ class PositionStrategyRegistry:
             )
             is not True
         ]
-        strategy_target_mismatches = [
-            row
-            for row in enriched
-            if ((row["broker_sell_protection"].get("material_stop_eligible")
-                 and row["broker_sell_protection"].get("broker_sell_present"))
+        target_population = [
+            row for row in enriched
+            if (row["broker_sell_protection"]["material_stop_eligible"]
+                or row["broker_sell_protection"]["protection_target_antal"] is not None
                 or (row.get("position_strategy") or {}).get("pending_protection") is not None)
-            and row["broker_sell_protection"].get(
-                "strategy_target_coverage_status"
-            )
-            != "MATCHED"
         ]
+        strategy_target_mismatches = [
+            row for row in target_population
+            if not row["broker_sell_protection"]["strategy_target_coverage_complete"]
+        ]
+        target_states = Counter(
+            row["broker_sell_protection"]["target_coverage_state"] for row in material_stop_eligible
+        )
         active_sell_row_count = sum(
             int(row.get("active_sell_count") or 0) for row in enriched
         )
@@ -3839,12 +3945,12 @@ class PositionStrategyRegistry:
             protection_classification_governance_complete
             and broker_sell_presence_complete
             and strategy_target_coverage_complete
-            and not campaign_baseline_unset
+            and campaign_review_complete
         )
         complete = bool(
             strict_fingerprint_complete
             and protection_complete
-            and not campaign_baseline_unset
+            and campaign_review_complete
         )
         return {
             "account_id": account_token,
@@ -3887,9 +3993,10 @@ class PositionStrategyRegistry:
             "campaign_not_tracked_active_sell_orderbook_ids": [
                 row["orderbook_id"] for row in campaign_not_tracked_active_sell
             ],
-            "campaign_review_complete": bool(
-                registry_available and not campaign_baseline_unset
-            ),
+            "campaign_review_complete": campaign_review_complete,
+            "campaign_compliance_issue_count": len(campaign_violations),
+            "campaign_compliance_issue_orderbook_ids": campaign_violations,
+            "unobserved_campaign_orderbook_ids": unobserved_campaigns,
             "broker_protection_review_required": bool(zero_sell_material),
             "protection_review_required": not protection_complete,
             "protection_complete": protection_complete,
@@ -3910,15 +4017,10 @@ class PositionStrategyRegistry:
                 "fully_protected_position_count": len(
                     broker_sell_fully_protected
                 ),
-                "strategy_target_matched_position_count": sum(
-                    row["broker_sell_protection"].get(
-                        "strategy_target_coverage_status"
-                    )
-                    == "MATCHED"
-                    for row in material_stop_eligible
-                ),
-                "strategy_target_mismatch_position_count": len(
-                    strategy_target_mismatches
+                "target_coverage_state_counts": dict(target_states),
+                "strategy_target_matched_position_count": target_states["MATCHED"],
+                "strategy_target_mismatch_position_count": (
+                    len(material_stop_eligible) - target_states["MATCHED"] - target_states["NOT_APPLICABLE"]
                 ),
                 "active_sell_position_count": len(active_sell_positions),
                 "active_sell_row_count": active_sell_row_count,
@@ -4135,6 +4237,9 @@ class PositionStrategyRegistry:
             "non_stop_eligible_evidence_incomplete_orderbook_ids": [
                 row["orderbook_id"] for row in non_stop_evidence_incomplete
             ],
+            "strategy_target_coverage_state_counts": dict(Counter(
+                row["broker_sell_protection"]["target_coverage_state"] for row in target_population
+            )),
             "strategy_target_coverage_mismatch_count": len(
                 strategy_target_mismatches
             ),

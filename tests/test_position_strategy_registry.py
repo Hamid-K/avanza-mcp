@@ -2878,6 +2878,124 @@ def _baseline_request(*states, pct=0.75):
     }
 
 
+def test_reviewed_marker_below_frozen_floor_blocks_even_an_exact_zero_sell_audit(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic.json")
+    state = live_state(holding=1, active_buy_volume=0, active_buy_count=0, active_sell_volume=0, active_sell_count=0)
+    marker = candidate(state)
+    marker.pop("no_stop_exception_evidence")
+    marker["protection_classification"] = "MARKER_EXCEPTION"
+    registry.register_many_existing([marker], **_REVIEW)
+    plan = registry._data["accounts"]["acc-1"]["positions"]["ob-1"]
+    plan["campaign"] = {
+        "campaign_id": "original", "approval_source_id": "fixture",
+        "approved_baseline_antal": 8, "frozen_core_floor_antal": 6,
+        "cumulative_sale_allowance_antal": 2, "sale_consumed_before_history_antal": 0,
+    }
+    registry._save_locked()
+    before = registry.path.read_bytes()
+
+    audit = registry.reconcile_account("acc-1", [{"orderbook_id": "ob-1", "volume": 1}], [], [])
+    row = audit["positions"][0]
+    assert audit["strict_fingerprint_complete"] and audit["protection_complete"]
+    assert row["position_strategy"]["campaign_status"] == "LIMIT_BREACH"
+    limits = row["campaign_compliance"]
+    assert limits["baseline_status"] == "RECORDED" and limits["issues"] == ["HELD_BELOW_FROZEN_FLOOR"]
+    assert (limits["held_antal"], limits["frozen_core_floor_antal"], limits["pending_sell_antal"]) == (1, 6, 0)
+    assert audit["campaign_baseline_unset_count"] == 0
+    assert audit["campaign_compliance_issue_orderbook_ids"] == ["ob-1"]
+    assert not audit["campaign_review_complete"] and not audit["complete"] and not audit["governance_review_eligible"]
+    assert registry.path.read_bytes() == before
+
+
+def test_campaign_combines_all_outstanding_sells_and_charges_gross_sales_despite_rebuy(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic.json")
+    state = live_state(holding=12, active_buy_volume=0, active_buy_count=0, active_sell_volume=3)
+    registry.register_many_existing([candidate(state)], **_REVIEW)
+    args = _baseline_request(state, pct=0.5)
+    token = registry.register_campaign_baselines(**args)["fingerprint"]
+    registry.register_campaign_baselines(**args, expected_fingerprint=token, confirm=True)
+    after = {**state, "holding": 9, "active_sell_volume": 0, "active_sell_count": 0}
+    reviewed = sale_transition_candidate(registry, state, after)
+    # This synthetic transition follows the immutable baseline.
+    timestamp = datetime.now(timezone.utc).isoformat()
+    reviewed["campaign_transition"]["source_transaction_at"] = reviewed["verified_sell_source"]["executed_at"] = timestamp
+    registry.register_many_existing([reviewed], **_REVIEW)
+    before = registry.path.read_bytes()
+    stops = [{"orderbook_id": "ob-1", "status": "ACTIVE", "side": "SELL", "volume": 1, "stop_loss_id": sid}
+             for sid in ("stop-a", "stop-b")]
+    regular = {"orderbook_id": "ob-1", "status": "OPEN", "side": "SELL", "Volume": 9, "remaining_volume": 1}
+    open_buy = {**regular, "side": "BUY", "Volume": 20, "remaining_volume": 20}
+
+    def check(held, remaining):
+        orders = [{**regular, "remaining_volume": remaining}, open_buy]
+        return registry.reconcile_account("acc-1", [{"orderbook_id": "ob-1", "volume": held}], stops, orders)
+
+    exact = check(9, 1)["positions"][0]["campaign_compliance"]
+    assert exact["status"] == "CURRENT" and exact["held_after_all_sells_antal"] == 6
+    assert exact["recorded_gross_sales_antal"] == 3 and exact["allowance_after_all_sells_antal"] == 0
+    short = check(9, 2)["positions"][0]["campaign_compliance"]
+    assert short["pending_sell_antal"] == 4 and short["issues"] == [
+        "PENDING_SELL_BREACHES_FROZEN_FLOOR", "PENDING_SELL_EXCEEDS_REMAINING_ALLOWANCE",
+    ]
+    rebought = check(15, 2)
+    limits = rebought["positions"][0]["campaign_compliance"]
+    assert limits["recorded_gross_sales_antal"] == 3 and limits["allowance_after_all_sells_antal"] == -1
+    assert limits["issues"] == ["INVENTORY_CHANGE_UNVERIFIED", "PENDING_SELL_EXCEEDS_REMAINING_ALLOWANCE"]
+    assert not rebought["campaign_review_complete"] and registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("history,issue,charged", [
+    ([{"source_transaction_id": "sale-a", "source_antal": 3}], "GROSS_SALES_EXCEED_ALLOWANCE", 3),
+    ([{"source_transaction_id": "sale-a", "source_antal": 1}] * 2, "SALE_HISTORY_UNVERIFIED", None),
+    (None, "SALE_HISTORY_UNVERIFIED", None),
+])
+def test_bad_historical_allowance_is_not_cleared_by_matching_live_terms(tmp_path, history, issue, charged):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic.json")
+    state = live_state(holding=10, active_sell_volume=0, active_sell_count=0, active_buy_volume=0, active_buy_count=0)
+    registry.register_many_existing([candidate(state)], **_REVIEW)
+    plan = registry._data["accounts"]["acc-1"]["positions"]["ob-1"]
+    plan["campaign"] = {
+        "campaign_id": "legacy", "approval_source_id": "fixture",
+        "approved_baseline_antal": 10, "frozen_core_floor_antal": 8,
+        "cumulative_sale_allowance_antal": 2, "sale_consumed_before_history_antal": 0,
+    }
+    plan["campaign_history"] = history
+    registry._save_locked()
+    before = registry.path.read_bytes()
+
+    audit = registry.reconcile_account("acc-1", [{"orderbook_id": "ob-1", "volume": 10}], [], [])
+    limits = audit["positions"][0]["campaign_compliance"]
+    assert limits["baseline_status"] == "RECORDED" and limits["issues"] == [issue]
+    assert limits["recorded_gross_sales_antal"] == charged
+    assert limits["status"] == ("UNVERIFIED" if charged is None else "LIMIT_BREACH")
+    assert audit["strict_fingerprint_complete"] and not audit["campaign_review_complete"]
+    assert registry.path.read_bytes() == before
+
+
+def test_recorded_target_does_not_vanish_when_holding_drops_to_one_share(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic.json")
+    registry.register_many_existing([candidate()], **_REVIEW)
+    audit = registry.reconcile_account("acc-1", [{"orderbook_id": "ob-1", "volume": 1}], [], [])
+    assert audit["strategy_target_coverage_mismatch_orderbook_ids"] == ["ob-1"]
+    assert audit["strategy_target_coverage_state_counts"] == {"NO_ACTIVE_SELL": 1}
+    assert audit["campaign_baseline_unset_orderbook_ids"] == ["ob-1"]
+    broker = audit["broker_sell_protection"]
+    assert broker["eligible_position_count"] == 0 and broker["target_coverage_state_counts"] == {}
+    assert not audit["strategy_target_coverage_complete"]
+
+
+def test_regular_sell_only_needs_baseline_and_unknown_remaining_is_not_zero(tmp_path):
+    registry = PositionStrategyRegistry(tmp_path / "synthetic.json")
+    order = {"orderbook_id": "ob-1", "status": "OPEN", "side": "SELL", "Volume": 9, "remaining_volume": 1}
+    positions = [{"orderbook_id": "ob-1", "volume": 1}]
+    result = registry.reconcile_account("acc-1", positions, [], [order])
+    assert result["campaign_baseline_unset_orderbook_ids"] == ["ob-1"] and not result["campaign_review_complete"]
+    assert result["broker_sell_protection"]["active_sell_row_count"] == 0
+    assert result["positions"][0]["open_sell_volume"] == 1
+    with pytest.raises(ValueError, match="remaining volume"):
+        registry.reconcile_account("acc-1", positions, [], [{**order, "remaining_volume": None}])
+
+
 def test_campaign_baseline_sale_limits_are_immutable_and_audit_turns_current(tmp_path):
     registry = PositionStrategyRegistry(tmp_path / "plans.json")
     a = live_state()

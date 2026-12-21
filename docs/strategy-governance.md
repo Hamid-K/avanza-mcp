@@ -132,7 +132,7 @@ lot, contradiction, expiry and revalidation requirements.
 Each reviewed campaign needs a stable identity, approved baseline quantity,
 target/band, **absolute core Antal floor**, cumulative tactical-sale allowance,
 attributed sales and recoveries, and next review. These are required review
-facts, not claims that new registry fields already exist.
+facts. Check baseline evidence separately from current inventory compliance.
 
 Derive the existing 75% quality-core or 50% high-beta retained-floor convention
 from the approved campaign baseline, rounding the retained floor upward to
@@ -278,13 +278,26 @@ Validate proposed strategy changes with a timestamped **decision-only shadow
 log**, not automatic paper or live orders. Do not fabricate a backtest, tune
 targets to hide missed moves, or claim success from a governance streak alone.
 
+## Disposition and evidence precedence
+
+Consult the dated private mandate register before old notes. Each sale needs
+a stock-specific decision. No rebound or split is mandatory. A later BUY
+requires a unique, evidenced allocation before receiving recovery credit.
+Separate the event date, the time the event was actually observed, the
+investment review and the next check. Missed or unverified steps remain open.
+
+Pension and monitoring-only accounts retain separate policy scopes. Establish
+fund eligibility independently. An owner's tolerance on one holding is not a
+cash reserve, portfolio limit or capital commitment. A review never resets
+a historical floor or transforms an owner's manual disposition into a new order.
+
 ## Implementation Backlog
 
 | Audit finding | Adopted review requirement | Machine work still needed |
 |---|---|---|
 | F1, F10 | Four axes; dimensionally correct debt and outcome scorecard | Typed economic state, target/debt calculation and outcome gates |
 | F2 | Typed entry purpose and labelled percentage reference | Signed continuation representation and mirror/validator tests |
-| F3 | Absolute campaign floor and cumulative sale allowance | Campaign identity/baseline migration and sequential exposure validation |
+| F3 | Absolute campaign floor and cumulative sale allowance | Recorded campaigns check held and remaining SELL exposure; historical migration and missing history still require review |
 | F4 | Independent pre-sale BUY stress, or confirmed-fill-first review | Explicit dependency capability check and worst-case regression tests |
 | F5 | Dated source, decision and expiry checks | Semantic/time freshness instead of ID-only stale detection |
 | F6 | Exact lifecycle including no-ID rejection and ambiguous state | Unified durable lifecycle ingestion and idempotent reconciliation |
@@ -292,9 +305,8 @@ targets to hide missed moves, or claim success from a governance streak alone.
 | F8, F9 | Explicit books, deadlines and honest monitoring coverage | Reviewed migration, incremental monitoring and scheduler consolidation |
 | Zero-SELL false green | Separate classification completeness from account-level position counts and per-orderbook held/protected `Antal`; fail material H>1 no-stop rows to review | Implemented in contract `2026-09-12.position-protection-v2`: closed current/expiring no-stop evidence, exact calibrated target plus retained-core Antal, token-SELL/under/overcoverage rejection, and dated `NON_STOP_ELIGIBLE` capability evidence. Metadata never creates broker coverage; the active MCP bridge must load the changed runtime before its readback is authoritative. |
 
-Only the zero-SELL typed-evidence and exact-target slice above is implemented.
-Items still described as pending remain open until separately approved
-implementation and tests prove them. The implemented zero-SELL gate does not
-itself migrate live registries, create broker protection, or repair the
-underlying portfolio gaps. Do not migrate live registries from this document
-alone or relax a validator to manufacture completion.
+Implemented controls include typed no-stop evidence, target checks even
+without an outstanding SELL, frozen campaign reconciliation and assessment of
+sequential SELL exposure. None proves a profitable strategy, allocates a
+later trade by coincidence, migrates existing plans or creates protection.
+Preserve incomplete evidence and never relax a validator to manufacture completion.

@@ -280,6 +280,8 @@ def classify_recovery_governance(
     )
 
     plan_issues: list[str] = []
+    if position_plan.get("live_evidence_current") is False:
+        plan_issues.append("POSITION_PLAN_LIVE_EVIDENCE_STALE")
     expected_account_id = str(position_plan.get("account_id") or "").strip()
     expected_orderbook_id = str(position_plan.get("orderbook_id") or "").strip()
     expected_buy_volume = _number(position_plan.get("active_buy_volume"))

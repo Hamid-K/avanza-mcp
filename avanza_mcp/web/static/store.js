@@ -12,7 +12,7 @@ export const store = reactive({
   accounts: [],
   selectedAccountId: null,
   portfolio: null, // { rows, metrics, realtime }
-  openOrders: [],
+  orderView: null,
   stoplosses: [],
   paperStoplosses: [],
   activityLog: [],
@@ -106,8 +106,28 @@ export function applySessions(payload) {
   applySessionAccent();
 }
 
-watch(() => [store.activeSessionId, store.selectedAccountId, store.auth.authenticated],
-  invalidateMcpStatus, { flush: "sync" });
+watch(() => [store.activeSessionId, store.selectedAccountId, store.auth.authenticated], () => {
+  invalidateMcpStatus();
+  store.orderView = null;
+  store.stoplosses = [];
+  store.paperStoplosses = [];
+}, { flush: "sync" });
+
+function matchesSelectedAccount(payload) {
+  return !!store.activeSessionId && !!store.selectedAccountId
+    && payload?.tenant_session_id === store.activeSessionId
+    && scopeId(payload.account_id) === scopeId(store.selectedAccountId);
+}
+
+export function applyOrderView(payload) {
+  if (matchesSelectedAccount(payload)) store.orderView = payload;
+}
+
+export function applyStoplosses(payload) {
+  if (!matchesSelectedAccount(payload)) return;
+  store.stoplosses = payload.items || [];
+  store.paperStoplosses = payload.paper_items || [];
+}
 
 const MCP_LOG_LIMIT = 500;
 
@@ -125,14 +145,11 @@ export function handleWsFrame(frame) {
       }
       break;
     case "orders":
-      if (payload) store.openOrders = payload.items || [];
+      applyOrderView(payload);
       bumpHistoryRevision();
       break;
     case "stoplosses":
-      if (payload) {
-        store.stoplosses = payload.items || [];
-        store.paperStoplosses = payload.paper_items || [];
-      }
+      applyStoplosses(payload);
       bumpHistoryRevision();
       break;
     case "paper":

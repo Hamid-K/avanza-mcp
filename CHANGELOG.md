@@ -10,6 +10,10 @@
   `/avanza-review on` protects the coordinator; the advisor has a 25-request
   cap. Incomplete reviews stay blocked. Reload the UI and start a fresh OMP
   session to activate the new workflow.
+- Added [guarded startup examples](docs/clients.md#guarded-startup-in-omp)
+  and a [read-only campaign check](docs/mcp-performance.md#registry-and-campaign-checks).
+  The instructions distinguish a rejected command or missing field from a
+  completed check against booked executions.
 
 - Reorganized the [README](README.md) around safe setup, example prompts,
   two interactive workflow diagrams and a tool reference grouped by profile.
@@ -32,6 +36,17 @@
   and recovery details are optional. OMP runs financial reviews explicitly
   rather than attaching background reviewers to each worker.
 
+- Restored U.S. session checks against Nasdaq’s current holiday schedule and
+  NYSE’s footnoted calendar. Calendar diagnostics now distinguish download
+  failures from invalid schedules. An open exchange does not certify trading
+  eligibility or halt clearance.
+
+- U.S. venue checks can resolve missing tickers and exchanges from the
+  matching Avanza order book. An unknown session is no longer reported as
+  outside regular hours. Quotes and monetary stop checks can use an explicit
+  order-book currency when guide evidence is missing. Account-side trading
+  status and halt clearance still require independent evidence.
+
 ## 0.2.52 - 2026-12-16
 
 - Campaign replay recognizes paired dividend withholding debits by posting
@@ -48,6 +63,20 @@
 - Same-day sale reviews show unbooked fills separately without recovery credit.
   A complete no-halt report no longer blocks an otherwise verified regular
   session. An incomplete RSS feed still cannot establish halt clearance.
+
+## 0.2.50 - 2026-12-14
+
+- Reviewed actions now check the same account through cleanup. Account order
+  views separate unavailable data from an empty book and distinguish fund,
+  paper and working regular orders. MCP mode is `paper_trading_enabled`;
+  `paper_supported` describes capability.
+- Cost reports retain distinct fills and flag unconverted amounts. Sale
+  reviews keep unallocated purchases, outstanding quantities and actual
+  restoration separate. Campaign audits now report breached floors even when
+  no SELL remains.
+- Private verification reads one pinned release without regenerating evidence.
+  Regeneration is a separate explicit operation. A dated inventory can now
+  distinguish absent, flat, unverified and historical exposures.
 
 - Added registry-only reconciliation for frozen campaigns with mixed booked
   fills or active BUY stops. It preserves gross sale charges and the frozen
