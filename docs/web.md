@@ -38,10 +38,16 @@ The dashboard uses a two-row top toolbar: account/session state and metrics
 on the first row, then workspace tabs plus Orders, Transactions,
 TradingView lists, Research candidates, Order, and Stop-Loss actions on the second row. Ongoing
 Orders is followed by the chart row, then Activity and MCP Live in a separate
-bounded log row. Logs scroll independently and auto-follow new entries only
-while already at the bottom, including after their buffers reach capacity.
+bounded log row. Activity follows new entries while you are near the bottom.
 The main/side, portfolio/order, chart-width, log-height, and Activity/MCP Live
 splits are drag-resizable and persisted in the browser's local storage.
+
+**MCP Live** on the dashboard and **MCP Log** on the MCP tab share two
+browser preferences. Turn on **Newest first** to put new events at the top
+instead of the bottom. **Auto-scroll** is on by default and follows the newest
+event in either order. Turn it off to read earlier entries without losing
+your place as new events arrive. The buffer keeps the last 500 events.
+Re-enable auto-scroll to jump to the latest one.
 
 The chart row contains account Performance and a resizable Asset preview.
 Click an asset name in portfolio holdings, TradingView lists, or Research

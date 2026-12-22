@@ -2,14 +2,14 @@
 import { defineComponent, computed, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { store } from "../store.js";
 import { highlightLog } from "../loghl.js";
+import McpLog from "./McpLog.js";
 
 export default defineComponent({
   name: "ActivityLog",
+  components: { McpLog },
   setup() {
     const entries = computed(() => store.activityLog || []);
-    const mcpEntries = computed(() => store.mcpLog || []);
     const appHost = ref(null);
-    const mcpHost = ref(null);
     const panelHost = ref(null);
     const rowHost = ref(null);
     const activityWidth = ref(loadWidth());
@@ -83,16 +83,12 @@ export default defineComponent({
       window.removeEventListener("pointerup", stopConsoleResize);
     }
 
-    function follow(hostRef) {
-      return async () => {
-        const element = hostRef.value;
-        const shouldFollow = !element || element.scrollTop + element.clientHeight >= element.scrollHeight - 24;
-        await nextTick();
-        if (shouldFollow && hostRef.value) hostRef.value.scrollTop = hostRef.value.scrollHeight;
-      };
-    }
-    watch(() => entries.value.at(-1), follow(appHost), { immediate: true });
-    watch(() => mcpEntries.value.at(-1), follow(mcpHost), { immediate: true });
+    watch(() => entries.value.at(-1), async () => {
+      const element = appHost.value;
+      const shouldFollow = !element || element.scrollTop + element.clientHeight >= element.scrollHeight - 24;
+      await nextTick();
+      if (shouldFollow && appHost.value) appHost.value.scrollTop = appHost.value.scrollHeight;
+    }, { immediate: true });
     onMounted(() => {
       resizeObserver = new ResizeObserver(() => {
         const measured = Math.round(panelHost.value?.getBoundingClientRect().height || 0);
@@ -102,7 +98,7 @@ export default defineComponent({
     });
     onUnmounted(() => { stopConsoleResize(); resizeObserver?.disconnect(); });
 
-    return { entries, mcpEntries, appHost, mcpHost, panelHost, panelStyle, rowHost, rowStyle, height, setHeight, startHeightResize, startConsoleResize, highlightLog };
+    return { entries, appHost, panelHost, panelStyle, rowHost, rowStyle, height, setHeight, startHeightResize, startConsoleResize, highlightLog };
   },
   template: `
     <section ref="panelHost" class="panel log-panel" :style="panelStyle" aria-label="Activity and MCP logs">
@@ -121,13 +117,7 @@ export default defineComponent({
         <div class="resize-bar vertical console-splitter" role="separator" aria-label="Resize Activity and MCP Live logs"
              @pointerdown="startConsoleResize"></div>
         <div class="console-pane mcp-pane">
-          <div class="panel-title"><h2>MCP Live</h2><span class="muted">{{ mcpEntries.length }}</span></div>
-          <div ref="mcpHost" class="log-scroll mono" aria-live="polite">
-            <div v-if="!mcpEntries.length" class="muted" style="padding: 8px">MCP tool calls stream here when the bridge is active.</div>
-            <div v-for="(entry, i) in mcpEntries" :key="i" class="log-line">
-              <span class="muted">{{ entry.timestamp }}</span> <span v-html="highlightLog(entry.message)"></span>
-            </div>
-          </div>
+          <McpLog title="MCP Live" />
         </div>
       </div>
       <div class="resize-bar horizontal log-height-resizer" role="separator" aria-label="Resize log height" aria-orientation="horizontal"

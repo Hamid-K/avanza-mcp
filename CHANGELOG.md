@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Web: **Newest first** and **Auto-scroll** now control both the dashboard's
+  MCP Live feed and the MCP tab's log. The browser remembers both settings.
+
 - Review v2 separates operational observation from disarmed governance.
   Reviewers can check registry and campaign proposals without write access,
   request compact evidence and validate a generated, pinned handoff. No

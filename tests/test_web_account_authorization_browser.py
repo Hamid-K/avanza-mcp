@@ -229,7 +229,7 @@ def test_selected_account_authorize_and_revoke_atomic_paper_mode(authorization_b
     page = fixture.page
     assert page.locator(".live-auth-label").inner_text() == "Personal savings"
     assert page.locator(".live-auth-count").inner_text() == "0 of 4 authorized"
-    assert page.get_by_role("checkbox").count() == 2
+    assert page.locator(".live-auth-strip").get_by_role("checkbox").count() == 0
     page.locator(".mcp-log-panel").get_by_text("Synthetic existing MCP event", exact=False).wait_for()
     page.get_by_role("button", name="Authorize account", exact=True).click()
     settled(page)
@@ -273,12 +273,13 @@ def test_read_write_off_revokes_every_account_without_restoring_on_enable(author
     page = fixture.page
     page.get_by_role("button", name="Enable all", exact=True).click()
     settled(page)
-    page.get_by_role("checkbox").nth(1).uncheck()
+    read_write = page.get_by_role("checkbox", name="Read/Write mode")
+    read_write.uncheck()
     settled(page)
     assert page.locator(".live-auth-count").inner_text() == "0 of 4 authorized"
     assert page.get_by_role("button", name="Authorize account", exact=True).is_disabled()
     assert page.get_by_role("button", name="Enable all", exact=True).is_disabled()
-    page.get_by_role("checkbox").nth(1).check()
+    read_write.check()
     settled(page)
     assert page.locator(".live-auth-count").inner_text() == "0 of 4 authorized"
     assert writes(page, "/api/mcp/read-write") == [{"enabled": False}, {"enabled": True}]

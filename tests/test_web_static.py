@@ -288,8 +288,6 @@ def test_activity_log_lives_under_ongoing_orders_and_scrolls_independently():
     css = (STATIC_DIR / "styles" / "components.css").read_text()
 
     assert app_shell.index("<OpenOrdersPanel") < app_shell.index("<ActivityLog")
-    assert "appHost" in activity and "mcpHost" in activity
-    assert "shouldFollow" in activity
     assert "startConsoleResize" in activity
     assert ".log-scroll" in css and "overflow: auto" in css
     assert "--activity-log-width" in css

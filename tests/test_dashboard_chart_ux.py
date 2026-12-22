@@ -86,14 +86,10 @@ def test_dashboard_sizing_and_follow_contract_is_wired():
     assert shell.index('class="dashboard-charts"') < shell.index("<ActivityLog")
     assert "performanceChartWidth" in shell and "performanceChartHeight" in shell
     assert shell.index('event.key === "Escape" && maximizedChart.value') < shell.index('event.target.matches("input, select, textarea")')
-    assert "entries.value.at(-1)" in logs and "mcpEntries.value.at(-1)" in logs
-    assert "immediate: true" in logs and "scrollHeight - 24" in logs
     assert "avanza.web.layout.logHeight" in logs
     assert "Resize log height" in logs and "max-height: 800px" in css
     assert "requested_resolution" in asset and "available_resolutions" in asset
     assert "assetChartHeight" in asset and "toggle-maximize" in asset
-    mcp = (STATIC / "components/McpPanel.js").read_text()
-    assert "store.mcpLog.at(-1)" in mcp and "scrollHeight - 24" in mcp
 
 
 @pytest.mark.parametrize("viewport", VIEWPORTS, ids=["desktop", "mobile"])
@@ -290,21 +286,83 @@ def test_effective_interval_and_period_switch_clear_previous_availability(previe
     assert_nonblank_chart(page, panel)
 
 
-def test_standalone_mcp_tail_follow_and_dashboard_remount(preview_browser, tmp_path, playwright):
+@pytest.mark.parametrize("viewport", VIEWPORTS, ids=["desktop", "mobile"])
+def test_mcp_log_order_and_auto_scroll_across_views(preview_browser, tmp_path, playwright, viewport):
     page = preview_browser.page
+    page.set_viewport_size(viewport)
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/mcp/log"):
         page.get_by_role("tab", name="MCP", exact=True).click()
-    playwright.expect(page.get_by_role("heading", name="MCP Log", exact=True)).to_be_visible()
+    panel = page.locator(".mcp-log-panel")
+    playwright.expect(panel.get_by_role("heading", name="MCP Log", exact=True)).to_be_visible()
+    newest = panel.get_by_role("checkbox", name="Newest first")
+    follow = panel.get_by_role("checkbox", name="Auto-scroll")
+    host = panel.locator(".log-scroll")
+    lines = host.locator(".log-line")
     fill_logs(page)
-    host = page.locator(".mcp-log-panel .log-scroll")
     assert host.evaluate("node => node.scrollHeight > node.clientHeight")
     assert host.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1")
-    append_logs(page)
-    assert host.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1")
+    assert lines.first.inner_text().endswith("line 0")
+    assert lines.last.inner_text().endswith("line 499")
     host.evaluate("node => node.scrollTop = 100")
     append_logs(page)
-    assert host.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop > 24")
-    page.locator(".mcp-log-panel").screenshot(path=str(tmp_path / "standalone-mcp-log.png"))
+    assert host.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1")
+
+    # New rows and evicted rows have different heights. Pausing must preserve
+    # the visible event, not just the numeric scroll offset or the buffer size.
+    def reading_position():
+        return host.evaluate("""node => {
+            const top = node.getBoundingClientRect().top;
+            const row = [...node.children].find(el => el.getBoundingClientRect().bottom > top + 2);
+            return [row.textContent, row.getBoundingClientRect().top - top];
+        }""")
+
+    for reverse in (False, True):
+        newest.set_checked(reverse)
+        settle(page)
+        if reverse:
+            assert host.evaluate("node => node.scrollTop") == 0
+            assert "wrapped diagnostic" in lines.first.inner_text()
+        follow.uncheck()
+        host.evaluate("node => node.scrollTop = node.scrollHeight / 2")
+        before = reading_position()
+        append_logs(page)
+        after = reading_position()
+        assert after[0] == before[0] and after[1] == pytest.approx(before[1], abs=1)
+        assert lines.count() == 500
+        follow.check()
+        settle(page)
+        if reverse:
+            assert host.evaluate("node => node.scrollTop") == 0
+        else:
+            assert host.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1")
+
+    host.evaluate("node => node.scrollTop = 100")
+    append_logs(page)
+    assert host.evaluate("node => node.scrollTop") == 0
+    assert page.evaluate("""async () => {
+        const {store} = await import('/static/store.js');
+        return store.mcpLog[0].message;
+    }""") == "Synthetic MCP line 4"
+    assert panel.evaluate("node => node.scrollWidth <= node.clientWidth + 1")
+    panel.screenshot(path=str(tmp_path / "standalone-mcp-log.png"))
+
+    follow.uncheck()
     page.get_by_role("tab", name="Dashboard", exact=True).click()
+    live = page.locator(".mcp-pane")
+    playwright.expect(live.get_by_role("checkbox", name="Newest first")).to_be_checked()
+    playwright.expect(live.get_by_role("checkbox", name="Auto-scroll")).not_to_be_checked()
+    assert "wrapped diagnostic" in live.locator(".log-line").first.inner_text()
+    assert log_geometry(page)["panes"][0]["tailGap"] <= 1
+    page.reload()
+    playwright.expect(live.get_by_role("checkbox", name="Newest first")).to_be_checked()
+    playwright.expect(live.get_by_role("checkbox", name="Auto-scroll")).not_to_be_checked()
+    fill_logs(page)
+    assert live.locator(".log-line").first.inner_text().endswith("line 499")
+    live.get_by_role("checkbox", name="Auto-scroll").check()
+    newest_live = live.locator(".log-scroll")
+    newest_live.evaluate("node => node.scrollTop = 100")
+    append_logs(page)
+    assert newest_live.evaluate("node => node.scrollTop") == 0
+    live.get_by_role("checkbox", name="Newest first").uncheck()
     settle(page)
-    assert all(pane["tailGap"] <= 1 for pane in log_geometry(page)["panes"])
+    assert log_geometry(page)["panes"][1]["tailGap"] <= 1

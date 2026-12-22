@@ -1,17 +1,17 @@
 // MCP management: bridge toggle, R/W, live-trading arming, token, log stream.
-import { defineComponent, ref, onMounted, computed, nextTick, watch } from "vue";
+import { defineComponent, onMounted, computed } from "vue";
 import { api } from "../api.js";
 import { hydrateMcp } from "../actions.js";
 import { store, toast, captureMcpContext, isMcpContextCurrent,
   invalidateMcpStatus, applyMcpStatus } from "../store.js";
-import { highlightLog } from "../loghl.js";
+import McpLog from "./McpLog.js";
 
 export default defineComponent({
   name: "McpPanel",
+  components: { McpLog },
   setup() {
     const busy = computed(() => store.mcpBusy);
     const error = computed(() => store.mcpError);
-    const logHost = ref(null);
     const status = computed(() => store.mcp);
     const pending = computed(() => store.mcpPending || store.mcpContextPending);
     const activeSession = computed(() => store.sessions.find((session) => session.session_id === store.activeSessionId));
@@ -78,17 +78,10 @@ export default defineComponent({
       catch { toast("Clipboard unavailable", "warning"); }
     }
 
-    watch(() => store.mcpLog.at(-1), async () => {
-      const element = logHost.value;
-      const shouldFollow = !element || element.scrollTop + element.clientHeight >= element.scrollHeight - 24;
-      await nextTick();
-      if (shouldFollow && logHost.value) logHost.value.scrollTop = logHost.value.scrollHeight;
-    }, { immediate: true });
-
     onMounted(refreshStatus);
-    return { store, status, busy, error, logHost,
+    return { store, status, busy, error,
              pending, selectedLabel, selectedState, selectedDisabled, enableAllDisabled, revokeAllDisabled,
-             authorizationState, toggleBridge, toggleReadWrite, armLive, revokeLive, copy, highlightLog };
+             authorizationState, toggleBridge, toggleReadWrite, armLive, revokeLive, copy };
   },
   template: `
     <div class="mcp-grid mcp-authorization">
@@ -155,13 +148,7 @@ export default defineComponent({
       </section>
 
       <section class="panel mcp-log-panel">
-        <div class="panel-title"><h2>MCP Log</h2><span class="muted">{{ store.mcpLog.length }}</span></div>
-        <div ref="logHost" class="log-scroll mono">
-          <div v-if="!store.mcpLog.length" class="muted" style="padding: 8px">Tool calls and bridge events appear here.</div>
-          <div v-for="(entry, i) in store.mcpLog" :key="i" class="log-line">
-            <span class="muted">{{ entry.timestamp }}</span> <span v-html="highlightLog(entry.message)"></span>
-          </div>
-        </div>
+        <McpLog title="MCP Log" />
       </section>
     </div>
   `,
