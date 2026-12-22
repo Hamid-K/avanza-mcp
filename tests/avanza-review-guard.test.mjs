@@ -184,6 +184,64 @@ test("explicit coordinator guard survives restart, retains cleanup, and denies s
   assert.equal(active.call("read", { path: "source.py" }), undefined);
 });
 
+test("a validated action prompts one explicit advisor task, not a reviewer on ordinary work", t => {
+  const root = project(t);
+  const coordinator = session(root);
+  coordinator.call("mcp__avanza_review_avanza_status", { review_startup: true });
+  blocked(coordinator.call("read", { path: "source.py" }));
+  const check = "mcp__avanza_cli_avanza_validate_review_packet";
+  const bytes = JSON.stringify({ packet: { action_review: { request: "synthetic" } } });
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const file = `output/day/handoff-${sha256}.json`;
+  writeFileSync(join(root, file), bytes, { mode: 0o600 });
+  const task = { agent: "advisor", task: `Check ${file} (SHA-256 ${sha256}).` };
+  const result = {
+    review_purpose: "action", local_rechecked: true, native_rechecked_at: "2026-03-10T20:30:01Z",
+    ready_for_review: true, review_accepted: false, advisor_task: task, validation_arguments: { handoff: { file, sha256 } },
+  };
+  const reply = (patch, input = { action_review: {} }) => coordinator.fire("tool_result", {
+    toolName: check, input, details: { structuredContent: { ok: true, result: { ...result, ...patch } } },
+  });
+  const stop = () => coordinator.fire("session_stop", { stop_hook_active: false });
+  reply({}, { handoff: { file, sha256 } });
+  reply({ ready_for_review: false });
+  reply({ native_rechecked_at: undefined });
+  reply({ local_rechecked: false });
+  coordinator.fire("tool_result", { toolName: "read", input: {}, content: [{ type: "text", text: JSON.stringify(result) }] });
+  assert.equal(stop(), undefined);
+  assert.match(reply({}).additionalContext, /advisor_task/);
+  assert.equal(stop().continue, true);
+  assert.equal(stop(), undefined);
+  reply({});
+  const dispatch = { tasks: [task] };
+  assert.equal(coordinator.call("task", dispatch), undefined);
+  coordinator.fire("tool_result", { toolName: "task", input: dispatch, isError: false });
+  assert.equal(stop(), undefined);
+  const reviewer = session(root, "advisor");
+  reviewer.fire("before_agent_start", { prompt: task.task });
+  assert.equal(reviewer.call("mcp__avanza_review_avanza_validate_review_packet", result.validation_arguments), undefined);
+  blocked(reviewer.call("mcp__avanza_review_avanza_validate_review_packet", { action_review: {} }));
+  assert.equal(reviewer.fire("session_stop", {}), undefined);
+});
+
+test("mounted operational dispatch works with passive review off and respects cancellation", t => {
+  const coordinator = session(project(t));
+  const command = `mcp-avanza_cli avanza validate_review_packet -j '{"action_review":{}}'`;
+  assert.equal(coordinator.call("bash", { command }), undefined);
+  blocked(coordinator.call("bash", { command: command + "; echo extra" }));
+  const sha256 = "a".repeat(64);
+  const payload = { ok: true, result: {
+    review_purpose: "action", local_rechecked: true, native_rechecked_at: "2026-03-10T20:30:01Z",
+    ready_for_review: true, review_accepted: false, advisor_task: { agent: "advisor" },
+    validation_arguments: { handoff: { file: `output/day/handoff-${sha256}.json`, sha256 } },
+  } };
+  const event = { toolName: "bash", input: { command }, content: [{ type: "text", text: JSON.stringify(payload) }] };
+  assert.equal(coordinator.fire("tool_result", { ...event, isError: true }), undefined);
+  assert.match(coordinator.fire("tool_result", event).additionalContext, /advisor_task/);
+  assert.equal(coordinator.fire("session_stop", { signal: AbortSignal.abort() }), undefined);
+  assert.equal(coordinator.fire("session_stop", {}), undefined);
+});
+
 test("installed OMP discovers the project extension without a prompt, provider, user profile or MCP", t => {
   const cwd = project(t);
   const mod = fileURLToPath(new URL("../.omp/extensions/avanza-review.js", import.meta.url));

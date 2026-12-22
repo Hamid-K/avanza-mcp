@@ -80,7 +80,7 @@ The dashed boxes mark manual steps the workflow replaces, not removed APIs or op
 
 The proxy forwards calls to the UI's token-protected localhost bridge. It cannot authenticate to Avanza on its own. Remote-only HTTP clients cannot register this stdio command directly. Check for **`review_version: 2`** in compact status and `avanza_review_registry` in both profiles. The dashboard package version is separate. If either check fails, the operator should reload the UI when safe and open a fresh client session. Do not bypass MCP.
 
-**Quick check in OMP:** enable `/avanza-review on` in a trading session. Use [one command per Bash call](docs/clients.md#guarded-startup-in-omp) and check the response before continuing. To check installation, stop at discovery. To test a campaign with authorized evidence, use the [read-only registry example](docs/mcp-performance.md#registry-and-campaign-checks). A missing argument means the check did not run.
+**Quick check in OMP:** compact startup on `avanza_review` activates the trading guard. Use [one command per Bash call](docs/clients.md#guarded-startup-in-omp) and check the response before continuing. To check installation, stop at discovery. To test a campaign with authorized evidence, use the [read-only registry example](docs/mcp-performance.md#registry-and-campaign-checks). A missing argument means the check did not run.
 
 | Profile | Who uses it | Boundary |
 |---|---|---|
@@ -117,7 +117,7 @@ Check `sources`, `book_count`, `returned_count`, `blockers` and per-instrument f
 
 ### Example prompts
 
-In OMP, run **`/avanza-review on`** before trading work and check `/avanza-review status`. The [project guard](docs/clients.md#omp) restricts tools, not trading permissions. It also activates on a named trading-worker dispatch. Start a separate developer session for code changes.
+The [OMP trading guard](docs/clients.md#omp) activates on compact review startup or dispatch of a named trading worker. `/avanza-review status` checks it. This is separate from the automatic advisor, which stays off. Start a separate developer session for code changes.
 
 **Developer session** — the default role, with no trading authority:
 
@@ -126,6 +126,12 @@ In OMP, run **`/avanza-review on`** before trading work and check `/avanza-revie
 **Read-only trading session** — only with the required private context installed:
 
 > Act as my trading assistant for this session. Review only the account scope I supplied privately. Verify the login, safety flags and booking window. Report changed holdings, failed orders, protection gaps, stale evidence and the next check. Do not authorize, preview, place or change orders, including paper orders.
+
+**On-demand order review** — in an assigned trading-assistant session:
+
+> Check the replacement order we discussed against my current orders and limits. Get an independent review. Don’t place anything yet.
+
+The coordinator handles [the review](docs/mcp-performance.md#on-demand-order-review) from a plain-language request. You do not need to prepare files, start an advisor or run commands. A subsequent “place that order” can approve the exact unchanged, reviewed ticket. A changed or ambiguous ticket needs clarification and renewed review.
 
 **Repeat review** — after a full capture:
 
@@ -138,7 +144,7 @@ The [provider entry point](INSTRUCTIONS/PROVIDER_ENTRYPOINT.md) is shared by `AG
 1. **Choose the purpose.** `governance` is the default. Live grants block a disarmed checkpoint. For observation during an authorized live session, explicitly use `review_mode: "operational"` throughout. It preserves safety flags and all other blockers, cannot certify governance and never changes permissions.
 2. **Capture once per scope.** The coordinator uses `avanza_portfolio_review` with explicit login, account and booking start. On the standard stdio profile, `pin_capture: true` privately saves the full result and returns a small `capture_ref`. Workers refresh independently with `view: "summary"`. For repeats use `view: "changes"` plus `previous_fingerprint`; inspect blockers, removals and shared changes. Neither projection is a report input.
 3. **Check the details.** Use `avanza_review_evidence` for exceptions and `avanza_review_price_path` for recorded stages. For registry maintenance, use `avanza_review_registry` with `describe`, then check the exact `registry_actions`. Never put metadata operations in a broker order list.
-4. **Build the handoff.** The analyst supplies decisions, not hashes. The offline `review` command binds them to the full capture and verified sources. Only `READY_FOR_REVIEW` can emit a `handoff-*.json`. If blocked, follow the returned field and next step rather than reading source code.
+4. **Build the handoff.** For a requested order, the coordinator uses `avanza_validate_review_packet` with `action_review` on standard stdio. It prepares the private handoff and checks fresh evidence. For a portfolio checkpoint, the offline `review` command still needs the complete historical and policy inputs. A consultation about audit findings cannot approve an order.
 5. **Challenge independently.** Use `avanza_validate_review_packet` with the handoff reference before referral, during independent review and again with the exact verdict. Revalidate offline too. Any change requires a new revision and fresh review. The reviewer never grants authorization; full audits, preflight and readback remain separate.
 
 [Review inputs and complete examples](docs/mcp-performance.md#deterministic-review-workflow) · [Packet and verdict fields](docs/mcp-performance.md#versioned-analyst-packet-and-verdict) · [Strategy governance](docs/strategy-governance.md)
@@ -244,7 +250,7 @@ The [standard catalog](avanza_mcp/mcp/catalog.py) has **96 tools**. The first gr
 | `avanza_review_registry` | Describe or validate position-plan registration, campaign reconciliation or baseline registration. Never writes or authorizes. |
 | `avanza_review_evidence` | Return the account exception index or fresh details for up to 20 instruments. |
 | `avanza_review_price_path` | Check recorded sale stages against verified completed daily bars. |
-| `avanza_validate_review_packet` | Recheck native evidence and validate a packet, predecessor and optional verdict. |
+| `avanza_validate_review_packet` | Recheck a packet and optional verdict. Standard stdio can also prepare an on-demand order handoff using `action_review`; reviewers cannot. |
 | `avanza_position_strategy_audit` | Check plans against holdings, stops and orders. Cached or scoped results cannot certify an account. |
 | `avanza_stoploss_strategy_audit` | Check live stop identities against durable local intent. |
 | `avanza_live_snapshot` | Monitor selected sections of account, order, quote and paper state. |

@@ -135,6 +135,7 @@ from avanza_mcp.rendering import (
     position_order_book_id,
     rows_as_dicts,
 )
+from avanza_mcp.review_action import action_evidence
 from avanza_mcp.review_contract import REGISTRY_TOOLS, exact_scope as review_scope, require, review_mode, text
 from avanza_mcp.review_delta import packet_evidence, project_capture
 from avanza_mcp.review_feedback import ReviewIssue, blocked_review, require_packet_inputs, review_steps
@@ -2496,7 +2497,17 @@ class CoreBridgeMixin:
                 changed = any(receipt_id in saved["receipts"] for saved in snapshot.review_indexes.values())
                 raise ReviewIssue("NATIVE_EVIDENCE_CHANGED" if changed else "RECEIPT_UNAVAILABLE", "receipt_sha256",
                                   "Obtain a new full capture and rebuild the packet. Never substitute a later receipt.")
-            evidence = packet_evidence(capture, arguments["dependency_fingerprint"], blockers=[])
+            if "action_review" in packet:
+                evidence = action_evidence(capture, packet["action_review"])
+                require(evidence["dependency_fingerprint"] == arguments["dependency_fingerprint"],
+                        "Action dependencies changed.")
+                # A first purchase has no holding, order or booking in the account snapshot.
+                for book in set(evidence["orderbook_ids"]) - index["books"].keys():
+                    if broker_listing(book, read_broker_orderbook(avanza, book), require_root=True).identity != "EXACT":
+                        raise ReviewIssue("ACTION_BOOK_UNVERIFIED", "orderbook_ids",
+                                          "Verify the requested instrument against an exact native order book.")
+            else:
+                evidence = packet_evidence(capture, arguments["dependency_fingerprint"], blockers=[])
             evidence["captured_at"] = original_time
             if "registry_actions" in packet:
                 check = review_registry(self, {**scope, "registry_actions": packet["registry_actions"]})

@@ -450,7 +450,7 @@ selected account's normalized inventory.
 | `avanza_portfolio_review` | Capture a fresh scoped booking window. Use `view=summary` for workers, `view=changes` for repeats or `pin_capture=true` on the standard proxy for a private full capture. |
 | `avanza_review_registry` | Describe or check exact registry and campaign proposals without confirmation or writes. See [registry checks](mcp-performance.md#registry-and-campaign-checks). |
 | `avanza_review_price_path` | Observe completed daily price paths against recorded stages. Unknown provenance, service or chronology blocks conclusions. |
-| `avanza_validate_review_packet` | Recheck one exact packet against fresh broker observations and a remembered receipt. Never submits, authenticates the reviewer or authorizes trading. |
+| `avanza_validate_review_packet` | Recheck a packet and optional verdict against fresh observations and a remembered receipt. Standard stdio also [prepares scoped order handoffs](mcp-performance.md#on-demand-order-review). Never submits, authenticates the reviewer or authorizes trading. |
 | `avanza_review_evidence` | Fresh exception index or compact details for up to 20 books. Use the exact tenant/account pair. Not a governance checkpoint. |
 | `avanza_position_strategy_audit` | Audit exact holdings/stop/order exposure and reviewed plans, optionally restricted with `orderbook_id(s)` and `compact`; source ages and cached-monitoring status are explicit, and scoped success is never account-wide governance authority. |
 | `avanza_position_strategy_register_batch` | Register reviewed plans against exact holdings and orders. A campaign refresh may verify order changes or BUY-only fills; a charged campaign sale needs a verified `campaign_transition`. Neither path resets sale limits. |

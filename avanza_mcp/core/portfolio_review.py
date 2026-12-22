@@ -33,7 +33,7 @@ def review_startup(status: dict) -> dict:
         key: row[key] for key in ("session_id", "active", "selected_account_id", "accounts_loaded", "auth_valid")
     } for row in status["sessions"]), key=lambda row: row["session_id"])
     return {
-        "review_version": 2, "app_version": status["app_version"],
+        "review_version": 2, "action_review_supported": True, "app_version": status["app_version"],
         "review_modes": list(REVIEW_MODES), "default_review_mode": "governance",
         "mcp_contract_revision": status["mcp_contract_revision"], "mcp_enabled": status["mcp_enabled"],
         "read_write": status["read_write"], "paper_supported": True,

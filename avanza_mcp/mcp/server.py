@@ -72,6 +72,10 @@ def mcp_tools_catalog(*, review_only: bool = False) -> list[dict[str, Any]]:
             if name == "avanza_portfolio_review":
                 # Only the standard coordinator proxy can create a private capture file.
                 properties.pop("pin_capture", None)
+            if name == "avanza_validate_review_packet":
+                # Workers may recheck an assigned file, never prepare or publish one.
+                properties.pop("action_review", None)
+                schema["oneOf"] = [choice for choice in schema["oneOf"] if "action_review" not in choice["required"]]
             if name == "avanza_instrument_open_orders":
                 # The raw order envelope is login-wide, not instrument-scoped.
                 properties.pop("include_raw", None)

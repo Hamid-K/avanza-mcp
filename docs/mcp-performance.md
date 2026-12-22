@@ -231,6 +231,69 @@ files into Git. All examples below are synthetic.
    `avanza_validate_review_packet` at each gate. A failed gate returns to the
    analyst, not to an order tool.
 
+### On-demand order review
+
+An order, edit, cancellation or linked replacement is **not** a request to
+publish a portfolio checkpoint. The owner gives the instruction in ordinary
+language. The trading coordinator handles the following steps. No owner-made
+files, `/advisor on`, manual broker workaround or review command is required.
+
+1. Complete discovery and load the binding private context. Check
+   `action_review_supported: true` and `action_review` on the standard
+   `avanza_validate_review_packet` schema. Pin a fresh full
+   `avanza_portfolio_review` with explicit tenant, account, booking start,
+   `review_mode: "operational"` and `pin_capture: true`.
+2. Assign `slow` the original request, exact books, capture path and shared
+   constraints. It refreshes independently. Require a complete broker
+   `proposal` for **each requested book**, not invented decisions for other
+   holdings. Use the actual analyst model. Include `constraints`,
+   `preconditions`, `unresolved_risks` and `decisions`; optionally provide
+   an earlier timezone-aware `valid_until`. Each decision needs `orderbook_id`,
+   `disposition: "ACTION_PREPARED"`, `reason`, `next_gate` and ordered
+   `actions` with `id`, `tool` and complete scoped native `arguments` without
+   `confirm`. No registry changes. Only the analyst determines financial terms.
+3. On **standard stdio**, call `avanza_validate_review_packet` with the same
+   `tenant_session_id`, `account_id`, `transactions_from`, `review_mode:
+   "operational"` and one `action_review` object. Its fields are `capture_ref`
+   (the unchanged pin), `request` (the owner's actual instruction),
+   `orderbook_ids` (the exact requested list) and `proposal` (from step 2).
+   For a revision include `previous_handoff` inside `action_review`. Do not
+   mix in a verdict, packet, calculated hashes or a report manifest.
+4. The proxy runs the offline action builder in-process, then validates
+   the generated handoff locally and against a fresh native read. **Dispatch
+   the returned `advisor_task` via `task` immediately**. Do not ask the
+   owner to invoke it. The advisor reads the assigned packet, compares it
+   to the request and actual policy, independently refreshes the exact scope
+   through `avanza_review` and rechecks the handoff. An observed audit gap
+   can be challenged as `READY_FOR_CONSULTATION`; it cannot be approved.
+5. Check the actual reviewer identity and fallback, then call the same
+   validator with the returned `validation_arguments` plus the exact
+   `verdict`. This rechecks the local bindings and native evidence again.
+   Require `local_rechecked`, `native_rechecked_at`, the same packet digest,
+   `APPROVED`, `review_accepted: true` and no blockers. Return changes or
+   incomplete evidence to the analyst. Never retry a failed input unchanged.
+   No verdict grants trading authority. Require separate current-session
+   approval of the unchanged ticket, fresh preflight, exact grants and
+   post-action readback. Ask only for a material decision or missing authority.
+
+The handoff binds the full account fingerprint, not just the requested
+holdings. All native blockers remain visible, including problems elsewhere
+in the account. A new instrument needs an exact native order-book identity.
+The coordinator and reviewer check relevant history, restrictions and shared
+capacity. The builder pins the six private context files listed in the
+[review context index](../INSTRUCTIONS/PROVIDER_ENTRYPOINT.md#review-context-index);
+it does not turn Markdown into synthetic mandates or claim a sale was
+restored. A changed pin, missing source, wrong scope, expired evidence or
+unverified receipt blocks the check. The packet expires within five minutes
+of its oldest native source. A changed order needs a new revision and review.
+
+For offline reproduction only, the same standard request object is the
+input to `review --input … --output-dir …`. This produces validation arguments,
+not a native check. `review --input …` with those arguments and a verdict
+rechecks only the local binding. Never use an offline result alone. The
+full portfolio workflow below still requires master, history and structured
+policy; this order-specific check cannot certify governance or completion.
+
 ### Operational review versus governance
 
 Use the same mode for capture, local account entry, packet and native checks.

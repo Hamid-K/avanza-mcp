@@ -50,6 +50,8 @@ task:
   agentAdvisor:
     slow: "off"
     advisor: "off"
+    avanza-support: "off"
+    avanza-executor: "off"
     task: "off"
     reviewer: "off"
     security-reviewer: "off"

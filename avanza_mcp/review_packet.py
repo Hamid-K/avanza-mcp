@@ -215,6 +215,10 @@ def _packet(packet: Row, clock: datetime | None, inventory: dict[tuple[str, str]
         fields.add("predecessor_digest")
     if "review_mode" in packet:
         fields.add("review_mode")
+    if "action_review" in packet:
+        fields.add("action_review")
+        require(isinstance(packet["action_review"], dict) and review_mode(packet) == "operational"
+                and not _REGISTRY.intersection(packet), "Expected an operational broker-action review.")
     if _REGISTRY & packet.keys():
         fields.update(_REGISTRY)
     _fields(packet, fields, "packet")
@@ -236,6 +240,8 @@ def _packet(packet: Row, clock: datetime | None, inventory: dict[tuple[str, str]
     if clock is not None:
         require(captured <= clock < expiry, "future evidence_as_of or expired packet valid_until")
     books = _decisions(packet, (clock or captured).astimezone(STOCKHOLM).date(), inventory)
+    if "action_review" in packet and any(not row["actions"] for row in books.values()):
+        raise ReviewIssue("ACTION_REQUIRED", "decisions", "Provide the analyst's exact actions for every requested book.")
     if "registry_actions" in packet:
         from avanza_mcp.review_registry import validate_registry_actions
 
@@ -249,6 +255,10 @@ def _predecessor(packet: Row, previous: Row) -> dict[str, Row]:
     require(exact_scope(previous) == exact_scope(packet) and previous["packet_id"] == packet["packet_id"],
             "previous scope or packet_id mismatch")
     require(review_mode(previous) == review_mode(packet), "previous review_mode mismatch")
+    if "action_review" in previous or "action_review" in packet:
+        require("action_review" in previous and "action_review" in packet
+                and previous["action_review"]["orderbook_ids"] == packet["action_review"]["orderbook_ids"],
+                "Action review predecessor scope changed.")
     require(instant(previous["evidence_as_of"], "previous.evidence_as_of") <= instant(packet["evidence_as_of"], "evidence_as_of"),
             "evidence_as_of predates previous packet")
     return old
@@ -264,7 +274,7 @@ def _changes(packet: Row, books: dict[str, Row], previous: Row | None) -> Row:
     shared = [key for key in _SHARED if (set(packet[key]) != set(previous[key])
               if isinstance(packet[key], list) else packet[key] != previous[key])]
     # Registry actions are ordered, nested requests, not sets of string references.
-    shared.extend(key for key in _REGISTRY if packet.get(key) != previous.get(key))
+    shared.extend(key for key in _REGISTRY | {"action_review"} if packet.get(key) != previous.get(key))
     shared.sort()
     changed = [book for book in old.keys() | books.keys() if shared or books.get(book) != old.get(book)]
     return {"shared_fields": shared, "orderbook_ids": sorted(changed)}
@@ -304,6 +314,7 @@ def _bound_packet(packet: Row, evidence: Row, as_of: datetime) -> tuple[datetime
     books = _packet(packet, clock, _inventory(evidence))
     require(exact_scope(packet) == scope, "packet scope differs from evidence")
     require(review_mode(packet) == review_mode(evidence), "review_mode differs from evidence")
+    require(packet.get("action_review") == evidence.get("action_review"), "Review purpose or action evidence changed.")
     if packet["evidence_fingerprint"] != evidence.get("evidence_fingerprint"):
         raise ReviewIssue("PACKET_BINDING_MISMATCH", "evidence_fingerprint",
                           "Rebuild from the full capture and pinned dependencies. Do not use the native fingerprint alone.")
@@ -314,6 +325,7 @@ def _bound_packet(packet: Row, evidence: Row, as_of: datetime) -> tuple[datetime
             "evidence_as_of differs from captured_at")
     if books.keys() != universe:
         raise ReviewIssue("INCOMPLETE_DECISIONS", "decisions",
+                          "Match every requested orderbook exactly." if "action_review" in packet else
                           "Supply one decision for each instrument in the full evidence universe, including unchanged books.")
     return clock, books, blockers
 
@@ -333,6 +345,8 @@ def assemble_review_packet(
     }
     if review_mode(evidence) == "operational":
         packet["review_mode"] = "operational"
+    if "action_review" in evidence:
+        packet["action_review"] = evidence["action_review"]
     if registry:
         packet["registry_fingerprint"] = evidence.get("registry_fingerprint")
     if previous is not None:
@@ -355,8 +369,13 @@ def validate_review_packet(
         blockers.add("UNRESOLVED_RISKS")
     if any(row["disposition"] == "EVIDENCE_BLOCKED" for row in books.values()):
         blockers.add("DECISION_EVIDENCE_BLOCKED")
+    # A complete order proposal can be challenged about observed audit findings.
+    # Those findings still prevent acceptance, even if a reviewer says APPROVE.
+    consultation = "action_review" in packet and bool(blockers) and not packet["unresolved_risks"]
     ready = not blockers
     status = "READY_FOR_REVIEW" if ready else "BLOCKED"
+    if consultation and verdict is None:
+        status = "READY_FOR_CONSULTATION"
     if verdict is not None:
         _verdict(verdict, packet, packet_digest, clock)
         result = verdict["result"]
@@ -373,7 +392,8 @@ def validate_review_packet(
     return {
         "action_category": category, "review_mode": review_mode(packet),
         "registry_mutation": False, "governance_review_eligible": False,
-        "packet_digest": packet_digest, "status": status, "ready_for_review": ready,
+        "packet_digest": packet_digest, "status": status, "ready_for_review": ready or status == "READY_FOR_CONSULTATION",
+        **({"review_purpose": "action", "consultation_only": consultation} if "action_review" in packet else {}),
         "review_accepted": status == "APPROVED", "material_changes": changes,
         "reviewer_model": review.get("reviewer_model"), "fallback_used": review.get("fallback_used"),
         "fallback_reason": review.get("fallback_reason"), "findings": review.get("findings", []),

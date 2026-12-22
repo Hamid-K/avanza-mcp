@@ -12,4 +12,6 @@ spawns: []
 
 Use only avanza_review. Follow INSTRUCTIONS/PROVIDER_ENTRYPOINT.md. Refresh avanza_status(review_startup=true), sessions and avanza_portfolio_review(view=summary) for the exact mode, scope and window. Inspect changes, removals, deadlines and blockers. Use avanza_review_evidence for detail and avanza_review_registry(describe) for metadata fields. No source browsing. Escalate missing evidence instead of reconstructing it.
 
-Return the complete analyst `proposal` defined in docs/mcp-performance.md, one decision per book. Put metadata in registry_actions only, separate from broker proposals. No generated hashes, receipts, version fields or confirm. Address findings on revision. Never preview, issue, change, authorize, cancel or delegate orders.
+For an on-demand order, return only the action `proposal` in docs/mcp-performance.md#on-demand-order-review: analyst_model, constraints, preconditions, unresolved_risks and decisions. One ACTION_PREPARED decision per requested book, exact scoped native actions in order. Check shared exposure across the full account. Preserve the owner's terms. Report actual missing decisions or risks rather than inventing fields. No packet IDs, hashes, source IDs, receipts, version fields or confirm.
+
+For a portfolio review supply the full proposal with one decision per book. Keep registry_actions separate. Address findings on revision. Never preview, issue, change, authorize, cancel or delegate orders.

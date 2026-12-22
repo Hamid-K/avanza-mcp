@@ -437,6 +437,47 @@ _REVIEW_SCOPE = {
     "transactions_from": {"type": "string", "format": "date", "description": "First required native booking date."},
 }
 _REVIEW_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_REVIEW_FILE = {
+    "type": "object", "additionalProperties": False, "required": ["file", "sha256"],
+    "properties": {"file": {"type": "string"}, "sha256": _REVIEW_DIGEST},
+}
+_ACTION_REVIEW = {
+    "type": "object", "additionalProperties": False,
+    "description": (
+        "Coordinator only: prepare and natively check a private advisor handoff. Use review_mode=operational, "
+        "the original request, explicit target books and slow's complete broker proposal. No governance JSON or confirm."
+    ),
+    "required": ["capture_ref", "request", "orderbook_ids", "proposal"],
+    "properties": {
+        "capture_ref": _REVIEW_FILE, "previous_handoff": _REVIEW_FILE,
+        "request": {"type": "string", "minLength": 1},
+        "orderbook_ids": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
+        "proposal": {
+            "type": "object", "additionalProperties": False,
+            "required": ["analyst_model", "constraints", "preconditions", "unresolved_risks", "decisions"],
+            "properties": {
+                "analyst_model": {"type": "string"},
+                "constraints": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "preconditions": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "unresolved_risks": {"type": "array", "items": {"type": "string"}},
+                "valid_until": {"type": "string", "format": "date-time"},
+                "decisions": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["orderbook_id", "disposition", "reason", "next_gate", "actions"],
+                    "properties": {
+                        "orderbook_id": {"type": "string"}, "disposition": {"type": "string", "enum": ["ACTION_PREPARED"]},
+                        "reason": {"type": "string"}, "next_gate": {"type": "string"},
+                        "actions": {"type": "array", "minItems": 1, "items": {
+                            "type": "object", "additionalProperties": False, "required": ["id", "tool", "arguments"],
+                            "properties": {"id": {"type": "string"}, "tool": {"type": "string"},
+                                           "arguments": {"type": "object", "description": "Complete native order/stop terms including exact tenant and account. No confirm."}},
+                        }},
+                    },
+                }},
+            },
+        },
+    },
+}
 _REVIEW_MODE = {
     "type": "string", "enum": list(REVIEW_MODES), "default": "governance",
     "description": "Explicit operational review may observe live grants; never certifies governance or authorizes a trade.",
@@ -1130,14 +1171,13 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object", "additionalProperties": False,
             "properties": {**_REVIEW_SCOPE, "review_mode": _REVIEW_MODE,
-                           "handoff": {"type": "object", "additionalProperties": False,
-                                       "properties": {"file": {"type": "string"}, "sha256": _REVIEW_DIGEST},
-                                       "required": ["file", "sha256"]},
+                           "handoff": _REVIEW_FILE, "action_review": _ACTION_REVIEW,
                            "packet": {"type": "object"}, "previous": {"type": "object"},
                            "verdict": {"type": "object"}, "receipt_sha256": _REVIEW_DIGEST,
                            "dependency_fingerprint": _REVIEW_DIGEST},
             "required": list(_REVIEW_SCOPE),
-            "oneOf": [{"required": ["handoff"]}, {"required": ["packet", "receipt_sha256", "dependency_fingerprint"]}],
+            "oneOf": [{"required": ["handoff"]}, {"required": ["packet", "receipt_sha256", "dependency_fingerprint"]},
+                      {"required": ["action_review", "review_mode"]}],
         },
     },
     {

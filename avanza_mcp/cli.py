@@ -454,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     review = subparsers.add_parser(
         "review", help="Validate local review evidence and generate private reports offline (no broker access).",
     )
-    review.add_argument("--input", type=Path, required=True, help="Pinned review JSON under output/.")
+    review.add_argument("--input", type=Path, required=True, help="Private portfolio manifest, action_review request or action handoff validation arguments under output/.")
     review.add_argument("--output-dir", type=Path, help="New private report directory under output/; ready proposals also emit pinned handoffs.")
     review.add_argument("--stats-db", type=Path, help="Explicit OMP stats.db for a scoped usage request, read only.")
     review.add_argument("--usage-only", action="store_true", help="Read counters and evaluate the optional-work budget only.")

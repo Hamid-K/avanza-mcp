@@ -98,9 +98,10 @@ profile and the executor to the standard profile. The read-only profile
 can validate three registry operations but cannot confirm them, preview
 orders, manage credentials, switch accounts or access login-wide raw orders.
 
-Use **`/avanza-review on`** at the start of a trading session and check
-**`/avanza-review status`**. The project extension also activates on dispatch
-of a named trading worker. It stays active across resume. Use
+The project extension activates the trading guard on compact status discovery
+through `avanza_review`, on dispatch of a trading worker, or on an action
+review request. It stays active across resume. `/avanza-review on` and
+`/avanza-review status` are manual controls, not prerequisites for the owner. Use
 `/avanza-review off` only outside trading work. If the command is missing,
 stop and check project extension discovery; do not assume the guard loaded.
 Other clients must follow the same rules but do not inherit OMP hooks.
@@ -118,6 +119,13 @@ Other clients must follow the same rules but do not inherit OMP hooks.
   review CLI. Shell pipelines, arbitrary code and changes to existing ledgers
   are not permitted. Report any required ledger updates for separate authorized
   handling. This is a tool policy, not an OS sandbox or trade permission.
+
+For [on-demand orders](mcp-performance.md#on-demand-order-review) check
+`action_review_supported: true` and the standard validator's `action_review`
+property. The coordinator dispatches the returned task with `agent: "advisor"`.
+If it stops before dispatch, the guard can remind it once for that pending
+handoff. Normal reads, errors, cancelled tasks and verdict checks do not start
+background reviews. The extension never turns on the watchdog or submits orders.
 
 The project disables background advisors and progress-estimation requests.
 `/advisor off` affects only the current session's automatic reviewer, not

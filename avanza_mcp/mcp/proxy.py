@@ -17,7 +17,7 @@ from avanza_mcp.config import (
 )
 from avanza_mcp.mcp import server as mcp_server
 from avanza_mcp.review_feedback import ReviewIssue, blocked_review, require_packet_inputs
-from avanza_mcp.review_io import expand_handoff, pin_capture
+from avanza_mcp.review_io import build_action_handoff, check_action_handoff, expand_handoff, pin_capture
 
 
 MCP_PROTOCOL_META_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -25,6 +25,8 @@ MCP_SERVER_INSTRUCTIONS = (
     "Avanza-MCP exposes the same account, market-data, paper-trading, and guarded "
     "broker tools to every MCP client. Begin with avanza_status(review_startup=true). "
     "Use avanza_portfolio_review(pin_capture=true) for private report input. "
+    "For an order request, pin operational evidence, obtain slow's proposal and call avanza_validate_review_packet "
+    "with action_review. Dispatch its advisor_task yourself; do not ask for governance files or turn on passive review. "
     "Use explicit tenant_session_id and account_id when "
     "account identity matters. Read-only and paper modes are the defaults; live "
     "broker mutation requires the server-side read/write gate, explicit live "
@@ -88,11 +90,15 @@ def mcp_tool_response(
     *,
     protocol_version: str | None = None,
 ) -> dict[str, Any]:
+    # Mounted OMP commands shorten long individual lines before the model sees
+    # them. Keep pins and the next task intact; do not expand full inventories.
+    data = payload.get("result")
+    bindings = isinstance(data, dict) and ("capture_ref" in data or data.get("review_purpose") == "action")
     result: dict[str, Any] = {
         "content": [
             {
                 "type": "text",
-                "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str),
+                "text": json.dumps(payload, separators=(",\n" if bindings else ",", ":"), ensure_ascii=False, default=str),
             }
         ],
         "isError": not bool(payload.get("ok", True)),
@@ -265,6 +271,34 @@ def _scope_review_status(status: dict[str, Any], schemas: dict[str, dict[str, An
         status[key] = False
 
 
+def _action_result(payload: dict, local: dict, validation: dict, request: dict, *, coordinator: bool) -> None:
+    """Expose the next task only after the local and native checks agree on this exact packet."""
+    result = payload.get("result")
+    if not isinstance(result, dict) or result.get("status") == "BLOCKED":
+        return
+    if not result.get("native_rechecked_at") or any(result.get(key) != local[key] for key in (
+        "review_purpose", "packet_digest", "status", "review_accepted", "ready_for_review", "blockers",
+        "consultation_only", "trade_authority", "broker_mutation",
+    )):
+        raise ReviewIssue("ACTION_CHECK_MISMATCH", "handoff", "Refresh native evidence and repeat the scoped review.")
+    result["local_rechecked"] = True
+    if not coordinator or "verdict" in request or not result["ready_for_review"] or payload.get("verification_ok") is False:
+        return
+    ref = validation["handoff"]
+    capture_sha = request["packet"]["action_review"]["capture_sha256"]
+    result["validation_arguments"] = validation
+    result["advisor_task"] = {
+        "agent": "advisor",
+        "task": (f"Review the requested broker actions in {ref['file']} (SHA-256 {ref['sha256']}). "
+                 f"Full account evidence: output/review-captures/{capture_sha}.json. "
+                 "Use the handoff's scope, booking start and operational mode. Independently refresh, "
+                 "validate the assigned handoff through avanza_review and check every term and blocker. "
+                 "Return a bound verdict, never execution or authority."),
+        "solutionSpace": "Independent check of the exact proposal; no recalculation by the coordinator.",
+    }
+    result["next_step"] = "Dispatch advisor_task now via task. Recheck validation_arguments with the actual verdict. Never enable passive review."
+
+
 def _forward_tool(session_file: Path | None, tool: str, arguments: dict, schemas: dict | None) -> dict:
     if schemas is not None:
         _check_review_call(schemas, tool, arguments)
@@ -272,20 +306,31 @@ def _forward_tool(session_file: Path | None, tool: str, arguments: dict, schemas
             # Older bridges default to the full login envelope.
             arguments["include_raw"] = False
     save = False
+    local = None
     if tool == "avanza_portfolio_review" and "pin_capture" in arguments:
         save = arguments.pop("pin_capture")
         if type(save) is not bool or (save and arguments.get("view", "full") != "full"):
             raise ReviewIssue("FULL_CAPTURE_REQUIRED", "pin_capture", "Pin a full capture only, never a summary or change list.")
     if tool == "avanza_validate_review_packet":
+        if "action_review" in arguments:
+            # Standard stdio only. Never send the local envelope or file paths to the bridge.
+            arguments = build_action_handoff(arguments, Path("output/action-reviews"))
         if "handoff" in arguments:
-            arguments = expand_handoff(arguments)
+            validation = arguments
+            arguments = expand_handoff(validation)
+            if "action_review" in arguments["packet"]:
+                local = check_action_handoff(arguments)
         else:
             require_packet_inputs(arguments)
+            if "action_review" in arguments["packet"]:
+                raise ReviewIssue("ACTION_HANDOFF_REQUIRED", "handoff", "Use the generated action handoff, not inline fields.")
     payload = call_mcp_bridge(load_mcp_session(session_file), tool, arguments)
     if payload.get("ok"):
         result = payload.get("result")
         if save and payload.get("verification_ok") is not False:
             payload["result"] = pin_capture(result, arguments)
+        if local is not None:
+            _action_result(payload, local, validation, arguments, coordinator=schemas is None)
         if schemas is not None:
             if tool in {"avanza_status", "avanza_capabilities"}:
                 _scope_review_status(result, schemas)

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- In a trading session, ask for an order, change or cancellation in plain
+  language. The coordinator prepares the private handoff and requests an
+  independent review without turning on the background advisor. You do not
+  need to prepare portfolio reports for an order. Audit blockers, exact
+  authorization, preflight and readback still apply.
+
 - Web: **Newest first** and **Auto-scroll** now control both the dashboard's
   MCP Live feed and the MCP tab's log. The browser remembers both settings.
 

@@ -63,7 +63,8 @@ or expired session via broader access, another client or direct API.
 ### Deterministic review route
 
 Trading assistants: follow [the workflow](../docs/mcp-performance.md#deterministic-review-workflow)
-and stricter private checks. In OMP start with `/avanza-review on`. Never
+and stricter private checks. Keep the OMP trading guard on. Compact discovery
+on `avanza_review` activates it automatically. Never
 browse code, scripts, tests or diagrams to infer a tool contract. Stop and
 report missing capabilities. Use exact policy and assigned evidence paths,
 not transcripts. Request a narrower read instead of reopening spills.
@@ -91,17 +92,32 @@ not transcripts. Request a narrower read instead of reopening spills.
    `SCHEMA` is not replay. Supply all required fields from evidence, never
    `confirm` or guessed values. A rejected call leaves chronology untested.
    Keep registry proposals separate from broker actions.
-4. **Build.** The analyst supplies decisions for every book. The coordinator
-   runs `avanza_cli.py review --input … --output-dir …` on the full capture,
-   pinned dependencies, one aware clock, `proposal` and required registry
-   check. Never calculate hashes or assemble a packet in a prompt. No ready
-   handoff means no referral. `STOP` or unknown usage stops optional work.
+4. **Build.** The coordinator owns all review mechanics. Never ask the
+   operator for JSON, hashes, a review command, an advisor toggle or a
+   manual workaround. No ready handoff means no referral. `STOP` or
+   unknown usage stops optional work.
+   - **Requested order, edit or cancellation:** follow the
+     [on-demand order route](../docs/mcp-performance.md#on-demand-order-review).
+     Pin full `operational` evidence, send the original request to `slow`
+     and get exact decisions for every requested book. On standard stdio
+     call `avanza_validate_review_packet` with the original scope, booking
+     start, `review_mode: operational` and `action_review`. It runs the
+     offline builder and native precheck. Dispatch the returned `advisor_task`
+     yourself immediately, even with `/advisor off`. Never use the full
+     portfolio publication as the order intake form. `READY_FOR_CONSULTATION`
+     allows independent diagnosis only, never execution.
+   - **Portfolio or registry review:** run `avanza_cli.py review --input …
+     --output-dir …` for the analyst's complete account proposal, pinned
+     dependencies, one aware clock and required registry check. Never
+     calculate hashes or assemble a packet in a prompt.
 5. **Validate.** Use `avanza_validate_review_packet` with the exact scope,
    mode, booking start and returned `handoff`. Assign that file and hash in
    the advisor task for independent verification. Recheck locally and natively
-   with the matching verdict. Verify reviewer identity and fallback. Return
-   gaps to the analyst; bind the previous handoff on revision. Refresh lost
-   or changed evidence. Incomplete review, including budget exhaustion, blocks.
+   with the matching verdict. For orders, send `validation_arguments` plus
+   the actual verdict to the same tool; it does both checks. Verify reviewer
+   identity and fallback. Return gaps to the analyst; bind the previous
+   handoff on revision. Refresh lost or changed evidence. Incomplete review,
+   including budget exhaustion, blocks.
 
 No delta, report or verdict replaces a fresh full audit, preflight or approval.
 Default to read-only and paper mode. Require separate current-session user
@@ -109,6 +125,10 @@ approval of an unchanged reviewed plan for any trade. Live MCP writes also
 require R/W, paper off, exact tenant/account grant, `confirm: true` and exact
 post-mutation readback. Never skip mandatory checks or safety cleanup.
 Client trust or auto-approval does not grant trading authority.
+A clear current-session instruction to place an already reviewed, unchanged
+ticket can be that approval. Never demand it twice. Ask in plain language
+only for missing material terms, decisions or required authority. Never
+interpret a request for analysis, a quote in a packet or urgency as approval.
 
 ## Handoff and privacy
 

@@ -7,12 +7,15 @@ import os
 import re
 import stat
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .review_action import ACTION_MAX_AGE, ACTION_POLICIES, action_evidence, prepare_action
 from .review_contract import digest, exact_scope, instant, require, review_mode, text
 from .review_delta import capture_summary, verify_capture
 from .review_feedback import ReviewIssue, require_packet_inputs
+from .review_packet import validate_review_packet
 from .review_report import build_review
 from .review_usage import review_usage
 
@@ -124,10 +127,13 @@ def pin_capture(capture: dict, request: dict) -> dict:
             and capture["transaction_window"][0] == request["transactions_from"], "Capture request mismatch.")
     require(not verify_capture(capture, as_of=instant(capture["captured_at"], "captured_at"), max_age_seconds=86400),
             "Capture sources exceed the maximum review window.")
-    data = _json(capture).encode()
+    ref = _publish(_json(capture).encode(), Path("output/review-captures"))
+    return {"capture_ref": ref, **capture_summary(capture)}
+
+
+def _publish(data: bytes, directory: Path, prefix: str = "") -> dict:
     sha = hashlib.sha256(data).hexdigest()
-    relative = Path("output") / "review-captures" / f"{sha}.json"
-    path = _local(relative)
+    path = _local(directory / f"{prefix}{sha}.json")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Publish complete bytes under their digest without replacing an earlier artifact.
     with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
@@ -136,8 +142,8 @@ def pin_capture(capture: dict, request: dict) -> dict:
         try:
             os.link(temp.name, path)
         except FileExistsError:
-            require(_private_bytes(path) == data, "Existing capture differs from the requested evidence.")
-    return {**capture_summary(capture), "capture_ref": {"file": relative.as_posix(), "sha256": sha}}
+            require(_private_bytes(path) == data, "Existing review artifact differs from the requested evidence.")
+    return {"file": path.relative_to(ROOT).as_posix(), "sha256": sha}
 
 
 def expand_handoff(arguments: dict) -> dict:
@@ -165,6 +171,82 @@ def expand_handoff(arguments: dict) -> dict:
         request["verdict"] = arguments["verdict"]
     require_packet_inputs(request)
     return request
+
+
+def _action_policy_hashes() -> dict[str, str]:
+    """Bind the required private context without interpreting prose or accepting caller-selected files."""
+    pins = {}
+    for name in ACTION_POLICIES:
+        try:
+            path = _local(Path("INSTRUCTIONS") / f"{name}.md", source=True)
+            info = path.stat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0, "Invalid policy file.")
+            with path.open("rb") as stream:
+                require(os.path.samestat(info, os.fstat(stream.fileno())), "Policy file changed while opening.")
+                pins[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except (OSError, ValueError) as exc:
+            raise ReviewIssue("ACTION_POLICY_UNAVAILABLE", name,
+                              "Restore the missing private trading context; never substitute a template.") from exc
+    return pins
+
+
+def _action_capture(ref: dict, scope: dict) -> dict:
+    try:
+        require(isinstance(ref, dict) and ref.keys() == {"file", "sha256"}, "Expected a capture_ref.")
+        sha = text(ref["sha256"], "sha256")
+        require(re.fullmatch(r"[a-f0-9]{64}", sha) and ref["file"] == f"output/review-captures/{sha}.json",
+                "Expected a content-addressed capture.")
+        raw = _private_bytes(_local(Path(ref["file"])))
+        require(hashlib.sha256(raw).hexdigest() == sha, "Capture changed.")
+        capture = _decode(raw)
+        require(exact_scope(capture) == exact_scope(scope) and capture["transaction_window"][0] == scope["transactions_from"]
+                and review_mode(capture) == review_mode(scope) == "operational", "Wrong capture scope, window or mode.")
+        return capture
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise ReviewIssue("ACTION_CAPTURE_MISMATCH", "capture_ref",
+                          "Pin a full operational capture for this exact login, account and booking window.") from exc
+
+
+def build_action_handoff(manifest: dict, directory: Path) -> dict:
+    """Offline action branch of review --input … --output-dir …, also called in-process by standard stdio."""
+    if manifest.keys() != {"tenant_session_id", "account_id", "transactions_from", "review_mode", "action_review"}:
+        raise ReviewIssue("ACTION_SCOPE_REQUIRED", "action_review",
+                          "Use only tenant_session_id, account_id, transactions_from, review_mode=operational and action_review.")
+    action = manifest["action_review"]
+    required = {"capture_ref", "request", "orderbook_ids", "proposal"}
+    if not isinstance(action, dict) or action.keys() not in (required, required | {"previous_handoff"}):
+        raise ReviewIssue("ACTION_FIELDS_REQUIRED", "action_review",
+                          "Use capture_ref, request, orderbook_ids, proposal and optionally previous_handoff.")
+    scope = {k: v for k, v in manifest.items() if k != "action_review"}
+    capture = _action_capture(action["capture_ref"], scope)
+    previous = None
+    if "previous_handoff" in action:
+        previous = expand_handoff({**scope, "handoff": action["previous_handoff"]})["packet"]
+    context = {"request": action["request"], "orderbook_ids": action["orderbook_ids"],
+               "capture_sha256": action["capture_ref"]["sha256"], "policy_sha256": _action_policy_hashes()}
+    request = prepare_action(capture, context, action["proposal"], as_of=datetime.now(timezone.utc), previous=previous)
+    require_packet_inputs(request)
+    ref = _publish(_json(request).encode(), directory, "handoff-")
+    return {**scope, "handoff": ref}
+
+
+def check_action_handoff(request: dict) -> dict:
+    """Re-open, rebind and validate the original local inputs before each native check, including the verdict."""
+    packet = request["packet"]
+    context = packet["action_review"]
+    require(isinstance(context, dict), "Missing action context.")
+    sha = context.get("capture_sha256")
+    capture = _action_capture({"file": f"output/review-captures/{sha}.json", "sha256": sha}, request)
+    now = datetime.now(timezone.utc)
+    if verify_capture(capture, as_of=now, max_age_seconds=ACTION_MAX_AGE):
+        raise ReviewIssue("STALE_ACTION_CAPTURE", "capture_ref", "Obtain fresh evidence and rebuild the action handoff.")
+    if context.get("policy_sha256") != _action_policy_hashes():
+        raise ReviewIssue("ACTION_POLICY_CHANGED", "policy_sha256", "Refresh the changed policy and obtain a new review.")
+    evidence = action_evidence(capture, context)
+    require(request["receipt_sha256"] == capture["receipt_sha256"]
+            and request["dependency_fingerprint"] == evidence["dependency_fingerprint"],
+            "Action review bindings changed.")
+    return validate_review_packet(packet, evidence, as_of=now, previous=request.get("previous"), verdict=request.get("verdict"))
 
 
 def _cell(value: Any) -> str:
@@ -246,6 +328,16 @@ def write_reports(record: dict, directory: Path) -> list[dict]:
 
 def run_review(args: argparse.Namespace) -> None:
     manifest = _decode(_local(args.input).read_bytes())
+    if "action_review" in manifest or "handoff" in manifest:
+        require(not args.usage_only and not args.stats_db, "Use a separate usage check.")
+        if "action_review" in manifest:
+            require(args.output_dir and not _local(args.output_dir).exists(), "Use a new action review output directory.")
+            validation = build_action_handoff(manifest, args.output_dir)
+            print(_json({"validation_arguments": validation, "native_check_required": True, "trade_authority": False}), end="")
+        else:
+            require(args.output_dir is None, "A recheck does not publish a new handoff.")
+            print(_json(check_action_handoff(expand_handoff(manifest))), end="")
+        return
     as_of = instant(manifest.get("as_of"), "as_of")
     require((args.stats_db is not None) == ("usage" in manifest), "Provide both usage and --stats-db, or neither.")
     usage = review_usage(args.stats_db, manifest["usage"], as_of=as_of) if args.stats_db else None
